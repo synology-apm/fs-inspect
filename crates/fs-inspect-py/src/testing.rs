@@ -22,7 +22,8 @@ fn fixture_image(py: Python<'_>, path: &str) -> PyResult<Image> {
     use fs_inspect::BlockSource;
     let src = fs_inspect_testkit::sparse::SparseSource::open(fs_inspect_testkit::fixture(path));
     let len = src.size();
-    let bytes = py.detach(|| src.read_vec(0, len as usize)).map_err(|e| crate::errors::to_py(py, &e))?;
+    let bytes =
+        crate::values::detached(py, || src.read_vec(0, len as usize)).map_err(|e| crate::errors::to_py(py, &e))?;
     let ranges = src
         .allocated_in(fs_inspect::ByteRange::new(0, len))
         .map_err(|e| crate::errors::to_py(py, &e.into()))?

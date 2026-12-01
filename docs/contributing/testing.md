@@ -13,7 +13,7 @@ run for a change, what code coverage measures and how the fixtures are made. Per
 | Manifest | One test per image of a `fixtures/**/manifest.toml` ([fixtures/README.md](../../fixtures/README.md#manifests)) | `crates/fs-inspect/tests/fixture_manifest.rs` | an image needs only the standard checks | every test task |
 | Property | proptest over random inputs | beside the unit tests, `tests/` | the input space is too large for examples | every test task ([Random cases](#random-cases-and-test-time)) |
 | C programs | The C API called from C on committed NTFS fixtures ([ffi.md](../ffi.md#examples-and-tests)) | `crates/fs-inspect-ffi/tests/c/` | a call a C caller depends on | `test` (its `tests` job) |
-| Python binding | pytest of the `fs_inspect` package, mypy, stubtest ([its README](../../crates/fs-inspect-py/README.md)) | `crates/fs-inspect-py/tests/` | a binding call or type changes | `cargo xtask python-binding`; the CI's `python` job |
+| Python binding | pytest of the `fs_inspect` package, mypy, stubtest ([its README](../../crates/fs-inspect-py/README.md)) | `crates/fs-inspect-py/tests/` | a binding call or type changes | `test` (`python-binding`); the CI's `python` job |
 | Parity scenario | One scenario through the Rust API, the C API and the Python binding; the three texts must be equal | `crates/xtask/src/parity_run.rs` and the scenario files it names | a facade call every binding must give the same way | `test` (`parity-run`) |
 | Python tools | `unittest` of `tools/fsi_tools`, ruff, the Markdown links | `tools/tests/` | `tools/fsi_tools` changes | `test`; `test-fast` when `tools/` changed |
 
@@ -29,7 +29,7 @@ tool is missing fails and names what to install.
 | Tool | For | Linux | macOS | Windows |
 |---|---|---|---|---|
 | The pinned nightly, cargo tools | `lint`, `test`, `coverage`, `deps` | `cargo xtask setup` | same | same |
-| Python 3.11 or later | the tools' unit tests, the doc links (`test`, `test-fast`); 3.12+ for `parity-run` and `python-binding` | the distribution's `python3` | a newer one than Apple's 3.9 on `PATH` | python.org's, as `python` |
+| Python 3.11 or later | the tools' unit tests, the doc links (`test`, `test-fast`); 3.12+ for `python-binding` and `parity-run` (`test`) | the distribution's `python3` | a newer one than Apple's 3.9 on `PATH` | python.org's, as `python` |
 | ruff | lint and format of `tools/` (`test`, `test-fast`) | `pipx install ruff` | same | same |
 | A C compiler (`cc`, `gcc` or `clang`; on Windows `clang`) | the C header and the C programs, `parity-run` (`test`) | gcc or clang | the Xcode command line tools | LLVM's clang, its `bin` on `PATH` |
 | The `i686-pc-windows-msvc` target | the tests again as a 32-bit build (`test` on Windows, its `i686` job) | — | — | `rustup target add i686-pc-windows-msvc` |
@@ -86,7 +86,8 @@ Every profile of `.config/nextest.toml` runs every test: none has a `default-fil
 
 - **Before every commit**: `cargo xtask test-fast`, what the uncommitted changes can fail
   ([Commands](#commands)); seconds to a minute or two.
-- **Before every push**: `cargo xtask test`, what the CI's `lint` and `tests` jobs run on this OS.
+- **Before every push**: `cargo xtask test`, what the CI's jobs but `deps` run on this OS (the
+  Python binding with one interpreter).
 - **A change to map or browsing performance** (reads, parsing, memory): measure before and
   after ([profiling.md](profiling.md)).
 - **An intended output change**: `cargo xtask gen golden` rewrites `crates/*/tests/golden/*.txt`;
@@ -114,7 +115,7 @@ file aside, so a second one can rebuild it.
 |---|---|---|
 | `setup` | once, and after the pins in `Cargo.toml` change | installs the pinned nightly with its components and the cargo tools at their versions; skips what is installed |
 | `test-fast [--all] [--since REV]` | before every commit | the `lint` steps that need no nightly (all but the public API listing), then for the crates changed since HEAD (or REV) and those that depend on them the tests (profile `default`) and the doc tests; ruff and the Python tests and the Markdown links when their files changed. `--all`, or no git checkout and no `--since`: everything; a REV git rejects fails |
-| `test [--job lint\|tests\|i686\|deps]` | before a push | one CI job ([below](#what-test-checks)); without `--job`, `lint`, `tests`, `parity-run`, then on Windows `i686` |
+| `test [--job lint\|tests\|i686\|deps]` | before a push | one CI job ([below](#what-test-checks)); without `--job`, `lint`, `tests`, `python-binding`, `parity-run`, then on Windows `i686` |
 | `lint` | | rustfmt, clippy (all features), rustdoc, every generated file current (the C header, the Python binding's generated modules, `api/fs-inspect.txt`, `api/parity.toml`, the Python package's copies of `LICENSE` and `THIRD-PARTY-NOTICES.txt`), the C header's conventions, the Rust API's rules (`non_exhaustive`, cancel), the dependency rule, the bindings' parity and the Python stub's rules ([api-stability.md](../api-stability.md#parity)) |
 | `fmt` | | `cargo fmt --all` |
 | `deps [CHECK...]` | | `cargo deny check` against `deny.toml`: `advisories`, `bans`, `licenses`, `sources` (default: all) |
@@ -124,7 +125,7 @@ file aside, so a second one can rebuild it.
 | `act [--job NAME]... [--rebuild]` | a change to `ci.yml` | the workflow's Linux jobs (`lint`, `deps`, `tests`, `python`), or those `--job` (or `-j`) names, under [act](https://github.com/nektos/act) in Docker, actions from act's cache; `--rebuild` remakes the runner image |
 | `update [--check]` | refreshing the action pins | every action `uses:` to its repository's highest version tag, then `cargo update`; `--check` only reports ([.github/CLAUDE.md](../../.github/CLAUDE.md#pinning)) |
 | `dist [--target TRIPLE]` | a change to the release archives | the CLI and the C library with the header, `LICENSE`, `THIRD-PARTY-NOTICES.txt` and `README.md` as `<target>/dist/fs-inspect-<version>-<triple>.tar.gz` (`.zip` on Windows) and its `.sha256` |
-| `python-binding [--python EXE]` | a change to `crates/fs-inspect-py` | the Python binding built (testkit) into a venv per interpreter, `target/py/<tag>`, with the tools of its `requirements-dev.txt`; pytest, mypy --strict, stubtest, ruff (CI's `python` job: 3.12, 3.14, 3.14t on each OS) |
+| `python-binding [--python EXE]` | a change to `crates/fs-inspect-py` (`test` runs it) | the Python binding built (testkit) into a venv per interpreter, `target/py/<tag>`, with the tools of its `requirements-dev.txt`; pytest, mypy --strict, stubtest, ruff (CI's `python` job: 3.12, 3.14, 3.14t on each OS) |
 | `parity-run` | a change of the facade or a binding (`test` runs it) | one scenario on `fixtures/ntfs/browse` expanded to a raw image (volumes, layout, map, walk, a file read, verify, a tar export, diagnostics) through the Rust API (`crates/xtask/src/parity_run.rs`), the C API (`crates/fs-inspect-ffi/tests/c/parity_scenario.c`, shared library) and the Python binding (`crates/fs-inspect-py/tests/parity_scenario.py`, in the `python-binding` venv); fails unless the three texts are byte-identical, showing the first lines that differ |
 | `help` | | lists the tasks |
 

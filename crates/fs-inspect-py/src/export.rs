@@ -257,11 +257,11 @@ pub fn export(
     let report = match sink {
         Sink::Dir(d) => {
             let dest = d.0.take(py)?;
-            py.detach(|| run(&mut rx::DirSink::new(dest)?, &mut on_progress))
+            crate::values::detached(py, || run(&mut rx::DirSink::new(dest)?, &mut on_progress))
         }
         Sink::Tar(t) => {
             let dest = t.0.take(py)?;
-            py.detach(|| {
+            crate::values::detached(py, || {
                 let mut s = rx::TarSink::new(create(&dest)?);
                 let r = run(&mut s, &mut on_progress)?;
                 s.into_inner().flush().map_err(|e| fs_inspect::Error::file("the tar file", e))?;
@@ -270,7 +270,7 @@ pub fn export(
         }
         Sink::Zip(z) => {
             let (dest, compression) = z.0.take(py)?;
-            py.detach(|| {
+            crate::values::detached(py, || {
                 let mut s = rx::ZipSink::new(create(&dest)?, compression);
                 let r = run(&mut s, &mut on_progress)?;
                 s.into_inner().flush().map_err(|e| fs_inspect::Error::file("the zip file", e))?;

@@ -58,7 +58,7 @@ usage: cargo xtask <task> [args]
                     or no git checkout: everything
   test [--job lint|tests|i686|deps]
                     before a push, and what each CI job runs; no --job: lint, tests,
-                    parity-run, then on Windows i686
+                    python-binding, parity-run, then on Windows i686
                     lint:  lint, clippy with the other feature sets and the nightly lint
                     tests: clippy for this platform, coverage with the gate, the doc tests,
                            the C header and the C programs, the Python tools, the Markdown

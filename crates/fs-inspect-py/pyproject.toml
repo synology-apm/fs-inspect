@@ -62,6 +62,9 @@ cache-keys = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A test still running after this many seconds prints every thread's stack (each test takes
+# well under a second): a hang shows where it waits instead of only the job's timeout.
+faulthandler_timeout = 60
 
 [tool.mypy]
 strict = true

@@ -941,8 +941,8 @@ impl DiskSet {
     }
 
     fn close(&self, py: Python<'_>) {
-        let s = py.detach(|| self.0.write().unwrap_or_else(PoisonError::into_inner).take());
-        py.detach(|| drop(s));
+        let s = crate::values::detached(py, || self.0.write().unwrap_or_else(PoisonError::into_inner).take());
+        crate::values::detached(py, || drop(s));
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -1041,7 +1041,7 @@ impl DiskSet {
     #[getter]
     fn diagnostics(&self, py: Python<'_>) -> PyResult<Vec<Py<Diagnostic>>> {
         let s = self.set(py)?;
-        let d = py.detach(|| s.diagnostics());
+        let d = crate::values::detached(py, || s.diagnostics());
         list(py, &d)
     }
 
@@ -1144,7 +1144,9 @@ impl DiskSet {
     fn replace_disk_source(&self, py: Python<'_>, disk: u32, source: SourceArg) -> PyResult<DiskSet> {
         let s = self.set(py)?;
         let src = source.source(py)?;
-        py.detach(|| s.replace_disk_source(fs_inspect::DiskIndex(disk), src, None)).py_err(py).map(DiskSet::of)
+        crate::values::detached(py, || s.replace_disk_source(fs_inspect::DiskIndex(disk), src, None))
+            .py_err(py)
+            .map(DiskSet::of)
     }
 
     #[pyo3(signature = (volume, source, /, *, tail = K(fs_inspect::VolumeTail::Exact)))]
@@ -1157,7 +1159,7 @@ impl DiskSet {
     ) -> PyResult<DiskSet> {
         let s = self.set(py)?;
         let src = source.source(py)?;
-        py.detach(|| s.replace_volume_source(fs_inspect::VolumeIndex(volume), src, tail.0, None))
+        crate::values::detached(py, || s.replace_volume_source(fs_inspect::VolumeIndex(volume), src, tail.0, None))
             .py_err(py)
             .map(DiskSet::of)
     }

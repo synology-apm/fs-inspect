@@ -270,8 +270,8 @@ nothing blocks the event loop.
   `fs_inspect.CancelledError` is what a call raises when a `CancelToken` given to it was
   cancelled.
 - `LoopSource` makes an `AsyncSource` (`async def read_into(offset, buf)`) run on your event
-  loop. A blocking call made on that loop's own thread is refused, not left to wait for
-  itself.
+  loop. While that loop's own thread is in a blocking call, its reads fail (`IoError`) rather
+  than wait for a loop that cannot run them.
 
 ## Building and testing
 

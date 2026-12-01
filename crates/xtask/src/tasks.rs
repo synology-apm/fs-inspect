@@ -11,8 +11,9 @@
 //!   check ([`crate::coverage`]), the doc tests, the C API's checks ([`crate::c_api`]), the
 //!   Python tools and the Markdown links; the `i686` job (a Windows host) the tests as a 32-bit
 //!   build; the `deps` job is `deps`. Without `--job`: the `lint` job, the `tests` job, the
-//!   cross-language scenario ([`crate::parity_run`], which CI runs in its `python` job), then on
-//!   Windows the `i686` job;
+//!   Python binding's checks ([`crate::py_binding`]) and the cross-language scenario
+//!   ([`crate::parity_run`]), both of which CI runs in its `python` job, then on Windows the
+//!   `i686` job;
 //! - `deps [CHECK...]`: `cargo deny check` (deny.toml).
 //!
 //! `test-fast` is [`crate::quick`].
@@ -146,6 +147,7 @@ pub fn test(args: &[String]) -> bool {
             lint_steps(true)
                 && feature_sets()
                 && tests(false)
+                && crate::py_binding::python_binding(&[])
                 && crate::parity_run::parity_run()
                 && (!cfg!(windows) || i686_tests())
         }

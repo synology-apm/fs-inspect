@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import threading
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
@@ -87,14 +86,18 @@ __all__ = [
 ]
 
 
+_ON_LOOP_THREAD = "blocking fs-inspect call on the event loop thread"
+
+
 class LoopSource(Source):
     """The ``Source`` of an ``AsyncSource``: its coroutines run on ``loop``.
 
     fs-inspect calls a source from its own threads; each read is run on ``loop`` and waited
-    for there, so the loop must keep running while fs-inspect reads. Called on the loop's
-    own thread, a read would wait for itself: it fails instead (``IoError``: a blocking
-    fs-inspect call was made on the event loop, use the async classes), as it does once the
-    loop stopped or closed. A failed read fails the call that made it.
+    for there, so the loop must keep running while fs-inspect reads. A read fails
+    (``IoError``) once the loop stopped or closed, and while the loop's own thread is in a
+    blocking fs-inspect call, whatever that call reads: the loop runs no read before the call
+    returns, and the call may be waiting for one. On the loop's thread, use the async
+    classes. A failed read fails the call that made it.
     """
 
     def __init__(self, source: AsyncSource, loop: asyncio.AbstractEventLoop) -> None:
@@ -102,9 +105,6 @@ class LoopSource(Source):
             raise TypeError(f"LoopSource reads an AsyncSource, not {type(source).__name__}")
         self._source = source
         self._loop = loop
-        # Set while the loop's own thread is in a fs-inspect call that read this source: reads
-        # waiting for the loop from other threads give up rather than wait for ever.
-        self._loop_blocked = threading.Event()
         kind = type(source)
         self._has_ranges = kind.data_ranges is not AsyncSource.data_ranges
         self._has_parts = kind.read_parts is not AsyncSource.read_parts
@@ -145,16 +145,12 @@ class LoopSource(Source):
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
-        if running is self._loop:
-            self._loop_blocked.set()
-            # Runs once the blocking call has returned and the loop runs again.
-            self._loop.call_soon(self._loop_blocked.clear)
-            raise IoError("blocking fs-inspect call on the event loop thread")
+        if running is self._loop or _native._loop_blocked(self._loop):  # type: ignore[attr-defined]
+            raise IoError(_ON_LOOP_THREAD)
         if self._loop.is_closed():
             raise IoError("the source's event loop is closed")
         if not self._loop.is_running():
             raise IoError("the source's event loop stopped")
-        blocked = self._loop_blocked
 
         async def run() -> T:
             return await read()
@@ -165,16 +161,19 @@ class LoopSource(Source):
         except RuntimeError as e:
             coro.close()
             raise IoError("the source's event loop is closed") from e
-        # Waits until the read ends, also when fs-inspect cancels (the buffer must outlive
-        # it); gives up when the loop stops running, or is blocked waiting for this call.
+        # Waits until the read ends, also when fs-inspect cancels; gives up as the class says.
+        # Cancelling `fut` cancels the read's task even once it started (it fails only for a
+        # read that just ended, whose result the next wait returns); the buffer fs-inspect lent
+        # stays valid while the coroutine keeps a view of it.
         while True:
             try:
                 return fut.result(timeout=0.05)
             except concurrent.futures.TimeoutError:
                 stopped = self._loop.is_closed() or not self._loop.is_running()
-                if (stopped or blocked.is_set()) and fut.cancel():
-                    why = "stopped" if stopped else "is blocked in a fs-inspect call"
-                    raise IoError(f"the source's event loop {why}") from None
+                blocked = not stopped and _native._loop_blocked(self._loop)  # type: ignore[attr-defined]
+                if (stopped or blocked) and fut.cancel():
+                    why = _ON_LOOP_THREAD if blocked else "the source's event loop stopped"
+                    raise IoError(why) from None
 
 
 async def disk_id(

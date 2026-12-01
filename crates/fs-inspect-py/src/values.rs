@@ -5,6 +5,7 @@
 use fs_inspect::fs as rfs;
 use fs_inspect::unstable::TimestampExt;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyFrozenSet, PyList, PyTuple};
 
 use crate::errors::{IntoPy, value as err_value};
@@ -442,8 +443,8 @@ impl<T: Clone + Send + Sync> Held<T> {
 
     /// Lets the value go (dropped detached, outside the lock); closing again does nothing.
     pub fn close(&self, py: Python<'_>) {
-        let v = py.detach(|| self.value.write().unwrap_or_else(std::sync::PoisonError::into_inner).take());
-        py.detach(move || drop(v));
+        let v = detached(py, || self.value.write().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+        detached(py, move || drop(v));
     }
 }
 
@@ -491,7 +492,77 @@ pub fn cancellable<T: Send>(
     f: impl FnOnce(Option<&fs_inspect::CancelToken>) -> T + Send,
 ) -> T {
     let token = cancel.map(|c| &c.0);
-    py.detach(|| f(token))
+    detached(py, || f(token))
+}
+
+/// The asyncio event loops whose own thread is in a call of this module, by address, once per
+/// call. A `fs_inspect.aio.LoopSource` read waiting for such a loop gives up ([`loop_blocked`]):
+/// the loop runs it only once the call returns, and the call may be waiting for it.
+static BLOCKED_LOOPS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// `f` run detached from Python, the event loop running on this thread (if any) in
+/// [`BLOCKED_LOOPS`] meanwhile: the binding's only way to detach (`clippy.toml` forbids
+/// `Python::detach`).
+pub fn detached<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
+    let _blocked = running_loop(py).map(LoopBlocked::enter);
+    #[expect(clippy::disallowed_methods, reason = "the one place the binding detaches")]
+    py.detach(f)
+}
+
+/// The address of the asyncio event loop running on this thread; none before asyncio is
+/// imported or when asking fails. Asked on every detach (a cursor's once per entry), so the
+/// module table and `asyncio._get_running_loop` are looked up once.
+fn running_loop(py: Python<'_>) -> Option<usize> {
+    static MODULES: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
+    static GET_RUNNING: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let get = match GET_RUNNING.get(py) {
+        Some(get) => get,
+        None => {
+            let modules = MODULES
+                .get_or_try_init(py, || -> PyResult<_> {
+                    Ok(py.import("sys")?.getattr("modules")?.cast_into::<PyDict>()?.unbind())
+                })
+                .ok()?;
+            let asyncio = modules.bind(py).get_item(pyo3::intern!(py, "asyncio")).ok()??;
+            let get = asyncio.getattr("_get_running_loop").ok()?.unbind();
+            GET_RUNNING.get_or_init(py, || get)
+        }
+    };
+    let running = get.bind(py).call0().ok()?;
+    (!running.is_none()).then(|| running.as_ptr() as usize)
+}
+
+/// A loop in [`BLOCKED_LOOPS`] until dropped. Its address names it meanwhile: the loop runs on
+/// the thread holding this.
+struct LoopBlocked(usize);
+
+impl LoopBlocked {
+    fn enter(running: usize) -> Self {
+        blocked_loops().push(running);
+        LoopBlocked(running)
+    }
+}
+
+impl Drop for LoopBlocked {
+    fn drop(&mut self) {
+        let mut loops = blocked_loops();
+        if let Some(i) = loops.iter().position(|l| *l == self.0) {
+            loops.swap_remove(i);
+        }
+    }
+}
+
+/// [`BLOCKED_LOOPS`], locked; never held while calling Python, so a thread holding the GIL
+/// waits for it only briefly.
+fn blocked_loops() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    BLOCKED_LOOPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether `event_loop`'s own thread is in a call of this module ([`BLOCKED_LOOPS`]).
+#[pyfunction]
+#[pyo3(name = "_loop_blocked")]
+fn loop_blocked(event_loop: &Bound<'_, PyAny>) -> bool {
+    blocked_loops().contains(&(event_loop.as_ptr() as usize))
 }
 
 // ---- ranges, names, nodes, times ----
@@ -1370,6 +1441,7 @@ impl Wrap for fs_inspect::fs::Usage {
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rebuild, m)?)?;
+    m.add_function(wrap_pyfunction!(loop_blocked, m)?)?;
     m.add_class::<CancelToken>()?;
     m.add_class::<ByteRange>()?;
     m.add_class::<Name>()?;

@@ -220,8 +220,8 @@ def test_a_blocking_call_on_the_loop_thread_is_refused(ntfs_image: Image) -> Non
 
     async def main() -> None:
         src = LoopSource(AsyncMem(data), asyncio.get_running_loop())
-        # The sync API on the loop's thread: the source refuses rather than wait for itself,
-        # a failed read that fails the call.
+        # The sync API on the loop's thread: the source's reads fail rather than wait for the
+        # loop, which fails the call.
         with fi.DiskSet.open([fi.DiskSpec.source(src).raw()]) as d:
             with pytest.raises(fi.IoError, match="on the event loop thread"):
                 d.volumes()
@@ -232,6 +232,118 @@ def test_a_blocking_call_on_the_loop_thread_is_refused(ntfs_image: Image) -> Non
         d2, fs = await browse([fi.DiskSpec.source(src).raw()])
         async with d2:
             assert await sha_of(fs, "/plain.bin") == PLAIN_SHA
+
+    asyncio.run(main())
+
+
+class OffThread(fi.Source):
+    """`inner`'s reads, each made on a thread of its own: whichever thread fs-inspect reads
+    from, the loop source never runs on its loop's thread."""
+
+    def __init__(self, inner: LoopSource) -> None:
+        self.inner = inner
+
+    @property
+    def size(self) -> int:
+        return self.inner.size
+
+    def read_into(self, offset: int, buf: memoryview, /) -> int:
+        got: list[int | BaseException] = []
+
+        def read() -> None:
+            try:
+                got.append(self.inner.read_into(offset, buf))
+            except BaseException as e:
+                got.append(e)
+
+        t = threading.Thread(target=read)
+        t.start()
+        t.join(10)
+        assert got, "the read neither ended nor gave up"
+        if isinstance(got[0], BaseException):
+            raise got[0]
+        return got[0]
+
+
+def test_a_blocking_call_on_the_loop_thread_fails_reads_from_other_threads(
+    ntfs_image: Image,
+) -> None:
+    data, _ = ntfs_image
+
+    async def main() -> None:
+        src = OffThread(LoopSource(AsyncMem(data), asyncio.get_running_loop()))
+        # Each read gives up rather than wait for the loop, whose thread is in the call.
+        with (
+            fi.DiskSet.open([fi.DiskSpec.source(src).raw()]) as d,
+            pytest.raises(fi.IoError, match="on the event loop thread"),
+        ):
+            d.volumes()
+        # Once the loop runs again, the same source reads.
+        d2, fs = await browse([fi.DiskSpec.source(src).raw()])
+        async with d2:
+            assert await sha_of(fs, "/plain.bin") == PLAIN_SHA
+
+    asyncio.run(main())
+
+
+def test_a_read_the_loop_started_gives_up_when_the_loop_thread_waits_for_it() -> None:
+    began, cancelled = threading.Event(), threading.Event()
+
+    class Stuck(AsyncSource):
+        """Reads that start on the loop and end only when cancelled."""
+
+        @property
+        def size(self) -> int:
+            return 1 << 20
+
+        async def read_into(self, offset: int, buf: memoryview, /) -> int:
+            began.set()
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return len(buf)
+
+    async def main() -> None:
+        src = LoopSource(Stuck(), asyncio.get_running_loop())
+        got: list[BaseException | int] = []
+
+        def read() -> None:
+            try:
+                got.append(src.read_into(0, memoryview(bytearray(512))))
+            except BaseException as e:
+                got.append(e)
+
+        reader = threading.Thread(target=read)
+        reader.start()
+        assert await asyncio.to_thread(began.wait, 10), "the read started on the loop"
+
+        class WaitsForTheRead(fi.Source):
+            """A disk whose reads wait for the read the loop started."""
+
+            @property
+            def size(self) -> int:
+                return 1 << 20
+
+            def read_into(self, offset: int, buf: memoryview, /) -> int:
+                reader.join(10)
+                assert got, "the started read neither ended nor gave up"
+                raise got[0] if isinstance(got[0], BaseException) else AssertionError(got[0])
+
+        # The loop's thread waits in a call for a read only the loop can end: the read gives
+        # up, which fails the call.
+        with (
+            fi.DiskSet.open([fi.DiskSpec.source(WaitsForTheRead()).raw()]) as d,
+            pytest.raises(fi.IoError, match="on the event loop thread"),
+        ):
+            d.volumes()
+        # Once the loop runs again, the read's task is cancelled.
+        for _ in range(10):
+            if cancelled.is_set():
+                break
+            await asyncio.sleep(0)
+        assert cancelled.is_set()
 
     asyncio.run(main())
 

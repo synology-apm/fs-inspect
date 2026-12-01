@@ -6,4 +6,5 @@ allow-indexing-slicing-in-tests = true
 # test's too (one made by hand under temp_dir() stays behind when the test fails).
 disallowed-methods = [
   { path = "std::env::temp_dir", reason = "use tempfile (removed when dropped, also on a failure)" },
+  { path = "pyo3::marker::Python::detach", reason = "use crate::values::detached: a LoopSource read must know when its loop's thread is in the call" },
 ]

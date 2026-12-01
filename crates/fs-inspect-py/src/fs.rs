@@ -411,7 +411,7 @@ impl Listing {
     /// Every entry's id, in order.
     #[getter]
     fn ids(&self, py: Python<'_>) -> Vec<String> {
-        py.detach(|| self.0.entries().iter().map(|e| e.id().to_string()).collect())
+        crate::values::detached(py, || self.0.entries().iter().map(|e| e.id().to_string()).collect())
     }
     #[getter]
     fn is_whole(&self) -> bool {
@@ -423,7 +423,7 @@ impl Listing {
     }
     #[pyo3(signature = (order = None))]
     fn order(&self, py: Python<'_>, order: Option<K<rfs::DirOrder>>) -> Vec<u64> {
-        py.detach(|| self.0.order(order.map_or(rfs::DirOrder::default(), |o| o.0)))
+        crate::values::detached(py, || self.0.order(order.map_or(rfs::DirOrder::default(), |o| o.0)))
     }
     #[pyo3(signature = (node, /))]
     fn position(&self, node: NodeId) -> Option<u64> {
@@ -706,7 +706,7 @@ impl DirCursor {
     /// Lets the cursor go: what it holds is freed; using it again raises.
     fn close(&self, py: Python<'_>) {
         self.closed.store(true, Ordering::Release);
-        let ahead = py.detach(|| {
+        let ahead = crate::values::detached(py, || {
             let mut c = lock(&self.inner);
             c.cursor = None;
             std::mem::take(&mut c.ahead)
@@ -731,7 +731,7 @@ impl DirCursor {
     /// token (the one given to `Fs.dir`).
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<Listed>>> {
         self.open(py)?;
-        let next = py.detach(|| {
+        let next = crate::values::detached(py, || {
             let mut c = lock(&self.inner);
             let next = c.ahead.pop_front();
             if next.is_some() {
@@ -742,16 +742,15 @@ impl DirCursor {
         if next.is_some() {
             return Ok(next);
         }
-        let got = py
-            .detach(|| -> fs_inspect::Result<Vec<rfs::Listed>> {
-                let mut c = lock(&self.inner);
-                c.get()?.read(CURSOR_BATCH, None)
-            })
-            .py_err(py)?;
+        let got = crate::values::detached(py, || -> fs_inspect::Result<Vec<rfs::Listed>> {
+            let mut c = lock(&self.inner);
+            c.get()?.read(CURSOR_BATCH, None)
+        })
+        .py_err(py)?;
         let mut got = batch(py, got)?.into_iter();
         let first = got.next();
         let rest: VecDeque<Py<Listed>> = got.collect();
-        py.detach(|| {
+        crate::values::detached(py, || {
             let mut c = lock(&self.inner);
             if let Some(r) = c.cursor.as_ref() {
                 self.position.store(r.position() - rest.len() as u64, Ordering::Release);
@@ -1115,13 +1114,13 @@ impl ReadAhead {
     #[pyo3(signature = (dir, /))]
     fn forget(&self, py: Python<'_>, dir: NodeId) -> PyResult<()> {
         let r = self.open(py)?;
-        py.detach(|| r.forget(dir.into()));
+        crate::values::detached(py, || r.forget(dir.into()));
         Ok(())
     }
 
     fn clear(&self, py: Python<'_>) -> PyResult<()> {
         let r = self.open(py)?;
-        py.detach(|| r.clear());
+        crate::values::detached(py, || r.clear());
         Ok(())
     }
 

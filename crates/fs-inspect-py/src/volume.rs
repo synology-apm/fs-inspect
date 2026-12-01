@@ -299,7 +299,7 @@ impl Map {
     }
     #[pyo3(signature = (block_class, /))]
     fn ranges(&self, py: Python<'_>, block_class: K<fs_inspect::BlockClass>) -> PyResult<Vec<Py<ByteRange>>> {
-        let r = py.detach(|| self.0.ranges(block_class.0));
+        let r = crate::values::detached(py, || self.0.ranges(block_class.0));
         ranges(py, &r)
     }
     #[pyo3(signature = (block_class, unit = None, /))]
@@ -310,7 +310,7 @@ impl Map {
         unit: Option<NonZeroU64>,
     ) -> PyResult<Blocks> {
         let unit = unit_arg(py, unit)?;
-        py.detach(|| self.0.blocks(block_class.0, unit)).py_err(py).map(Blocks)
+        crate::values::detached(py, || self.0.blocks(block_class.0, unit)).py_err(py).map(Blocks)
     }
     #[pyo3(signature = (block_class, unit = None, /))]
     fn bitmap(
@@ -320,7 +320,7 @@ impl Map {
         unit: Option<NonZeroU64>,
     ) -> PyResult<Bitmap> {
         let unit = unit_arg(py, unit)?;
-        let b = py.detach(|| self.0.bitmap(block_class.0, unit)).py_err(py)?;
+        let b = crate::values::detached(py, || self.0.bitmap(block_class.0, unit)).py_err(py)?;
         Ok(Bitmap { shape: shape(&b.shape()), bits: PyBytes::new(py, b.bits()).unbind() })
     }
     #[pyo3(signature = (unit = None, /))]
@@ -393,7 +393,7 @@ impl Volume {
     #[getter]
     fn diagnostics(&self, py: Python<'_>) -> PyResult<Vec<Py<Diagnostic>>> {
         let v = self.handle(py)?;
-        let d = py.detach(|| v.diagnostics());
+        let d = crate::values::detached(py, || v.diagnostics());
         list(py, &d)
     }
 
