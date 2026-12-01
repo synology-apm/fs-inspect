@@ -36,6 +36,9 @@
 //!   mount point names, by depth and path; then the others. Ties go by group (the disks in
 //!   order, then the containers) and place in it.
 //!
+//! A catalog is what the volumes are, not handles to them: [`DiskSet::browse`] opens the one
+//! a [`CatalogVolume::id`] names, sharing the file system the catalog opened to describe it.
+//!
 //! What is listed: every volume holding a file system to browse, whether it reads or not
 //! ([`CatalogVolume::state`] says why not), and a volume a guest mounts whose file system is not
 //! recognized. A volume holding nothing to browse (raw, swap, an XFS log) that no guest mounts is
@@ -53,13 +56,16 @@ mod naming;
 mod scan;
 
 use crate::CancelToken;
-use crate::fs::{FsHandle, NodeId, RootId};
+use crate::fs::{BrowseOptions, FsHandle, NodeId, RootId};
 use crate::guest::{GuestOs, MountPoint};
-use crate::set::{ContainerIndex, ContainerKind, DiskIndex, DiskProblem, DiskSet, Readability, VolumeIndex};
-use fs_inspect_core::{FsKind, Result};
+use crate::set::{
+    ContainerIndex, ContainerKind, DiskIndex, DiskProblem, DiskSet, Readability, VolumeEntry, VolumeIndex,
+};
+use fs_inspect_core::Named;
+use fs_inspect_core::{Error, FsKind, Result};
 
 /// A set's volumes ([`DiskSet::catalog`]).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Catalog {
     /// Every volume, in the order a guest shows them (see the [module](crate::catalog)).
@@ -87,7 +93,7 @@ fs_inspect_io::tagged_enum! {
 }
 
 /// A disk's or a container's volumes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CatalogGroup {
     pub of: GroupOf,
@@ -110,16 +116,51 @@ pub struct CatalogGroup {
 /// (a partition GUID, a disk signature and offset, a logical volume or pool UUID, a place on the
 /// disks), never of what is inside the volume. Not always a set volume's key: an APFS volume's
 /// is its container's with `-vol-{index}`, its place in the container's `nx_fs_oid[]`.
-/// [`DiskSet::find_volume`](crate::DiskSet::find_volume) takes it (an APFS volume's names its
-/// container).
+/// [`DiskSet::browse`] opens the volume it names;
+/// [`DiskSet::find_volume`](crate::DiskSet::find_volume) takes it too (an APFS volume's names
+/// its container). Kept as text, it is read again with [`parse`](str::parse), which takes only
+/// `[a-z0-9-]`: which volume it names, if any, only the set tells.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(transparent)]
-pub struct CatalogVolumeId(pub(crate) String);
+pub struct CatalogVolumeId(String);
+
+impl std::str::FromStr for CatalogVolumeId {
+    type Err = Error;
+
+    fn from_str(id: &str) -> Result<Self> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return Err(Error::invalid_argument(format!("{id:?} is no catalog volume id ([a-z0-9-])")));
+        }
+        Ok(CatalogVolumeId(id.to_owned()))
+    }
+}
 
 impl CatalogVolumeId {
+    /// The id of APFS volume `place` (its place in the container's `nx_fs_oid[]`) of the
+    /// container whose set volume key is `container`.
+    pub(crate) fn apfs(container: &str, place: u64) -> String {
+        format!("{container}{APFS_PLACE}{place}")
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// What separates an APFS volume's id from its container's key ([`CatalogVolumeId::apfs`]).
+const APFS_PLACE: &str = "-vol-";
+
+/// The volume of `volumes` catalog volume `id` names, and the APFS volume of it (its place in
+/// the container) when it is one: an id is a volume's key, or an APFS container's with
+/// `-vol-{index}` (a volume's own key can read the same way: an LV named `x-vol-2` is that LV).
+pub(crate) fn catalog_target<'v>(volumes: &'v [VolumeEntry], id: &str) -> Option<(&'v VolumeEntry, Option<RootId>)> {
+    if let Some(v) = volumes.iter().find(|v| v.key == id && v.fs_kind != Some(FsKind::Apfs)) {
+        return Some((v, None));
+    }
+    let (key, place) = id.rsplit_once(APFS_PLACE)?;
+    let place = place.parse().ok()?;
+    let v = volumes.iter().find(|v| v.key == key && v.fs_kind == Some(FsKind::Apfs))?;
+    Some((v, Some(RootId(place))))
 }
 
 impl AsRef<str> for CatalogVolumeId {
@@ -162,7 +203,7 @@ pub struct CatalogDisk {
 }
 
 /// A volume.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CatalogVolume {
     pub volume: VolumeIndex,
@@ -173,42 +214,45 @@ pub struct CatalogVolume {
     /// identity is its `id`.
     pub name: String,
     /// Its identity, the same however the disks are given and whatever of them can be read.
-    /// [`DiskSet::find_volume`](crate::DiskSet::find_volume) takes it.
+    /// [`DiskSet::browse`] opens it.
     pub id: CatalogVolumeId,
     /// The file system the set's probe recognized
     /// ([`VolumeEntry::fs_kind`](crate::VolumeEntry::fs_kind)), whether it reads or not.
     pub fs_kind: Option<FsKind>,
     /// The file system's label (an APFS volume's name).
     pub label: Option<String>,
+    /// Bytes its file system spans ([`FsInfo::size`](crate::FsInfo::size)), an APFS volume's
+    /// being its container's, when it opened; `None` when it did not. Known from opening it:
+    /// no read of its own.
+    pub size: Option<u64>,
     /// The guest mount it is named after.
     pub mount: Option<CatalogMount>,
     /// The disks it lives on, by place in the set (from 0), sorted.
     pub disks: Vec<DiskIndex>,
-    /// Its file system and the root it shows, opened; or why it cannot be read.
+    /// Whether its file system and the root it shows opened, or why they cannot be read.
     pub state: CatalogState,
 }
 
 fs_inspect_io::tagged_enum! {
     /// Whether a catalog volume reads ([`CatalogVolume::state`]).
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CatalogState ("catalog state") kind CatalogStateKind {
-        /// Its file system, opened, and the root it shows; read in full, or through redundancy
+        /// Its file system opened and the root it shows reads: in full, or through redundancy
         /// with members missing ([`Readability::Degraded`]).
-        Readable { root: Box<CatalogRoot>, readability: Readability } = 1 => "readable",
+        Readable { readability: Readability } = 1 => "readable",
         /// Why it cannot be read.
         Unreadable(DiskProblem) = 2 => "unreadable",
     }
 }
 
-/// A volume's file system and the root a catalog shows of it: the default root (btrfs's
-/// default subvolume, a ZFS pool's root dataset), an APFS volume.
+/// A catalog volume's file system opened to browse ([`DiskSet::browse`]), and the root the
+/// catalog shows of it: the default root (btrfs's default subvolume, a ZFS pool's root
+/// dataset), an APFS volume.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CatalogRoot {
     pub fs: FsHandle,
-    /// The root ([`RootInfo::root`](crate::fs::RootInfo::root)).
-    pub root: RootId,
-    /// Its root directory.
+    /// The root's directory (its root: [`NodeId::root`]).
     pub node: NodeId,
 }
 
@@ -234,12 +278,13 @@ fs_inspect_io::tagged_enum! {
 
 impl DiskSet {
     /// The set's volumes listed, laid out in groups and named as its guest systems know them
-    /// (see the [module](crate::catalog)). Each readable volume's file system is opened
-    /// (several at a time) and handed out with it. Fails when cancelled, or when a source
-    /// fails (an error of [`Scope::Source`](crate::Scope::Source)): reading a partition table,
-    /// where a container's metadata may be, the guest systems or a volume's file system; the
-    /// error says which disk or volume. Such a failure is not kept: calling again reads again.
-    /// What of the guest systems cannot be read is in [`Catalog::problems`], the details in
+    /// (see the [module](crate::catalog)). Each volume's file system is opened (several at a
+    /// time) to tell what it is and whether it reads; [`browse`](Self::browse) hands it out.
+    /// Fails when cancelled, or when a source fails (an error of
+    /// [`Scope::Source`](crate::Scope::Source)): reading a partition table, where a container's
+    /// metadata may be, the guest systems or a volume's file system; the error says which disk
+    /// or volume. Such a failure is not kept: calling again reads again. What of the guest
+    /// systems cannot be read is in [`Catalog::problems`], the details in
     /// [`diagnostics`](Self::diagnostics).
     pub fn catalog(&self, cancel: Option<&CancelToken>) -> Result<Catalog> {
         fs_inspect_io::cancel::with_bound(cancel, || {
@@ -254,5 +299,48 @@ impl DiskSet {
             let (volumes, groups) = layout::assemble(found, &layout, &names, &order);
             Ok(Catalog { volumes, groups, disks, problems })
         })
+    }
+
+    /// The file system of the catalog volume `id` names, opened to browse as `opts` says, and
+    /// the root the catalog shows of it: the same file system the [catalog](Self::catalog)
+    /// opened (opening is kept per set, see [`open_volume`](Self::open_volume)). `NotFound`
+    /// when no volume of the set has that id; when the volume cannot be read, the error of
+    /// what its catalog state says ([`DiskProblem::error_kind`](crate::DiskProblem::error_kind)),
+    /// or the error a source gave. Fails when cancelled.
+    pub fn browse(
+        &self,
+        id: &CatalogVolumeId,
+        opts: &BrowseOptions,
+        cancel: Option<&CancelToken>,
+    ) -> Result<CatalogRoot> {
+        fs_inspect_io::cancel::with_bound(cancel, || {
+            let (v, apfs) = self.catalog_volume(id)?;
+            let unreadable = |why: crate::DiskProblem| {
+                Error::new(why.error_kind(), format!("volume {id} cannot be read ({})", why.as_str()))
+            };
+            let (fs, roots) = match scan::open(self, &v, opts)? {
+                scan::Opened::Open { handle, roots, .. } => (*handle, roots),
+                scan::Opened::Nothing => return Err(unreadable(crate::DiskProblem::Unrecognized)),
+                scan::Opened::Unreadable(why) => return Err(unreadable(why)),
+            };
+            let r = match apfs {
+                Some(n) => roots
+                    .into_iter()
+                    .find(|r| r.root.0 == n.0)
+                    .ok_or_else(|| Error::not_found(format!("no catalog volume {id} on these disks")))?,
+                None => roots.into_iter().next().ok_or_else(|| unreadable(crate::DiskProblem::Damaged))?,
+            };
+            match scan::root_state(&r, &v.key, v.readable)? {
+                CatalogState::Readable { .. } => Ok(CatalogRoot { fs, node: r.node }),
+                CatalogState::Unreadable(why) => Err(unreadable(why)),
+            }
+        })
+    }
+
+    /// The set volume a catalog volume `id` names ([`catalog_target`]).
+    fn catalog_volume(&self, id: &CatalogVolumeId) -> Result<(crate::VolumeEntry, Option<RootId>)> {
+        catalog_target(self.volumes(None)?, id.as_str())
+            .map(|(v, apfs)| (v.clone(), apfs))
+            .ok_or_else(|| Error::not_found(format!("no catalog volume {id} on these disks")))
     }
 }

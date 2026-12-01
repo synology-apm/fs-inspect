@@ -35,7 +35,7 @@ use crate::format::btree::{
 use crate::format::btree::{Seal, SealHash};
 use crate::format::extent::extents_of;
 use crate::format::fs::ApfsFs;
-use crate::format::omap::{Omap, Virtual, seal_of};
+use crate::format::omap::{ObjectMap, Virtual, seal_of};
 use crate::format::records::{
     APFS_FILE_INFO_DATA_HASH, APFS_TYPE_FILE_EXTENT, APFS_TYPE_FILE_INFO, APFS_TYPE_INODE, APFS_TYPE_SIBLING_LINK,
     APFS_TYPE_SNAP_METADATA, APFS_TYPE_XATTR, ApfsSuperblock, FileExtent, Inode, J_FILE_INFO_LBA_MASK, OBJ_ID_MASK,
@@ -86,7 +86,8 @@ const UNKNOWN_COUNT: i64 = 1 << 40;
 #[derive(Debug, Clone)]
 pub struct LookupVolume {
     pub(crate) vol: Volume,
-    omap: std::sync::Arc<Omap>,
+    /// Its object map, searched per object.
+    omap: std::sync::Arc<ObjectMap>,
     /// The seal of its hashed trees (sealed).
     seal: Option<Seal>,
     /// Its snapshots, oldest first (read once, by the first lookup).
@@ -276,8 +277,8 @@ impl LookupVolume {
     /// of objects `ids` (in order) of types `APFS_TYPE_INODE..=last` not cached yet, up to
     /// [`LEAF_BATCH`] of them, together: how many of `ids`, from the first, they cover (at least
     /// one when there are ids). Nothing is reported here: what does not read is left to the
-    /// lookups that follow.
-    pub(crate) fn cache_leaves(&self, r: &Reader, ids: &[u64], last: u8) -> usize {
+    /// lookups that follow. Fails only when cancelled.
+    pub(crate) fn cache_leaves(&self, r: &Reader, ids: &[u64], last: u8) -> Result<usize> {
         let virt = self.virt(r);
         let res = self.fs_tree(&virt);
         let (mut want, mut covered) = (Vec::new(), 0);
@@ -292,11 +293,20 @@ impl LookupVolume {
                     Ordering::Equal
                 })
             };
-            let Ok(leaves) =
-                range_leaves(r, self.vol.sb.root_tree_oid, res, OBJECT_TYPE_FSTREE, StructureKind::ApfsFsTree, &cmp)
-            else {
-                covered += 1;
-                continue;
+            let leaves = match range_leaves(
+                r,
+                self.vol.sb.root_tree_oid,
+                res,
+                OBJECT_TYPE_FSTREE,
+                StructureKind::ApfsFsTree,
+                &cmp,
+            ) {
+                Ok(leaves) => leaves,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => {
+                    covered += 1;
+                    continue;
+                }
             };
             let new: Vec<u64> = leaves.into_iter().filter(|a| !r.cached(*a) && !want.contains(a)).collect();
             if !want.is_empty() && want.len() + new.len() > LEAF_BATCH {
@@ -305,8 +315,8 @@ impl LookupVolume {
             want.extend(new.into_iter().take(LEAF_BATCH));
             covered += 1;
         }
-        r.prefetch(&want);
-        covered.max(ids.len().min(1))
+        r.prefetch(&want)?;
+        Ok(covered.max(ids.len().min(1)))
     }
 
     /// The entries of directory `id` in key order (none when it is not a directory), until `f`
@@ -482,7 +492,12 @@ impl LookupVolume {
                         r.read_obj(sblock, sblock, OBJECT_TYPE_FS, StructureKind::ApfsSnapshotVolumeSuperblock)?;
                     let mut vol = self.vol.clone();
                     vol.sb = ApfsSuperblock::parse(&b)?;
-                    let omap = r.omap(self.vol.sb.omap_oid, xid, StructureKind::ApfsVolumeObjectMap)?;
+                    let omap = std::sync::Arc::new(ObjectMap::open(
+                        r,
+                        self.vol.sb.omap_oid,
+                        xid,
+                        StructureKind::ApfsVolumeObjectMap,
+                    )?);
                     let seal = seal_of(r, &omap, &vol.sb)?;
                     out.push(Snapshot {
                         name,
@@ -681,9 +696,21 @@ impl ApfsFs {
     }
 
     fn read_lookups(&self) -> Result<Lookups> {
-        let c = Container::open(self)?;
+        let c = Container::open(self, crate::format::btree::ObjectLog::default())?;
+        // Each readable volume's object map and seal, read at once.
+        let mut maps = c
+            .reader
+            .each(&c.slots, |slot| match slot {
+                Slot::Ok(v) if !v.sb.encrypted() => Some(
+                    ObjectMap::open(&c.reader, v.sb.omap_oid, c.xid, StructureKind::ApfsVolumeObjectMap)
+                        .and_then(|omap| Ok((seal_of(&c.reader, &omap, &v.sb)?, std::sync::Arc::new(omap)))),
+                ),
+                _ => None,
+            })
+            .into_iter();
         let (mut vols, mut encrypted, mut unreadable, mut roots) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for slot in &c.slots {
+            let map = maps.next().flatten();
             let v = match slot {
                 Slot::Ok(v) => v,
                 Slot::Bad { index, error, .. } => {
@@ -720,10 +747,7 @@ impl ApfsFs {
                 continue;
             }
             // One volume's object map or seal that cannot be read is that volume's damage.
-            let read = c
-                .reader
-                .omap(v.sb.omap_oid, c.xid, StructureKind::ApfsVolumeObjectMap)
-                .and_then(|omap| Ok((seal_of(&c.reader, &omap, &v.sb)?, omap)));
+            let Some(read) = map else { continue };
             match read {
                 Ok((seal, omap)) => {
                     vols.push(LookupVolume { vol: (**v).clone(), omap, seal, snapshots: OnceLock::new() })

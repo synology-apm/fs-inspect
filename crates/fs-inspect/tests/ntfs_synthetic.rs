@@ -10,7 +10,7 @@ use fs_inspect::{
 };
 use fs_inspect_io::MemSource;
 use fs_inspect_testkit::disk::{self, DiskPart};
-use fs_inspect_testkit::{Placement, ROOT, SyntheticVolume, VolumeSpec};
+use fs_inspect_testkit::{EXTEND, Placement, ROOT, SyntheticVolume, VolumeSpec};
 use std::sync::Arc;
 
 fn volume() -> SyntheticVolume {
@@ -154,6 +154,24 @@ fn pattern_exclusions() {
     assert!(d.iter().any(|d| d.severity == fs_inspect_core::Severity::Warning && d.message.contains("depth")), "{d:?}");
     let d = diag_of(&["/*.nomatch"]);
     assert!(d.iter().any(|d| d.severity == fs_inspect_core::Severity::Info && d.message.contains("no file matches")));
+}
+
+/// A file of the `$Extend` tree is the file system's own, which no stat marks (only `$Extend`
+/// itself, a reserved record): it is not a regular file's content (the walk does not go into
+/// `$Extend`), and excluding it by path leaves it in.
+#[test]
+fn the_extend_tree_is_neither_file_content_nor_excluded() {
+    let mut v = SyntheticVolume::format(VolumeSpec { clusters: 4096, ..Default::default() });
+    v.create_file(ROOT, "user.bin", 100_000, 1, Placement::FirstFit);
+    let deleted = v.create_dir(EXTEND, "$Deleted");
+    v.create_file(deleted, "open.bin", 100_000, 2, Placement::FirstFit);
+    let set = bare(&v);
+    let content = set.open_volume(VolumeIndex(0), None).unwrap().file_content(None).unwrap();
+    let bytes: u64 = content.ranges.iter().map(|r| r.length).sum();
+    assert_eq!((content.files, bytes), (1, 100_000));
+    let all = used_ranges(&set, VolumeIndex(0), &VolumeMapOptions::default());
+    assert_eq!(used_ranges(&set, VolumeIndex(0), &excluding(&["/$Extend/$Deleted/open.bin"])), all);
+    assert_ne!(used_ranges(&set, VolumeIndex(0), &excluding(&["/user.bin"])), all);
 }
 
 #[test]

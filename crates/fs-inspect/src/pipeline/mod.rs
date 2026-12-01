@@ -25,7 +25,7 @@ use exclude::exclusions;
 use recovery::RecoveryAware;
 
 use fs_inspect_core::range::{Coalesce, Intersect, Merge, Subtract, intersect};
-use fs_inspect_core::range::{subtract, union};
+use fs_inspect_core::range::{complement, sort_coalesce, subtract, union};
 use fs_inspect_core::{ByteRange, DiagCode, Error, Result, VolumeMap};
 use std::sync::Arc;
 use tail::trailing_metadata;
@@ -188,18 +188,24 @@ fn list(vol: &Volume, exclude: &ExcludeOptions, zero: ZeroDetail) -> Result<Allo
     Ok(Allocation { alloc, failed, past_end, zero, excluded, window, fs_end })
 }
 
-/// The exact map of `vol` (see [`Volume::map`](crate::Volume::map)).
-pub(crate) fn map(vol: &Volume, exclude: &ExcludeOptions, zero: ZeroDetail) -> Result<VolumeMap> {
+/// The allocation of `vol` as its map takes it, and the end of the map: an allocated block past
+/// the end of a short image, or a listing that stopped early, is the error.
+fn mapped(vol: &Volume, exclude: &ExcludeOptions, zero: ZeroDetail) -> Result<(Arc<Allocation>, u64)> {
     let a = allocation(vol, exclude, zero)?;
     let window = a.window.max(a.fs_end);
-    let readable = vol.source().size();
     // The scan refuses an allocated block past the end of a short image.
     if let Some(at) = a.past_end {
-        return Err(Error::used_past_end(readable, window, at));
+        return Err(Error::used_past_end(vol.source().size(), window, at));
     }
     if let Some(e) = &a.failed {
         return Err(e.clone());
     }
+    Ok((a, window))
+}
+
+/// The exact map of `vol` (see [`Volume::map`](crate::Volume::map)).
+pub(crate) fn map(vol: &Volume, exclude: &ExcludeOptions, zero: ZeroDetail) -> Result<VolumeMap> {
+    let (a, window) = mapped(vol, exclude, zero)?;
     let alloc = a.alloc.clone();
     let (data, lacked): (Vec<ByteRange>, Vec<ByteRange>) =
         match vol.source().allocated_in(ByteRange::new(0, vol.source().size()))? {
@@ -209,6 +215,16 @@ pub(crate) fn map(vol: &Volume, exclude: &ExcludeOptions, zero: ZeroDetail) -> R
     let zero: Vec<ByteRange> = subtract(union(a.zero.iter().copied(), lacked), data.iter().copied()).collect();
     let excluded: Vec<ByteRange> = intersect(a.excluded.iter().copied(), [ByteRange::new(0, window)]).collect();
     Ok(VolumeMap { data, zero, excluded, window })
+}
+
+/// Bytes of `[0, end)` the map of `vol` lists unused (see
+/// [`Volume::unused_bytes`](crate::Volume::unused_bytes)): what neither the allocation nor the
+/// file system's zero ranges cover. The source is not asked where its data is: that tells data
+/// from zero, both used.
+pub(crate) fn unused_bytes(vol: &Volume, exclude: &ExcludeOptions, zero: ZeroDetail, end: u64) -> Result<u64> {
+    let (a, window) = mapped(vol, exclude, zero)?;
+    let used = sort_coalesce(a.alloc.iter().chain(&a.zero).copied().collect());
+    Ok(complement(used, ByteRange::new(0, window.min(end))).map(|r| r.length).sum())
 }
 
 /// A crash-consistent snapshot read as it is on disk (its log not replayed): a diagnostic saying
@@ -231,7 +247,7 @@ fn journal_recovery(vol: &Volume) -> Result<()> {
         NotReplayed::Unsupported => "its log is not replayed by this library".to_owned(),
         NotReplayed::Failed { error } => format!("its replay failed: {error}"),
     };
-    if let fs_inspect_core::Consistency::Inconsistent { notes, .. } = vol.on_disk().consistency() {
+    if let fs_inspect_core::Consistency::Inconsistent { notes, .. } = vol.consistency() {
         for n in notes {
             vol.diag().report(n.severity, n.code, n.message);
         }

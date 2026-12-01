@@ -1,10 +1,11 @@
 //! The tables of the checkpoint in use: the container table and the allocators read at open,
-//! the tables the Object ID table lists (read once), the log's place.
+//! the tables the Object ID table lists (all of them read once, or one by a seek), the log's
+//! place.
 
 use super::RefsFs;
 use super::space::{SubAllocated, medium_pages, sub_allocator};
 use crate::format::container::ContainerMap;
-use crate::format::files::{Directory, object};
+use crate::format::files::{Directory, FileReader, object};
 use crate::format::layout::{CONTAINER_BYTES, Checkpoint, PageHeader, PageRef, root, table};
 use crate::format::log::{LogInfo, LogState};
 use crate::format::tree::{Addressing, PageReader, TreeWalk};
@@ -170,21 +171,38 @@ impl RefsFs {
             return Ok(o);
         }
         let root = root_of(&self.cp, root::OBJECT_ID)?;
-        let (o, seen) = self.reader.record(|| self.file_reader().objects(root, &|_| true));
+        let r = self.object_reader();
+        let (o, seen) = self.reader.record(|| FileReader { reader: &r, ..self.file_reader() }.objects(root, &|_| true));
         let o = o?;
         Ok(&self.objects.get_or_init(|| (o, seen)).0)
+    }
+
+    /// The table the Object ID table lists for object `id` (`None`: none), found by a seek.
+    pub(super) fn object(&self, id: u64) -> Result<Option<Directory>> {
+        let r = self.object_reader();
+        FileReader { reader: &r, ..self.file_reader() }.object(root_of(&self.cp, root::OBJECT_ID)?, id)
+    }
+
+    /// The directory table of directory `id` (the root, a user directory, the file system
+    /// metadata directory): `None` when the Object ID table lists none.
+    pub fn directory(&self, id: u64) -> Result<Option<Directory>> {
+        if id < object::ROOT && id != object::FS_METADATA {
+            return Ok(None);
+        }
+        self.object(id)
     }
 
     /// Where the log is, from the Logfile Information Table (object 9; its copy is object 0xA):
     /// `None` when neither reads as expected.
     pub fn log_info(&self) -> Result<Option<LogInfo>> {
-        let objects = match self.objects() {
-            Ok(o) => o,
-            Err(e) if e.scope() == Scope::Unit => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        for o in objects.iter().filter(|o| o.id == object::LOG_INFO || o.id == object::LOG_INFO_COPY) {
-            match log_row(&self.reader, o, self.clusters, &self.limits) {
+        for id in [object::LOG_INFO, object::LOG_INFO_COPY] {
+            let o = match self.object(id) {
+                Ok(Some(o)) => o,
+                Ok(None) => continue,
+                Err(e) if e.scope() == Scope::Unit => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            match log_row(&self.reader, &o, self.clusters, &self.limits) {
                 Ok(Some(l)) => return Ok(Some(l)),
                 Ok(None) => {}
                 Err(e) if e.scope() == Scope::Unit => {}
@@ -210,7 +228,7 @@ impl RefsFs {
     pub fn descriptor(&self, key: crate::format::files::SecurityKey) -> Result<Option<Vec<u8>>> {
         let table = self.security.get_or_init(|| {
             let mut out = std::collections::HashMap::new();
-            let Some(t) = self.objects()?.iter().find(|o| o.id == object::SECURITY).copied() else {
+            let Some(t) = self.object(object::SECURITY)? else {
                 return Ok(out);
             };
             self.file_reader().rows(&t, &mut |_, v| {
@@ -224,7 +242,8 @@ impl RefsFs {
         Ok(table.as_ref().map_err(Clone::clone)?.get(&key).cloned())
     }
 
-    /// The directory tables of the Object ID table.
+    /// The directory tables of the Object ID table, all of it read (one by its id:
+    /// [`directory`](Self::directory)).
     pub fn directories(&self) -> Result<Vec<Directory>> {
         Ok(self.objects()?.iter().filter(|o| o.id >= object::ROOT || o.id == object::FS_METADATA).copied().collect())
     }

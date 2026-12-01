@@ -51,8 +51,9 @@ pub struct Reader {
     pub log: ObjectLog,
     /// Which checksums are computed, where findings go.
     pub integrity: Integrity,
-    /// The container's object maps, loaded once.
-    pub omaps: std::sync::Arc<crate::format::omap::OmapCache>,
+    /// The nodes of the container's object maps (and the maps' own blocks), read once while
+    /// kept.
+    pub omaps: Arc<NodeCache>,
     /// The tree nodes a batch of lookups shares ([`batch`](Self::batch)); none otherwise.
     pub nodes: Option<Arc<NodeCache>>,
 }
@@ -68,13 +69,19 @@ pub struct NodeCache(Mutex<Lru<u64, Arc<[u8]>>>);
 
 impl Default for NodeCache {
     fn default() -> Self {
-        NodeCache(Mutex::new(Lru::new(Self::MAX_BYTES)))
+        NodeCache::holding(Self::MAX_BYTES)
     }
 }
 
 impl NodeCache {
-    /// Most bytes held (16 384 nodes of 4 KiB: the inode leaves of some 400 000 files).
+    /// Most bytes a batch's cache holds (16 384 nodes of 4 KiB: the inode leaves of some
+    /// 400 000 files).
     pub const MAX_BYTES: usize = 64 << 20;
+
+    /// A cache of at most `max_bytes` of nodes.
+    pub fn holding(max_bytes: usize) -> NodeCache {
+        NodeCache(Mutex::new(Lru::new(max_bytes)))
+    }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Lru<u64, Arc<[u8]>>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -125,6 +132,14 @@ const BTN_LEVEL: usize = 0x22;
 pub type ObjectLog = fs_inspect_core::memo::ReadLog<MetaObj>;
 
 impl Reader {
+    /// `f` of each of `items`, in order, up to the source's queue depth of them at once: for
+    /// the volumes of a container, each a chain of dependent reads of blocks of its own, so on
+    /// a remote source their round trips overlap.
+    pub fn each<T: Sync, R: Send>(&self, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+        let depth = fs_inspect_io::queue_depth_of(&**self.blocks.source());
+        fs_inspect_io::ahead::map(depth, fs_inspect_io::ahead::HelperReads::Serial, items, &f)
+    }
+
     /// Read the one-block object at `paddr`, check its checksum, type (`kind`, flags masked)
     /// and object id (`oid`).
     pub fn read_obj(&self, paddr: u64, oid: u64, kind: u32, what: StructureKind) -> Result<(ObjHeader, Vec<u8>)> {
@@ -162,7 +177,7 @@ impl Reader {
     }
 
     /// The tree node at block `addr` as read: from the batch's cache, else read (and kept).
-    fn node_block(&self, addr: u64, what: &'static str) -> Result<Vec<u8>> {
+    pub(crate) fn node_block(&self, addr: u64, what: &'static str) -> Result<Vec<u8>> {
         let Some(c) = &self.nodes else { return self.blocks.read(addr, what) };
         if let Some(b) = c.get(addr) {
             return Ok(b.to_vec());
@@ -174,9 +189,9 @@ impl Reader {
 
     /// Read the tree nodes at blocks `addrs` into the batch's cache, close ones together. A
     /// node that does not read is left out: the lookup that needs it reads it (and meets its
-    /// error) itself.
-    pub fn prefetch(&self, addrs: &[u64]) {
-        let Some(c) = &self.nodes else { return };
+    /// error) itself. Fails only when cancelled.
+    pub fn prefetch(&self, addrs: &[u64]) -> Result<()> {
+        let Some(c) = &self.nodes else { return Ok(()) };
         let items = addrs
             .iter()
             .filter_map(|&a| {
@@ -184,12 +199,12 @@ impl Reader {
                 Some((offset, length, a))
             })
             .collect();
-        let _ = read_runs::<_, Error>(&**self.blocks.source(), plan(items, BATCH_BYTES, GAP_BYTES), &mut |a, b| {
+        read_runs::<_, Error>(&**self.blocks.source(), plan(items, BATCH_BYTES, GAP_BYTES), &mut |a, b| {
             if let Some(b) = b {
                 c.put(a, b);
             }
             Ok(())
-        });
+        })
     }
 }
 
@@ -205,8 +220,8 @@ pub trait Resolve {
     fn resolve(&self, oid: u64) -> Result<u64>;
 
     /// The transaction of node `oid` when it is stored without an object header.
-    fn headerless(&self, _oid: u64) -> Option<u64> {
-        None
+    fn headerless(&self, _oid: u64) -> Result<Option<u64>> {
+        Ok(None)
     }
 
     /// The seal of a hashed tree's nodes (a sealed volume's).
@@ -338,6 +353,37 @@ pub fn range_leaves(
     Ok(out)
 }
 
+/// Read and check the root of the tree rooted at `root_oid` (see the module docs): a tree whose
+/// root does not read, or is not a root of this tree, fails here.
+pub fn check_root(r: &Reader, root_oid: u64, root_res: &dyn Resolve, subtype: u32, what: StructureKind) -> Result<()> {
+    let (root, info) = read_root(r, root_oid, root_res, subtype, what)?;
+    let node = Node::parse(&root, &info)?;
+    if !node.is_root() || node.level as usize >= r.limits.max_tree_depth {
+        return Err(Error::corrupt(format!("{what}: root {root_oid:#x} at level {}", node.level)));
+    }
+    Ok(())
+}
+
+/// The root node of the tree rooted at `root_oid`, checked, and its tree's info.
+fn read_root(
+    r: &Reader,
+    root_oid: u64,
+    root_res: &dyn Resolve,
+    subtype: u32,
+    what: StructureKind,
+) -> Result<(Vec<u8>, BtreeInfo)> {
+    let bs = r.geo.block_size as usize;
+    let root_addr = root_res.resolve(root_oid)?;
+    let bare = root_res.headerless(root_oid)?;
+    let (_, root) =
+        check_node(r, r.node_block(root_addr, what.as_str())?, root_addr, root_oid, bare, true, subtype, what)?;
+    let info = BtreeInfo::parse(&root)?;
+    if info.node_size as usize != bs {
+        return Err(Error::unsupported(format!("{what}: node size {} with {bs}-byte blocks", info.node_size)));
+    }
+    Ok((root, info))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_inner(
     r: &Reader,
@@ -351,14 +397,7 @@ fn walk_inner(
     visit: &mut Scan<'_>,
 ) -> Result<()> {
     let bs = r.geo.block_size as usize;
-    let root_addr = root_res.resolve(root_oid)?;
-    let bare = root_res.headerless(root_oid);
-    let (_, root) =
-        check_node(r, r.node_block(root_addr, what.as_str())?, root_addr, root_oid, bare, true, subtype, what)?;
-    let info = BtreeInfo::parse(&root)?;
-    if info.node_size as usize != bs {
-        return Err(Error::unsupported(format!("{what}: node size {} with {bs}-byte blocks", info.node_size)));
-    }
+    let (root, info) = read_root(r, root_oid, root_res, subtype, what)?;
     let physical = info.flags & BTREE_PHYSICAL != 0;
     let child_res: &dyn Resolve = if physical { &Physical } else { root_res };
     let hashed = info.flags & BTREE_HASHED != 0;
@@ -467,7 +506,7 @@ impl Walk<'_, '_> {
         {
             return Err(Error::corrupt(format!("{what}: node {oid:#x} does not match its hash")));
         }
-        Ok(check_node(r, b, addr, oid, self.child_res.headerless(oid), false, self.subtype, what)?.1)
+        Ok(check_node(r, b, addr, oid, self.child_res.headerless(oid)?, false, self.subtype, what)?.1)
     }
 
     /// The node must be the root exactly when expected (`want_level` is `None`), and at the

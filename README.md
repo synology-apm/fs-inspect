@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/synology-apm/fs-inspect/actions/workflows/ci.yml/badge.svg)](https://github.com/synology-apm/fs-inspect/actions/workflows/ci.yml)
 [![Docs](https://github.com/synology-apm/fs-inspect/actions/workflows/docs.yml/badge.svg)](https://synology-apm.github.io/fs-inspect/)
+[![PyPI - synology-fs-inspect](https://img.shields.io/pypi/v/synology-fs-inspect?label=synology-fs-inspect)](https://pypi.org/project/synology-fs-inspect/)
 
 fs-inspect reads the containers, partition tables, volume managers and file systems on disk
 images and snapshot devices without mounting anything. It is a Rust SDK with a CLI, a C API
@@ -160,4 +161,5 @@ Issue attachments are public.
 
 ## License
 
-Apache License 2.0 ([LICENSE](LICENSE)).
+Apache License 2.0 ([LICENSE](LICENSE)). The licenses of the third-party crates the builds
+include: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

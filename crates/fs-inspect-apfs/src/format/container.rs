@@ -23,7 +23,7 @@ use fs_inspect_core::block::BlockReader;
 use fs_inspect_core::bytes::{u32_at, u64_at};
 use fs_inspect_core::{Error, Integrity, Limits, Named, Result, Role, Site, StructureKind};
 use fs_inspect_io::DynSource;
-use fs_inspect_io::batch::{BATCH_BYTES, ItemWindow};
+use fs_inspect_io::batch::{BATCH_BYTES, ItemWindow, Prefetched};
 use std::sync::Arc;
 
 /// Most checkpoint-descriptor blocks scanned.
@@ -57,27 +57,14 @@ impl Geometry {
     }
 }
 
-/// Read the one-block object at `paddr` and check its checksum, type (`kind`, flags masked)
-/// and object id (`oid`; the block address for a physical object).
-pub fn read_obj(
-    blocks: &BlockReader,
-    paddr: u64,
-    oid: u64,
-    kind: u32,
-    what: StructureKind,
-    check: (&Integrity, Role),
-) -> Result<(ObjHeader, Vec<u8>)> {
-    let b = blocks.read(paddr, what.as_str())?;
-    Ok((check_obj(&b, paddr, oid, kind, what, check)?, b))
-}
-
 /// Whether the object `b` at `paddr` (`what`) has a right checksum, or none computed (the
 /// policy skips `role`).
 pub fn sum_ok(b: &[u8], paddr: u64, what: StructureKind, (integrity, role): (&Integrity, Role)) -> bool {
     integrity.ok(role, Site::new(what).id(paddr), || checksum::verify(b).into())
 }
 
-/// Check the one-block object `b` read from `paddr` as [`read_obj`] does; its header.
+/// Check the one-block object `b` read from `paddr`: its checksum, type (`kind`, flags masked)
+/// and object id (`oid`; the block address for a physical object); its header.
 pub fn check_obj(
     b: &[u8],
     paddr: u64,
@@ -450,9 +437,10 @@ impl Chunks {
     }
 }
 
-/// Walks the chunk-info entries of the main device in ascending block order, one chunk-info
-/// block (and at most one CIB-address block) in memory at a time, checking checksums, types,
-/// indexes, counts and ordering.
+/// Walks the chunk-info entries of the main device in ascending block order, checking
+/// checksums, types, indexes, counts and ordering. The chunk-info blocks whose addresses are
+/// known (the space manager's list, or a CIB-address block's) are read together first, close
+/// ones in one request: each is a round trip of its own otherwise.
 #[derive(Debug)]
 struct ChunkWalker {
     blocks: BlockReader,
@@ -472,6 +460,8 @@ struct ChunkWalker {
     pos: u64,
     /// The CIBs and CABs read.
     objects: Vec<MetaObj>,
+    /// Blocks read ahead ([`fetch`](Self::fetch)), not checked yet.
+    fetched: Prefetched,
 }
 
 impl ChunkWalker {
@@ -491,18 +481,38 @@ impl ChunkWalker {
             chunks_seen: 0,
             pos: 0,
             objects: Vec::new(),
+            fetched: Prefetched::default(),
         }
     }
 
-    /// Read the physical object at `paddr` and check checksum, type and object id.
+    /// Read the blocks `addrs` ahead, together, in place of those read ahead before (each read
+    /// before the next blocks are). One that does not read is left out: its own read meets its
+    /// error. Fails when cancelled.
+    fn fetch(&mut self, addrs: impl IntoIterator<Item = u64>) -> Result<()> {
+        let ranges = addrs.into_iter().filter_map(|a| self.blocks.run_bytes(a, 1));
+        self.fetched = Prefetched::read(&**self.blocks.source(), ranges)?;
+        Ok(())
+    }
+
+    /// Read the physical object at `paddr` (read ahead, or now) and check checksum, type and
+    /// object id.
     fn read_obj(&mut self, paddr: u64, kind: u32, what: StructureKind) -> Result<Vec<u8>> {
-        let (h, b) = read_obj(&self.blocks, paddr, paddr, kind, what, (&self.integrity, Role::Select))?;
+        let ahead = self.blocks.run_bytes(paddr, 1).and_then(|r| self.fetched.get(r.offset, r.length));
+        let b = match ahead {
+            Some(b) => b.to_vec(),
+            None => self.blocks.read(paddr, what.as_str())?,
+        };
+        let h = check_obj(&b, paddr, paddr, kind, what, (&self.integrity, Role::Select))?;
         self.objects.push(MetaObj::of(paddr, &h, &b));
         Ok(b)
     }
 
     fn next_cib_addr(&mut self) -> Result<Option<u64>> {
         if self.sm.main.cab_count == 0 {
+            if self.top == 0 {
+                let sm = self.sm.clone();
+                self.fetch(sm.addrs.iter().copied())?;
+            }
             let a = self.sm.addrs.get(self.top).copied();
             self.top += a.is_some() as usize;
             return Ok(a);
@@ -525,6 +535,10 @@ impl ChunkWalker {
                 )));
             }
             self.top += 1;
+            let cibs: Vec<u64> = (0..count as usize)
+                .map(|i| u64_at(&b, ARRAY_HEADER + i * 8).map_err(Error::from))
+                .collect::<Result<_>>()?;
+            self.fetch(cibs)?;
             self.cab = Some(b);
             self.cab_count = count;
             self.cab_pos = 0;

@@ -70,7 +70,7 @@ pub const FS_INSPECT_CATALOG_PROBLEM_GUEST_UNKNOWN: u32 = 1;
 pub const FS_INSPECT_CATALOG_PROBLEM_GUEST_UNREAD: u32 = 2;
 
 // CatalogStateKind (catalog state): FS_INSPECT_CATALOG_STATE_*.
-/// Its file system, opened, and the root it shows; read in full, or through redundancy with
+/// Its file system opened and the root it shows reads: in full, or through redundancy with
 /// members missing (`FS_INSPECT_READABLE_DEGRADED`).
 pub const FS_INSPECT_CATALOG_STATE_READABLE: u32 = 1;
 /// Why it cannot be read.

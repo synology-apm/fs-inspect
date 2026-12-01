@@ -7,7 +7,7 @@
 //!   ([`dep_rule`]) and that the Python binding and the C API bind the facade's items
 //!   ([`parity`]).
 //! - The generated files: `gen` ([`generate`], in `gen.rs`: [`header`], [`gen_bindings`] with
-//!   [`gen_init`] and [`aio_gen`], [`public_api`], [`parity`], the golden files) and
+//!   [`gen_init`] and [`aio_gen`], [`public_api`], [`parity`], [`notices`], the golden files) and
 //!   `record-fixture` ([`record`]).
 //! - `python-binding` ([`py_binding`]), `dist` ([`dist`]), `act` ([`act`]), `update`
 //!   ([`update`]), `setup` ([`support::setup`]).
@@ -26,6 +26,7 @@ mod gen_init;
 #[path = "gen.rs"]
 mod generate;
 mod header;
+mod notices;
 mod parity;
 mod parity_run;
 mod public_api;
@@ -45,9 +46,10 @@ usage: cargo xtask <task> [args]
                     their versions ([workspace.metadata.xtask] of Cargo.toml)
   fmt               format the workspace
   lint              format check, clippy (all features), rustdoc, every generated file
-                    current, the C header's conventions, the Rust API's rules
-                    (non_exhaustive, cancel), the dependency rule, the parity of the Rust,
-                    Python and C APIs and the Python stub's rules
+                    current (of the notices, the Python package's copies), the C header's
+                    conventions, the Rust API's rules (non_exhaustive, cancel), the
+                    dependency rule, the parity of the Rust, Python and C APIs and the
+                    Python stub's rules
   test-fast [--all] [--since REV]
                     before every commit: the lint steps that need no nightly, then the tests
                     (nextest profile default) and doc tests of the crates changed since REV
@@ -78,7 +80,9 @@ usage: cargo xtask <task> [args]
   deps [CHECK...]   cargo deny check: advisories, bans, licenses, sources (default: all)
   gen [WHAT...]     regenerate the generated files (default: all): header (the C header),
                     bindings (the Python binding's generated modules), api (api/*.txt),
-                    parity (api/parity.toml's pending marks), golden (the golden files)
+                    parity (api/parity.toml's pending marks), notices (THIRD-PARTY-NOTICES.txt
+                    and the Python package's copies of it and LICENSE), golden (the golden
+                    files)
   act [--job NAME]... [--rebuild]
                     ci.yml's Linux jobs (lint, deps, tests, python) under act in Docker, or
                     those named (-j NAME too); --rebuild remakes the runner image

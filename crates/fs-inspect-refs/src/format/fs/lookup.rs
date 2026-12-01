@@ -53,8 +53,8 @@ impl RefsFs {
     pub fn vss_storage(&self) -> Result<Vec<ByteRange>> {
         let found = (|| -> Result<Vec<ByteRange>> {
             let r = self.file_reader();
-            let dirs = self.directories()?;
-            let Some(root) = dirs.iter().find(|d| d.id == object::ROOT) else { return Ok(Vec::new()) };
+            let Some(root) = self.directory(object::ROOT)? else { return Ok(Vec::new()) };
+            let root = &root;
             let mut svi = None;
             r.rows(root, &mut |k, v| {
                 if let DirEntry::Directory { name, id } = dir_entry(k, v)?
@@ -65,7 +65,8 @@ impl RefsFs {
                 }
                 Ok(ControlFlow::Continue(()))
             })?;
-            let Some(d) = svi.and_then(|id| dirs.iter().find(|d| d.id == id)) else { return Ok(Vec::new()) };
+            let Some(d) = svi.map(|id| self.directory(id)).transpose()?.flatten() else { return Ok(Vec::new()) };
+            let d = &d;
             let mut out = Vec::new();
             r.rows(d, &mut |k, v| {
                 if let DirEntry::File { name: Some(name), record } = dir_entry(k, v)?

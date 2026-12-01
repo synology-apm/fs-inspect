@@ -22,7 +22,7 @@ and [`CONTRIBUTING.md`](CONTRIBUTING.md) the commit and pull-request process.
   | One file system: support, map, browsing, verification, change tracking, its tests | `docs/drivers/<fs>.md` |
   | The C API | `docs/ffi.md` |
   | The Python binding: its API, building and testing it | `crates/fs-inspect-py/README.md` |
-  | What is stable and how each interface may change; the generated files (the C header, `api/fs-inspect.txt`, the Python binding's modules); the bindings' parity (`api/parity.toml`) | `docs/api-stability.md` |
+  | What is stable and how each interface may change; the generated files (the C header, `api/fs-inspect.txt`, the Python binding's modules, the license files the releases ship); the bindings' parity (`api/parity.toml`) | `docs/api-stability.md` |
   | What fs-inspect does not read or assumes | `docs/known-limitations.md` |
   | Reporting a volume, what a capture holds | `docs/reporting.md` |
   | Test layers and helpers, tool prerequisites, random cases and test time, code coverage, every task in detail, CI, nextest, environment variables, recording fixtures | `docs/contributing/testing.md` |
@@ -45,14 +45,14 @@ check needs: [testing.md](docs/contributing/testing.md#commands).
 |---|---|
 | `setup` | Install the pinned nightly and the cargo tools at the versions of `[workspace.metadata.xtask]` in `Cargo.toml` |
 | `fmt` | Format the workspace |
-| `lint` | rustfmt check, clippy (all features), rustdoc, every generated file current (the C header, the Python binding's generated modules, `api/fs-inspect.txt`, `api/parity.toml`), the C header's conventions, the Rust API's rules (`non_exhaustive`, a `cancel` on each call that reads), the dependency rule, the parity of the bindings and the Python stub's rules |
+| `lint` | rustfmt check, clippy (all features), rustdoc, every generated file current (the C header, the Python binding's generated modules, `api/fs-inspect.txt`, `api/parity.toml`, the Python package's copies of `LICENSE` and `THIRD-PARTY-NOTICES.txt`), the C header's conventions, the Rust API's rules (`non_exhaustive`, a `cancel` on each call that reads), the dependency rule, the parity of the bindings and the Python stub's rules |
 | `test-fast [--all] [--since REV]` | Before every commit: the `lint` steps that need no nightly, then the tests (nextest `default`) and doc tests of the changed crates and their dependents; the Python and Markdown checks when their files changed |
 | `test [--job lint\|tests\|i686\|deps]` | Before a push, and what each CI job runs. `lint`: `lint`, clippy with the other feature sets, the nightly lint. `tests`: clippy (all features, this platform) when run alone, every test (nextest `full`) under branch coverage with the gate, the golden-file check, the doc tests, the C header and the C programs, the Python tools, the Markdown links. `i686` (Windows): the 32-bit tests. `deps`: `deps`. No `--job`: `lint`, `tests`, `parity-run` (CI runs it in its `python` job), then on Windows `i686` |
 | `deps [CHECK...]` | `cargo deny check` (licenses, advisories, bans, sources) |
 | `coverage [--no-gate] [--clean] [--html] [--lcov PATH]` | Every test under branch coverage (the pinned nightly, cargo-llvm-cov), the files not fully covered, the gate `coverage-fail-under` of `[workspace.metadata.xtask]`; the HTML report when the gate fails or with `--html`. Each run rebuilds the workspace's crates; `--clean` the dependencies too |
-| `gen [WHAT...]` | Regenerate the generated files: `header` (`crates/fs-inspect-ffi/include/fs_inspect.h`), `bindings` (the Python binding's `__init__.py`, `_kinds.py`, `_errors.py`, `_aio.py`), `api` (`api/fs-inspect.txt`), `parity` (`api/parity.toml`'s pending marks), `golden` (the golden files); all without WHAT |
+| `gen [WHAT...]` | Regenerate the generated files: `header` (`crates/fs-inspect-ffi/include/fs_inspect.h`), `bindings` (the Python binding's `__init__.py`, `_kinds.py`, `_errors.py`, `_aio.py`), `api` (`api/fs-inspect.txt`), `parity` (`api/parity.toml`'s pending marks), `notices` (`THIRD-PARTY-NOTICES.txt`, cargo-about, and the Python package's copies of it and `LICENSE`; the release commit runs it), `golden` (the golden files); all without WHAT |
 | `act [--job NAME]... [--rebuild]` | ci.yml's Linux jobs under act in Docker (`-j` for `--job`) |
-| `dist [--target TRIPLE]` | The release archive of the CLI and the C library (`target/dist`) |
+| `dist [--target TRIPLE]` | The release archive of the CLI and the C library, with `LICENSE` and `THIRD-PARTY-NOTICES.txt` (`target/dist`) |
 | `update [--check]` | Move the workflows' action pins to their latest tags, then `cargo update`; `--check` only reports |
 | `python-binding [--python EXE]` | The Python binding built in a venv of its own and checked (pytest, mypy, stubtest, ruff); run it after changing `crates/fs-inspect-py` |
 | `parity-run` | One scenario on the same image through the Rust API, the C API and the Python binding: the three texts must be byte-identical |

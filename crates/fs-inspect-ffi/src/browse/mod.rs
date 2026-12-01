@@ -101,15 +101,21 @@ pub extern "C" fn fs_inspect_volume_browse(
 ) -> FsInspectStatus {
     guard(|| {
         let v = handle(vol, "volume")?;
-        let o = if opts.is_null() { FsInspectBrowseOptions::default() } else { read_sized(opts, "opts")? };
+        let bo = browse_options(opts)?;
         out_arg(out, "out")?;
-        let mut bo = BrowseOptions::default();
-        if let Some(c) = opt_enum_arg::<Checksums>(o.checksums, "opts.checksums")? {
-            bo = bo.with_checksums(c);
-        }
         let fs = crate::cancel::under(cancel, |c| v.vol.browse(&bo, c))?;
         boxed(out, FsInspectFs { fs })
     })
+}
+
+/// The options `opts` gives (NULL: the default).
+pub(crate) fn browse_options(opts: *const FsInspectBrowseOptions) -> FfiResult<BrowseOptions> {
+    let o = if opts.is_null() { FsInspectBrowseOptions::default() } else { read_sized(opts, "opts")? };
+    let mut bo = BrowseOptions::default();
+    if let Some(c) = opt_enum_arg::<Checksums>(o.checksums, "opts.checksums")? {
+        bo = bo.with_checksums(c);
+    }
+    Ok(bo)
 }
 
 /// Free a file system handle (NULL allowed).
@@ -404,7 +410,9 @@ pub const FS_INSPECT_NODE_FLAG_COMPRESSED: u32 = 1;
 pub const FS_INSPECT_NODE_FLAG_ENCRYPTED: u32 = 1 << 1;
 /// Sparse: holes that read as zeros.
 pub const FS_INSPECT_NODE_FLAG_SPARSE: u32 = 1 << 2;
-/// A node the file system itself needs (`$MFT`, NTFS's `$Extend` tree, the ext journal).
+/// A node the file system itself needs, as its stat tells without reading more (NTFS's
+/// reserved records below the first user record, the root aside, not the files below
+/// `$Extend`; the ext journal).
 pub const FS_INSPECT_NODE_FLAG_SYSTEM: u32 = 1 << 3;
 /// The data is held in metadata (NTFS resident, ext inline data, a btrfs inline extent).
 pub const FS_INSPECT_NODE_FLAG_INLINE: u32 = 1 << 4;

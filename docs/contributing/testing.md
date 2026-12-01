@@ -22,9 +22,9 @@ run for a change, what code coverage measures and how the fixtures are made. Per
 Every task needs the Rust toolchain of `rust-toolchain.toml` (rustup installs it). `cargo xtask
 setup` installs the rest that cargo and rustup can: the nightly pinned in
 `[workspace.metadata.xtask]` of `Cargo.toml` with llvm-tools (the nightly lint, the public API
-listing, branch coverage), and cargo-deny, cargo-llvm-cov, cargo-nextest and cargo-public-api at
-the versions pinned there, which CI installs too. A task whose tool is
-missing fails and names what to install.
+listing, branch coverage), and cargo-about, cargo-deny, cargo-llvm-cov, cargo-nextest and
+cargo-public-api at the versions pinned there; CI installs those its jobs use. A task whose
+tool is missing fails and names what to install.
 
 | Tool | For | Linux | macOS | Windows |
 |---|---|---|---|---|
@@ -115,15 +115,15 @@ file aside, so a second one can rebuild it.
 | `setup` | once, and after the pins in `Cargo.toml` change | installs the pinned nightly with its components and the cargo tools at their versions; skips what is installed |
 | `test-fast [--all] [--since REV]` | before every commit | the `lint` steps that need no nightly (all but the public API listing), then for the crates changed since HEAD (or REV) and those that depend on them the tests (profile `default`) and the doc tests; ruff and the Python tests and the Markdown links when their files changed. `--all`, or no git checkout and no `--since`: everything; a REV git rejects fails |
 | `test [--job lint\|tests\|i686\|deps]` | before a push | one CI job ([below](#what-test-checks)); without `--job`, `lint`, `tests`, `parity-run`, then on Windows `i686` |
-| `lint` | | rustfmt, clippy (all features), rustdoc, every generated file current (the C header, the Python binding's generated modules, `api/fs-inspect.txt`, `api/parity.toml`), the C header's conventions, the Rust API's rules (`non_exhaustive`, cancel), the dependency rule, the bindings' parity and the Python stub's rules ([api-stability.md](../api-stability.md#parity)) |
+| `lint` | | rustfmt, clippy (all features), rustdoc, every generated file current (the C header, the Python binding's generated modules, `api/fs-inspect.txt`, `api/parity.toml`, the Python package's copies of `LICENSE` and `THIRD-PARTY-NOTICES.txt`), the C header's conventions, the Rust API's rules (`non_exhaustive`, cancel), the dependency rule, the bindings' parity and the Python stub's rules ([api-stability.md](../api-stability.md#parity)) |
 | `fmt` | | `cargo fmt --all` |
 | `deps [CHECK...]` | | `cargo deny check` against `deny.toml`: `advisories`, `bans`, `licenses`, `sources` (default: all) |
 | `coverage [--no-gate] [--clean] [--html] [--lcov PATH]` | to find what no test reaches (`test` runs it) | every test under branch coverage, the golden-file check, the files not fully covered and the gate ([Code coverage](#code-coverage)); `--no-gate` only reports, `--clean` also removes the dependencies' instrumented builds (each run rebuilds the workspace's own crates, so no earlier build's binary joins the report), `--html` writes the HTML report (`target/ci/llvm-cov/html/index.html`) even when the gate passes, `--lcov PATH` an lcov file too |
-| `gen [WHAT...]` | a change of what a generated file comes from | regenerates (default: all of them) `header` (`crates/fs-inspect-ffi/include/fs_inspect.h`), `bindings` (the Python binding's `__init__.py`, `_kinds.py`, `_errors.py`, `_aio.py`), `api` (`api/*.txt`), `parity` (`api/parity.toml`'s pending marks and leftovers), `golden` (the tests with `UPDATE_GOLDEN=1`) ([api-stability.md](../api-stability.md#public-api-snapshots)). `lint` names the `gen` of a stale file |
+| `gen [WHAT...]` | a change of what a generated file comes from | regenerates (default: all of them) `header` (`crates/fs-inspect-ffi/include/fs_inspect.h`), `bindings` (the Python binding's `__init__.py`, `_kinds.py`, `_errors.py`, `_aio.py`), `api` (`api/*.txt`), `parity` (`api/parity.toml`'s pending marks and leftovers), `notices` (`THIRD-PARTY-NOTICES.txt` and the Python package's copies of it and `LICENSE`; the release commit runs it, [api-stability.md](../api-stability.md#license-files)), `golden` (the tests with `UPDATE_GOLDEN=1`) ([api-stability.md](../api-stability.md#public-api-snapshots)). `lint` names the `gen` of a stale file |
 | `record-fixture <CAPTURE-DIR\|IMAGE> --fs FS --name NAME [--dir DIR] [--issue URL] [--what TEXT] [--checks LIST] [--force]` | a reported volume | the image into `fixtures/<fs>/<dir>/` with its README and manifest entries and its golden file ([Recording](#recording-and-re-recording-fixtures)) |
 | `act [--job NAME]... [--rebuild]` | a change to `ci.yml` | the workflow's Linux jobs (`lint`, `deps`, `tests`, `python`), or those `--job` (or `-j`) names, under [act](https://github.com/nektos/act) in Docker, actions from act's cache; `--rebuild` remakes the runner image |
 | `update [--check]` | refreshing the action pins | every action `uses:` to its repository's highest version tag, then `cargo update`; `--check` only reports ([.github/CLAUDE.md](../../.github/CLAUDE.md#pinning)) |
-| `dist [--target TRIPLE]` | a change to the release archives | the CLI and the C library with the header as `<target>/dist/fs-inspect-<version>-<triple>.tar.gz` (`.zip` on Windows) and its `.sha256` |
+| `dist [--target TRIPLE]` | a change to the release archives | the CLI and the C library with the header, `LICENSE`, `THIRD-PARTY-NOTICES.txt` and `README.md` as `<target>/dist/fs-inspect-<version>-<triple>.tar.gz` (`.zip` on Windows) and its `.sha256` |
 | `python-binding [--python EXE]` | a change to `crates/fs-inspect-py` | the Python binding built (testkit) into a venv per interpreter, `target/py/<tag>`, with the tools of its `requirements-dev.txt`; pytest, mypy --strict, stubtest, ruff (CI's `python` job: 3.12, 3.14, 3.14t on each OS) |
 | `parity-run` | a change of the facade or a binding (`test` runs it) | one scenario on `fixtures/ntfs/browse` expanded to a raw image (volumes, layout, map, walk, a file read, verify, a tar export, diagnostics) through the Rust API (`crates/xtask/src/parity_run.rs`), the C API (`crates/fs-inspect-ffi/tests/c/parity_scenario.c`, shared library) and the Python binding (`crates/fs-inspect-py/tests/parity_scenario.py`, in the `python-binding` venv); fails unless the three texts are byte-identical, showing the first lines that differ |
 | `help` | | lists the tasks |
@@ -163,7 +163,10 @@ set.
     binding's generated modules what `cargo xtask gen bindings` generates; the stable crates'
     public items `api/*.txt` (cargo-public-api with the pinned nightly,
     [api-stability.md](../api-stability.md)); `api/parity.toml` what `cargo xtask gen parity`
-    writes. A stale file fails with the `gen` that rewrites it.
+    writes; the Python package's copies of `THIRD-PARTY-NOTICES.txt` and `LICENSE` the root's
+    files (the notices themselves are not checked:
+    [api-stability.md](../api-stability.md#license-files)). A stale file fails with the `gen`
+    that rewrites it.
   - The Rust API's rules, on the committed `api/fs-inspect.txt`
     (`crates/xtask/src/api_rules.rs`): a struct with a public field is `#[non_exhaustive]`
     unless callers build it, an enum unless it is one of the exhaustive ones
@@ -242,7 +245,8 @@ The profiles of each test binary go to a pool of four files
   results on synthetic images); tests of `track` (the full engine on synthetic images: evidence,
   precision, known misses, continuity); `tests/golden/` (each kind of range, read counts and
   bytes; the read counts guard against performance regressions; the cross-file-system map
-  goldens are in `crates/fs-inspect/tests/golden/`). Every file system has
+  goldens are in `crates/fs-inspect/tests/golden/`, with `catalog-reads.txt`: what opening a
+  set, its guest search and its catalog read). Every file system has
   `read_errors_and_truncation` and `mutated_images_never_panic`
   ([Hostile images](#hostile-images)). Each driver's tests: its doc
   under [drivers/](../drivers) (for example [drivers/ntfs.md](../drivers/ntfs.md)); the tests a

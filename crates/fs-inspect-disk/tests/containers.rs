@@ -4,6 +4,7 @@
 
 use fs_inspect_core::{ByteRange, ErrorKind, Result, StructureKind};
 use fs_inspect_disk::{ContainerFormat, Disk, DiskId, PartitionScheme, Scheme, Table, disk_id, open_container, scan};
+use fs_inspect_io::test_util::{Gate, GateSource};
 use fs_inspect_io::{BlockSource, DynSource, MemSource};
 use fs_inspect_testkit::disk::{self, DiskPart, TableKind, VhdxOptions};
 use std::sync::Arc;
@@ -196,6 +197,28 @@ fn gpt_with_both_sector_sizes_and_a_damaged_primary() {
         assert_eq!(t.scheme, PartitionScheme::Gpt, "{sector}");
         assert_eq!(t.partitions[0].offset, d.starts[0]);
         assert!(t.warnings.iter().any(|w| w.message.contains("backup")), "{:?}", t.warnings);
+    }
+}
+
+/// The first sector and the end of the disk, where the backup GPT header is, are read at once
+/// (a round trip each on a remote disk); the backup header is not read again.
+#[test]
+fn the_first_sector_and_the_end_of_the_disk_are_read_at_once() {
+    let a = vec![1u8; 256 << 10];
+    for sector in [512u32, 4096] {
+        let d = disk::disk_image(TableKind::Gpt, sector, &[DiskPart::primary(&a)]);
+        let end = d.image.len() as u64 - 4096;
+        let size = d.image.len() as u64;
+        // The first sector's read waits until one at the end starts.
+        let gate = Gate::new(1);
+        let src = GateSource::new(src(d.image), gate.clone()).hold(0..512).count(end..size);
+        gate.arm();
+        let none = |_: &dyn BlockSource, _: u64, _: u64| Ok(None);
+        let t = scan(&src, None, &none).unwrap();
+        assert_eq!((t.scheme, t.sector_size, t.partitions.len()), (PartitionScheme::Gpt, sector, 1));
+        assert!(gate.met(), "{sector}: the first sector and the end were read one at a time");
+        let at_end = src.reads().iter().filter(|r| r.end() > end).count();
+        assert_eq!(at_end, 1, "{sector}: {:?}", src.reads());
     }
 }
 

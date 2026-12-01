@@ -4,7 +4,7 @@
 use crate::set::{DiskProblem, SetDisk};
 use fs_inspect_core::Named;
 use fs_inspect_core::store::Scratch;
-use fs_inspect_core::{ByteRange, Confidence, Diagnostics, FsKind, Limits, Result};
+use fs_inspect_core::{ByteRange, Checksums, Confidence, Diagnostics, FsKind, Limits, Result};
 use fs_inspect_disk::{ContainerFormat, Disk, DiskId, PartitionScheme, Scheme, Table};
 use fs_inspect_io::{BlockSource, CancelSource, CancelToken, CountingSource, DynSource, IoStats, OffsetSource};
 use std::collections::HashMap;
@@ -37,6 +37,15 @@ pub struct OpenOptions {
     /// every volume as it is on disk, with each file system's conservative rules (a benchmark
     /// of the raw reading, forensics).
     pub replay: bool,
+    /// The checksums the set's volumes are read with by those that share each volume's opened
+    /// file system: [`Checksums::Trust`] (the default) for browsing and cataloguing, which then
+    /// read nothing again; [`Checksums::Verify`] when the map, change tracking and verifying
+    /// reads come first. A read with the other policy ([`BrowseOptions::checksums`]; the map
+    /// and change tracking verify) opens the volume's file system again for itself. A volume's
+    /// open, its state and its log's replay are read verifying either way.
+    ///
+    /// [`BrowseOptions::checksums`]: crate::fs::BrowseOptions::checksums
+    pub checksums: Checksums,
     /// Where a replay keeps what it holds (in proportion to the log, not the volume): a
     /// temporary file in this directory, deleted when closed. `None` (the default): the
     /// system's temporary directory. It holds the volume's metadata: not on a volume being
@@ -61,6 +70,7 @@ fs_inspect_core::with_setters! { OpenOptions {
     io_stats / with_io_stats: Option<Arc<IoStats>>,
     queue_depth / with_queue_depth: Option<NonZeroUsize>,
     replay / with_replay: bool,
+    checksums / with_checksums: Checksums,
     scratch_dir / with_scratch_dir: Option<PathBuf>,
     max_replay_memory / with_max_replay_memory: u64,
 } }
@@ -81,6 +91,7 @@ impl Default for OpenOptions {
             io_stats: None,
             queue_depth: None,
             replay: true,
+            checksums: Checksums::Trust,
             scratch_dir: None,
             max_replay_memory: fs_inspect_core::store::DEFAULT_MAX_MEMORY,
             scratch: Arc::default(),
@@ -517,21 +528,22 @@ impl Device {
         }
         let disk = &self.inner.disk;
         // Each reach is probed once (a bare volume is asked about twice). What the probe read
-        // is not kept for the volume's open: the open may come much later (after a freeze), and
-        // must read the volume as it is then.
+        // is not kept for the volume's open: that would hold a probe's bytes for every volume
+        // of the set, opened or not; a volume opens once per set, so it reads them once more.
         // A probe that cannot read what it needs for what the bytes are (a Unit error) finds no
         // file system there and keeps why; any other error fails the listing.
         let probes: Mutex<HashMap<(u64, u64), ProbeOutcome>> = Mutex::default();
+        // Not locked while probing: the partitions are probed at once.
         let probe = |d: &dyn BlockSource, start: u64, len: u64| {
-            let mut probes = probes.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(p) = probes.get(&(start, len)) {
+            let known = || probes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = known().get(&(start, len)) {
                 return Ok(p.unwrap_or(None));
             }
             let p = match crate::registry::probe_volume(d, start, len) {
                 Ok(p) => Ok(p.map(|p| (p.kind, p.confidence))),
                 Err(e) => Err(DiskProblem::of(e.kind()).ok_or(e)?),
             };
-            probes.insert((start, len), p);
+            known().insert((start, len), p);
             Ok(p.unwrap_or(None))
         };
         let table = tracing::debug_span!("disk.table")

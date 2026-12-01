@@ -441,9 +441,26 @@ struct SetInner {
     wired: OnceLock<Wired>,
     /// The guest systems ([`DiskSet::guest`]): this set's, as they depend on what it reads.
     guest: OnceLock<crate::guest::Guest>,
+    /// The volumes opened ([`DiskSet::open_volume`]): this set's, as they depend on what it
+    /// reads.
+    opened: Opened,
     /// Each device's layout and reader once made ([`DiskSet::layout`], [`DiskSet::reader`]):
     /// this set's, as they depend on what it reads.
     pub(crate) made: crate::layout::Made,
+}
+
+/// The volumes a set opened ([`DiskSet::open_volume`]), each behind a lock of its own so
+/// that a volume opens once however many ask at a time.
+#[derive(Default)]
+struct Opened(std::sync::Mutex<std::collections::HashMap<VolumeIndex, OpenedCell>>);
+
+/// A volume opened, or why it does not open; nothing before it is opened.
+type OpenedCell = Arc<std::sync::Mutex<Option<Result<Volume>>>>;
+
+impl Opened {
+    fn cell(&self, index: VolumeIndex) -> OpenedCell {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(index).or_default().clone()
+    }
 }
 
 /// The volumes of a laid-out set, listed once.
@@ -690,16 +707,16 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// Device `d`'s partitions as slots (none when its table cannot be read for what it holds:
-    /// the problem is kept, the layout shows the device unreadable and the disk map keeps it
-    /// whole). A source that fails fails the layout.
-    fn list(&mut self, d: usize) -> Result<()> {
+    /// Device `d`'s partitions (`parts`, as it lists them) as slots; none when its table cannot
+    /// be read for what it holds: the problem is kept, the layout shows the device unreadable
+    /// and the disk map keeps it whole. A source that fails fails the layout.
+    fn list(&mut self, d: usize, parts: Result<Vec<Part>>) -> Result<()> {
         let dev = self.devices[d].device.clone();
         if self.tables.len() <= d {
             self.tables.resize(d + 1, Ok(()));
         }
-        let entries = match dev.parts() {
-            Ok(v) => v.to_vec(),
+        let entries = match parts {
+            Ok(v) => v,
             Err(e) => {
                 let Some(problem) = DiskProblem::of(e.kind()) else {
                     let origin = self.devices[d].origin;
@@ -1005,6 +1022,7 @@ impl DiskSet {
                 volume_sources: BTreeMap::new(),
                 wired: OnceLock::new(),
                 guest: OnceLock::new(),
+                opened: Opened::default(),
                 made: crate::layout::Made::default(),
             }),
         }
@@ -1260,6 +1278,7 @@ impl DiskSet {
                 volume_sources,
                 wired: OnceLock::new(),
                 guest: OnceLock::new(),
+                opened: Opened::default(),
                 made: crate::layout::Made::default(),
             }),
         }
@@ -1273,6 +1292,14 @@ impl DiskSet {
     /// Where [`DiskSet::guest`] keeps what it finds.
     pub(crate) fn guest_cell(&self) -> &OnceLock<crate::guest::Guest> {
         &self.inner.guest
+    }
+
+    /// How many of the set's devices are listed, or volumes opened, at a time (its layout, its
+    /// catalog, its guest search): the most reads any of its disks keeps in flight. Each is a
+    /// chain of dependent reads, so on a remote source their round trips overlap; each keeps
+    /// its own reads in flight too ([`HelperReads::Ahead`](fs_inspect_io::ahead::HelperReads)).
+    pub(crate) fn queue_depth(&self) -> usize {
+        self.present().map(|(_, d)| fs_inspect_io::queue_depth_of(&**d.source())).max().unwrap_or(1)
     }
 
     /// Where [`DiskSet::guest`] reports.
@@ -1299,13 +1326,20 @@ impl DiskSet {
             tables: Vec::new(),
         };
         let mut frontier: Vec<usize> = (0..b.devices.len()).collect();
+        let depth = self.queue_depth();
         for round in 0..=MAX_NESTING {
             if frontier.is_empty() {
                 break;
             }
             let first_new = b.slots.len();
-            for d in std::mem::take(&mut frontier) {
-                b.list(d)?;
+            // Each device's table and partitions are a chain of reads of its own: read at once,
+            // then listed in order.
+            let devices = std::mem::take(&mut frontier);
+            let parts = fs_inspect_io::ahead::map(depth, fs_inspect_io::ahead::HelperReads::Ahead, &devices, &|&d| {
+                b.devices[d].device.parts().map(<[Part]>::to_vec)
+            });
+            for (d, entries) in devices.into_iter().zip(parts) {
+                b.list(d, entries)?;
             }
             if round == MAX_NESTING {
                 break; // listed, not looked into
@@ -1668,8 +1702,32 @@ impl DiskSet {
     /// file system opens raw; a ZFS pool opens from its leaves ([`Volume::members`]); a
     /// logical volume that cannot be read is
     /// [`Unavailable`](crate::ErrorKind::Unavailable), naming the missing members.
+    ///
+    /// A volume opens once per set: asked again, it is the same [`Volume`] (with what it has
+    /// read), or the same error for what its bytes hold ([`Scope::Unit`](crate::Scope::Unit));
+    /// a failing source or a cancel is tried again. A set reads its disks as they are when
+    /// it first reads them, as its layout and guest systems do: to read them as they are
+    /// later (after a freeze), open the disks again.
+    ///
+    /// Volumes open from several threads at once: a catalog and the guest search open
+    /// several at a time, so their round trips overlap.
     pub fn open_volume(&self, index: VolumeIndex, cancel: Option<&CancelToken>) -> Result<Volume> {
         fs_inspect_io::cancel::with_bound(cancel, || {
+            let cell = self.inner.opened.cell(index);
+            let mut kept = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(r) = &*kept {
+                return r.clone();
+            }
+            let r = self.open_volume_now(index);
+            if r.as_ref().map_or_else(|e| e.scope() == crate::Scope::Unit, |_| true) {
+                *kept = Some(r.clone());
+            }
+            r
+        })
+    }
+
+    fn open_volume_now(&self, index: VolumeIndex) -> Result<Volume> {
+        {
             let l = self.laid_out()?;
             match l.leaves.get(index.ix()) {
                 Some(Leaf::Slot(si)) => self.open_slot(*si, Some(index)),
@@ -1686,7 +1744,7 @@ impl DiskSet {
                 Some(Leaf::Lv { .. }) => Err(self.unreadable(l, index)),
                 None => Err(self.no_volume(index)),
             }
-        })
+        }
     }
 
     /// Open a ZFS pool's leaf, slot `si` (for [`Volume::members`]).
@@ -1807,9 +1865,8 @@ impl DiskSet {
             if let Some(v) = l.volumes.iter().find(|v| v.key == sel) {
                 return Ok(v.index);
             }
-            // A catalog id of an APFS volume: its container's key, `-vol-` and its place.
-            let apfs = sel.rsplit_once("-vol-").filter(|(_, n)| n.parse::<u64>().is_ok());
-            if let Some(v) = apfs.and_then(|(key, _)| l.volumes.iter().find(|v| v.key == key)) {
+            // A catalog id of an APFS volume names its container.
+            if let Some((v, _)) = crate::catalog::catalog_target(&l.volumes, sel) {
                 return Ok(v.index);
             }
             let mut found: Vec<VolumeIndex> = Vec::new();

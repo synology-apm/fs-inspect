@@ -59,7 +59,6 @@ const BUILT_BY_CALLERS: &[(&str, &str)] = &[
     ("Identity", "trackers' contract: a tracker reports it"),
     ("PrevFile", "trackers' contract: a tracker's tests build it"),
     ("PrevState", "trackers' contract: a tracker's tests build it"),
-    ("ScanContext", "trackers' contract: a tracker's tests build it"),
     ("SnapshotHints", "input: the caller's facts about a snapshot"),
     ("UsnPosition", "input: a hint of SnapshotHints"),
 ];
@@ -75,6 +74,7 @@ const NO_IO: &[(&str, &str)] = &[
     ("Volume::diagnostics", "getter"),
     ("Volume::info", "getter"),
     ("File::size", "getter"),
+    ("File::queue_depth", "getter"),
     ("File::stat", "getter"),
     ("DirCursor::dir", "getter"),
     ("DirCursor::position", "the cursor's position"),

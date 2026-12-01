@@ -41,7 +41,7 @@
 use crate::format::blkptr::BlkPtr;
 use crate::format::codec::comp;
 use crate::format::dnode::{Dnode, ot};
-use crate::format::dsl::{Dataset, mos_object, read_mountpoint};
+use crate::format::dsl::{Dataset, Mountpoints, mos_object};
 use crate::format::fs::ZfsFs;
 use crate::format::nvlist::{self, Value};
 use crate::format::objset::{Objset, ost};
@@ -188,6 +188,7 @@ impl ZfsFs {
         let r = self.reader();
         let max = self.limits().max_dir_entries;
         let mut m = Mounts::default();
+        let mut mountpoints = Mountpoints::new(r, self.mos(), max);
         // Every listed root, readable ones first: (name, prefix components, root id).
         let mut all: Vec<(String, Vec<&str>, u64)> =
             h.sets.iter().map(|z| (z.name.clone(), comps(&z.prefix), z.dataset.dir_obj)).collect();
@@ -212,7 +213,11 @@ impl ZfsFs {
                 x.path = name.clone();
                 x.default = kind == RootKind::Main;
                 x.access = if encrypted { RootAccess::Encrypted } else { RootAccess::Readable };
-                x.mountpoint = self.mountpoint(name, *root)?;
+                // None too when its properties cannot be read.
+                x.mountpoint = match mountpoints.of(name, *root) {
+                    Err(e) if e.scope() == Scope::Unit => None,
+                    other => other?,
+                };
                 x
             };
             if kind == RootKind::Main {
@@ -271,15 +276,6 @@ impl ZfsFs {
 }
 
 impl ZfsFs {
-    /// Where dataset `name` (DSL directory `dir_obj`) mounts; `None` too when its properties
-    /// cannot be read.
-    fn mountpoint(&self, name: &str, dir_obj: u64) -> Result<Option<String>> {
-        match read_mountpoint(self.reader(), self.mos(), name, dir_obj, self.limits().max_dir_entries) {
-            Err(e) if e.scope() == Scope::Unit => Ok(None),
-            other => other,
-        }
-    }
-
     /// The readable snapshots of head file system `head`, by name; a damaged one is left out.
     fn snapshots(&self, head: &Zpl) -> Result<Vec<Zpl>> {
         if head.dataset.snapnames_zapobj == 0 {

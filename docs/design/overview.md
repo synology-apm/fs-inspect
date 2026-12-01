@@ -157,7 +157,8 @@ The map of one volume:
    and gives a `VolumeMap` (data, zero, excluded), which `Volume::map` makes a `Map`.
 
 A program that compares snapshots continues from the `VolumeMap` of step 3 and the volume's
-tracker (`change::tracker`).
+tracker (`change::tracker`), scanning with the context `change::scan_volume` gives: the
+volume's bytes and the file system as on disk that the tracker reads.
 
 ## Recovery
 
@@ -246,7 +247,19 @@ Parsing runs on one thread, in order. Every driver and volume manager reads by t
   depth pieces at once on helper threads (at most 16 MiB), handing them on in order; a piece
   that fails reports when its turn comes. Both this and `read_runs` are built on
   `fs_inspect_io::ahead::ordered`. A helper thread is marked `HELPER`, and `read_runs`
-  inside it reads one run at a time, so queue depths never multiply.
+  inside it reads one run at a time, so queue depths never multiply, except where a job asks
+  for `HelperReads::Ahead`:
+- **Chains of dependent reads overlap at the set's queue depth.** Listing a set's devices,
+  and opening its volumes for a catalog or the guest search, is each a chain of reads that
+  depend on the one before (a table, then its partitions; a boot sector, then its records).
+  A set runs as many chains at once as its deepest disk keeps reads in flight
+  (`DiskSet::queue_depth`), and each chain keeps its own reads in flight too
+  (`HelperReads::Ahead`): up to about the square of the queue depth at once, from the shared
+  helper budget.
+- **An allocation walk reads its pieces ahead.** The NTFS `$Bitmap`, the FAT, the exFAT
+  Allocation Bitmap, ext's block bitmaps and APFS's chunk bitmaps are read in pieces of at
+  most 1 MiB, up to queue depth pieces at once (`fs_inspect_io::ahead::pulled`); the walk
+  takes them in order as its consumer asks.
 - **A merged read that fails is not an error in itself.** Only a cancel propagates. Whole
   units already read are used, the rest are read one by one, and the failed range is
   remembered so later units in it are read one by one.

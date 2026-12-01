@@ -6,10 +6,10 @@
 //! cancelling the call. Properties are forwarded. [`HAND_CLASSES`] are written whole by hand.
 //!
 //! What a call or a property returns comes back with its handles async: a wrapped class as
-//! its async class, a value holding one (a `SetDisk.Present`'s `device`, a catalog's roots)
-//! as its mirror (`AsyncSetDisk.Present`, `AsyncCatalog`, ...), made here for every value of
-//! the stub that holds a handle, so none is missed. A method the table does not settle fails
-//! the generation, so a method added to the stub is placed on purpose.
+//! its async class, a value holding one (a `SetDisk.Present`'s `device`, a `CatalogRoot`'s
+//! `fs`) as its mirror (`AsyncSetDisk.Present`, `AsyncCatalogRoot`, ...), made here for every
+//! value of the stub that holds a handle, so none is missed. A method the table does not settle
+//! fails the generation, so a method added to the stub is placed on purpose.
 //!
 //! The rules of an async class: its iterators are async iterators under the token they were
 //! made with (cancelling an await of the iteration cancels it); what closes has `aclose()`
@@ -193,6 +193,11 @@ class AsyncFile:
     def size(self) -> int:
         """The stream's length in bytes."""
         return self.sync.size
+
+    @property
+    def queue_depth(self) -> int:
+        """Reads of the stream worth having in flight at once: its volume's queue depth."""
+        return self.sync.queue_depth
 
     @property
     def stat(self) -> Stat:

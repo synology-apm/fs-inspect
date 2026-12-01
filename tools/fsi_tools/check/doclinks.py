@@ -1,6 +1,8 @@
 """Relative links and #anchors of a checkout's Markdown (README.md, docs/**, every other tracked
 *.md): each target file exists, each anchor is a heading there (GitHub's slugs) or an explicit
-`<a name|id>`. Links in code spans and fenced blocks are not links. Exit 1 on a broken one.
+`<a name|id>`. A link to a file of this repository on GitHub (`REPO_BLOB`, as a README PyPI shows
+needs) is checked the same way, against the checkout. Links in code spans and fenced blocks are
+not links. Exit 1 on a broken one.
 
     python -m fsi_tools.check.doclinks [ROOT] [FILE...]
 """
@@ -14,6 +16,8 @@ from fsi_tools.core.system import CommandError, run
 LINK = re.compile(r"(?<!!)\[(?:[^\]\[]|\[[^\]]*\])*\]\(([^)\s]+)\)")
 FENCE = re.compile(r"^\s*(```|~~~)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+# The files of this repository's main branch on GitHub.
+REPO_BLOB = "https://github.com/synology-apm/fs-inspect/blob/main/"
 
 
 def slug(text):
@@ -51,15 +55,20 @@ def anchors(path, _cache={}):  # noqa: B006 (a cache for the run)
     return _cache[path]
 
 
-def broken(path):
-    """The broken links of Markdown file `path`: (line, target, why)."""
+def broken(path, root=None):
+    """The broken links of Markdown file `path` in the checkout at `root`: (line, target, why).
+    Without `root`, links to the repository on GitHub are not checked."""
     out = []
     for no, line in _lines(path):
         for target in LINK.findall(re.sub(r"`[^`]*`", "", line)):
-            if re.match(r"^[a-z][a-z0-9+.-]*:", target):
+            base = os.path.dirname(path)
+            link = target
+            if root and target.startswith(REPO_BLOB):
+                base, link = root, target[len(REPO_BLOB) :]
+            elif re.match(r"^[a-z][a-z0-9+.-]*:", target):
                 continue  # a URL
-            file_part, _, anchor = target.partition("#")
-            dest = os.path.normpath(os.path.join(os.path.dirname(path), file_part)) if file_part else path
+            file_part, _, anchor = link.partition("#")
+            dest = os.path.normpath(os.path.join(base, file_part)) if file_part else path
             if not os.path.exists(dest):
                 out.append((no, target, "no such file"))
             elif anchor and dest.endswith(".md") and anchor not in anchors(dest):
@@ -93,7 +102,7 @@ def main(argv):
     files = [os.path.abspath(f) for f in argv[1:]] or markdown_files(root)
     bad = 0
     for path in files:
-        for no, target, why in broken(path):
+        for no, target, why in broken(path, root):
             print(f"{os.path.relpath(path, root)}:{no}: {target}: {why}")
             bad += 1
     print(f"{len(files)} Markdown files, {bad} broken link(s)")

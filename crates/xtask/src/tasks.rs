@@ -1,9 +1,9 @@
 //! `lint`, `test` and `deps`:
 //!
 //! - `lint`: rustfmt, clippy (all features), rustdoc, every committed generated file current
-//!   ([`crate::generate`]), the C header's conventions, the Rust API's rules
-//!   ([`crate::api_rules`]), the dependency rule ([`crate::dep_rule`]), the parity of the bindings
-//!   ([`crate::parity`]);
+//!   but the third-party notices ([`crate::generate`]), the C header's conventions, the Rust
+//!   API's rules ([`crate::api_rules`]), the dependency rule ([`crate::dep_rule`]), the parity of
+//!   the bindings ([`crate::parity`]);
 //! - `test [--job lint|tests|i686|deps]`: before a push, and what each CI job runs. The `lint`
 //!   job is `lint` and the other feature sets (clippy without change tracking and with the
 //!   default features, the nightly lint); the `tests` job clippy for this platform, every test
@@ -24,15 +24,15 @@ use crate::support::{
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The lint steps; `nightly`: those that need the pinned nightly too (the public API listing).
-pub fn lint_steps(nightly: bool) -> bool {
+/// The lint steps; `full`: also the public API listing (the pinned nightly, cargo-public-api).
+pub fn lint_steps(full: bool) -> bool {
     cargo_step("format", &["fmt", "--all", "--check"])
         && cargo_step(
             "clippy (all features)",
             &["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"],
         )
         && cargo_step("docs", &["doc", "--workspace", "--no-deps", "--all-features", "--quiet"])
-        && crate::generate::current(nightly)
+        && crate::generate::current(full)
         && crate::header::conventions()
         && crate::api_rules::ok()
         && crate::dep_rule::dependencies_ok()

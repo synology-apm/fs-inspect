@@ -36,6 +36,18 @@ class DocLinks(unittest.TestCase):
         got = [(target, why) for _, target, why in doclinks.broken(a)]
         self.assertEqual(got, [("c.md", "no such file"), ("b.md#nope", "no such anchor")])
 
+    def test_links_to_the_repository_are_checked_in_the_checkout(self):
+        self.write("docs/b.md", "# B\n\n## Here\n")
+        blob = doclinks.REPO_BLOB
+        a = self.write(
+            "crates/p/README.md",
+            f"[ok]({blob}docs/b.md#here) [gone]({blob}docs/c.md) [bad]({blob}docs/b.md#nope)\n"
+            "[elsewhere](https://github.com/synology-apm/fs-inspect/issues)\n",
+        )
+        got = [(target, why) for _, target, why in doclinks.broken(a, self.tmp.name)]
+        self.assertEqual(got, [(f"{blob}docs/c.md", "no such file"), (f"{blob}docs/b.md#nope", "no such anchor")])
+        self.assertEqual(doclinks.broken(a), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,12 @@ class File(io.RawIOBase):
         return self._open().size
 
     @property
+    def queue_depth(self) -> int:
+        """Reads of the stream worth having in flight at once, as ``copy_range`` has: its
+        volume's queue depth (1 without a volume)."""
+        return self._open().queue_depth
+
+    @property
     def stat(self) -> Stat:
         """The file's metadata."""
         return self._open().stat

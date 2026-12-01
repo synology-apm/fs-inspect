@@ -18,6 +18,9 @@ use fs_inspect_io::DynSource;
 use fs_inspect_io::batch::BATCH_BYTES;
 use std::sync::Arc;
 
+/// Most bytes of [`NtfsFs::extend`]: some 40 000 directories.
+pub(crate) const EXTEND_MEMO_BYTES: usize = 1 << 20;
+
 /// An opened NTFS volume.
 #[derive(Debug)]
 pub struct NtfsFs {
@@ -25,9 +28,9 @@ pub struct NtfsFs {
     info: FsInfo,
     /// The `$LogFile` restart area, read once.
     consistency: std::sync::OnceLock<Consistency>,
-    /// The directories of the `$Extend` tree ([`extend_dirs`](crate::format::files::extend_dirs)),
-    /// listed the first time a namespace call needs them.
-    pub(crate) extend: std::sync::OnceLock<Option<std::collections::HashSet<crate::format::attr::Frn>>>,
+    /// Whether each directory met is `$Extend` or below it ([`NtfsFs::under_extend`]), by
+    /// [`EXTEND_MEMO_BYTES`] at most.
+    pub(crate) extend: std::sync::Mutex<fs_inspect_core::memo::Lru<crate::format::attr::Frn, Option<bool>>>,
     /// Where `$Secure:$SDS` holds each security id's descriptor, read the first time one is
     /// asked for (again after a [`trim`](fs_inspect_core::Namespace::trim)).
     pub(crate) sds: std::sync::Mutex<Option<std::sync::Arc<crate::format::security::SdsIndex>>>,
@@ -108,7 +111,7 @@ impl NtfsFs {
             vol,
             info,
             consistency: std::sync::OnceLock::new(),
-            extend: std::sync::OnceLock::new(),
+            extend: std::sync::Mutex::new(fs_inspect_core::memo::Lru::new(EXTEND_MEMO_BYTES)),
             sds: std::sync::Mutex::new(None),
             integrity: ctx.integrity(),
             recovered: ctx.replayed.is_some(),
@@ -217,28 +220,33 @@ impl fs_inspect_core::Filesystem for NtfsFs {
         }
         self.check_past_end(&stream, valid)?;
         let tail = ByteRange::from_bounds(g.cluster_count * cs, self.info.size);
-        let mut pos = 0u64;
-        let mut data = Vec::new();
+        // Each piece's bytes, `queue depth` pieces read at once: one by one, each is a round trip.
+        let depth = fs_inspect_io::queue_depth_of(&**self.vol.source());
         let fs = self.clone();
+        let mut pieces = fs_inspect_io::ahead::pulled(depth, (0..need).step_by(BATCH_BYTES as usize), move |pos| {
+            let readable = valid.saturating_sub(pos).min(BATCH_BYTES.min(need - pos));
+            let mut data = Vec::new();
+            if readable > 0 {
+                fs.vol.read_stream_into(&stream, pos, readable, &mut data)?;
+            }
+            Ok((pos, readable, data))
+        });
         Ok(Box::new(FnCursor::new(move |out: &mut Vec<ByteRange>| {
-            if pos >= need {
+            let Some(piece) = pieces.next() else {
                 // Sectors past the last whole cluster, and the backup boot sector.
                 push_range(out, tail.offset, tail.length);
                 return Ok(false);
-            }
-            let len = BATCH_BYTES.min(need - pos);
+            };
+            let (pos, readable, data) = piece?;
             let first_bit = pos * 8;
-            let nbits = (len * 8).min(g.cluster_count - first_bit);
-            let readable = valid.saturating_sub(pos).min(len);
+            let nbits = (BATCH_BYTES.min(need - pos) * 8).min(g.cluster_count - first_bit);
             if readable > 0 {
-                fs.vol.read_stream_into(&stream, pos, readable, &mut data)?;
                 push_bit_runs(out, &data, nbits.min(data.len() as u64 * 8), first_bit * cs, cs);
             }
             let vouched = (readable * 8).min(nbits);
             if vouched < nbits {
                 push_range(out, (first_bit + vouched) * cs, (nbits - vouched) * cs);
             }
-            pos += len;
             Ok(true)
         })))
     }

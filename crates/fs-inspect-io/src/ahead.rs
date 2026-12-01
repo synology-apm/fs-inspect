@@ -1,10 +1,12 @@
-//! Work done ahead on helper threads and handed back in order. Reading a stream, or a list of
-//! runs at a queue depth, is built on it ([`ordered`], [`Pipeline`]).
+//! Work done ahead on helper threads and handed back to the caller's thread. Reading a stream,
+//! or a list of runs at a queue depth, is built on it ([`ordered`], [`unordered`],
+//! [`Pipeline`]); [`map`] and [`try_map`] collect what [`ordered`] hands, and [`pulled`] hands
+//! a walk's pieces as it asks for them.
 //!
-//! Helper threads take jobs as the caller pulls them. The caller's thread receives the results
-//! in job order, at most `depth` jobs ahead. A helper of [`ordered`] that reads runs of its
-//! own (a logical volume over its members) reads them one at a time, unless its jobs ask for
-//! [`HelperReads::Ahead`].
+//! Helper threads take jobs as the caller pulls them, at most `depth` jobs ahead. The caller's
+//! thread receives the results in job order ([`ordered`]), or as each job finishes
+//! ([`unordered`]). A helper that reads runs of its own (a logical volume over its members)
+//! reads them one at a time, unless its jobs ask for [`HelperReads::Ahead`].
 //!
 //! All helpers of the process share one budget ([`set_max_helpers`]).
 
@@ -12,14 +14,15 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError, mpsc};
 
-/// Helper threads all [`ordered`] calls of the process may run at once ([`set_max_helpers`]).
+/// Helper threads all calls of the process may run at once ([`set_max_helpers`]).
 static MAX_HELPERS: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Helper threads running now.
 static HELPERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Cap at `max` the helper threads that all readers of the process run at once: those of
-/// [`ordered`] and [`Pipeline`] (reads ahead of a stream, runs read at a queue depth, batches
-/// in flight), and those of [`spawn_helper`], which count but start past the cap.
+/// [`ordered`], [`unordered`], [`map`] and [`try_map`], of [`Pipeline`] (reads ahead of a
+/// stream, runs read at a queue depth, batches in flight), and of [`spawn_helper`], which count
+/// but start past the cap.
 ///
 /// A call that finds no helper free does not wait: it reads on its own thread, one job at a
 /// time. This keeps the threads of a server bounded however many callers read at once. Each
@@ -29,7 +32,7 @@ pub fn set_max_helpers(max: Option<usize>) {
     MAX_HELPERS.store(max.unwrap_or(usize::MAX), Ordering::Relaxed);
 }
 
-/// Helper threads running now (all [`ordered`] calls of the process).
+/// Helper threads running now, of every call of the process.
 pub fn helpers_running() -> usize {
     HELPERS.load(Ordering::Relaxed)
 }
@@ -204,7 +207,55 @@ impl<T> Drop for Pipeline<T> {
     }
 }
 
-/// How a helper of [`ordered`] reads the runs of its job.
+/// The results of `work` on each of `jobs`, pulled in job order: while the caller uses one,
+/// the next `depth - 1` run ahead on helper threads ([`Pipeline`]). For a walk that reads a
+/// structure a piece at a time (an allocation bitmap, a FAT), at most `depth` pieces held at
+/// once. An error is handed in its job's place; dropping it cancels the jobs in flight.
+pub fn pulled<I, T>(
+    depth: usize,
+    jobs: I,
+    work: impl Fn(I::Item) -> Result<T, crate::Error> + Send + Sync + 'static,
+) -> Pulled<I, T>
+where
+    I: Iterator,
+    I::Item: Send + 'static,
+    T: Send + 'static,
+{
+    Pulled { jobs, work: std::sync::Arc::new(work), pipe: Pipeline::new(depth) }
+}
+
+/// The iterator of [`pulled`].
+pub struct Pulled<I: Iterator, T> {
+    jobs: I,
+    work: std::sync::Arc<dyn Fn(I::Item) -> Result<T, crate::Error> + Send + Sync>,
+    pipe: Pipeline<T>,
+}
+
+impl<I: Iterator, T> std::fmt::Debug for Pulled<I, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pulled").field("pipe", &self.pipe).finish_non_exhaustive()
+    }
+}
+
+impl<I, T> Iterator for Pulled<I, T>
+where
+    I: Iterator,
+    I::Item: Send + 'static,
+    T: Send + 'static,
+{
+    type Item = Result<T, crate::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.pipe.wants() {
+            let Some(job) = self.jobs.next() else { break };
+            let work = self.work.clone();
+            self.pipe.push(move || work(job));
+        }
+        self.pipe.wait_next()
+    }
+}
+
+/// How a helper of [`ordered`], [`unordered`], [`map`] or [`try_map`] reads the runs of its job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HelperReads {
     /// One run at a time: the helpers are the reads in flight.
@@ -232,6 +283,76 @@ pub fn ordered<J: Send, R: Send, E>(
     jobs: impl IntoIterator<Item = J>,
     work: &(dyn Fn(J) -> R + Sync),
     f: &mut dyn FnMut(R) -> Result<(), E>,
+) -> Result<(), E> {
+    run(depth, reads, jobs, work, f, true)
+}
+
+/// [`ordered`], but each result is handed as its job finishes, and a job starts as soon as
+/// one of the `depth` running finishes: a slow job does not hold back the ones after it. For
+/// results whose order does not matter (each fills its own part of a buffer).
+pub fn unordered<J: Send, R: Send, E>(
+    depth: usize,
+    reads: HelperReads,
+    jobs: impl IntoIterator<Item = J>,
+    work: &(dyn Fn(J) -> R + Sync),
+    f: &mut dyn FnMut(R) -> Result<(), E>,
+) -> Result<(), E> {
+    run(depth, reads, jobs, work, f, false)
+}
+
+/// [`ordered`]'s results collected: `work` of each of `jobs`, in job order.
+pub fn map<J: Send, R: Send>(
+    depth: usize,
+    reads: HelperReads,
+    jobs: impl IntoIterator<Item = J>,
+    work: &(dyn Fn(J) -> R + Sync),
+) -> Vec<R> {
+    let mut out = Vec::new();
+    let Ok(()) = run::<_, _, std::convert::Infallible>(
+        depth,
+        reads,
+        jobs,
+        work,
+        &mut |r| {
+            out.push(r);
+            Ok(())
+        },
+        true,
+    );
+    out
+}
+
+/// [`map`] of a `work` that may fail: the first error, in job order, ends the call as an error
+/// of `f` ends [`ordered`].
+pub fn try_map<J: Send, R: Send, E: Send>(
+    depth: usize,
+    reads: HelperReads,
+    jobs: impl IntoIterator<Item = J>,
+    work: &(dyn Fn(J) -> Result<R, E> + Sync),
+) -> Result<Vec<R>, E> {
+    let mut out = Vec::new();
+    run(
+        depth,
+        reads,
+        jobs,
+        work,
+        &mut |r| {
+            out.push(r?);
+            Ok(())
+        },
+        true,
+    )?;
+    Ok(out)
+}
+
+/// [`ordered`] (`in_order`) or [`unordered`].
+fn run<J: Send, R: Send, E>(
+    depth: usize,
+    reads: HelperReads,
+    jobs: impl IntoIterator<Item = J>,
+    work: &(dyn Fn(J) -> R + Sync),
+    f: &mut dyn FnMut(R) -> Result<(), E>,
+    in_order: bool,
 ) -> Result<(), E> {
     let mut jobs = jobs.into_iter().peekable();
     let Some(first) = jobs.next() else { return Ok(()) };
@@ -296,7 +417,7 @@ pub fn ordered<J: Send, R: Send, E>(
             let r = match arrived.remove(&handed) {
                 Some(r) => r,
                 None => match results.recv() {
-                    Ok((n, r)) if n == handed => r,
+                    Ok((n, r)) if n == handed || !in_order => r,
                     Ok((n, r)) => {
                         arrived.insert(n, r);
                         continue;
@@ -462,6 +583,33 @@ mod tests {
     }
 
     #[test]
+    fn unordered_jobs_do_not_wait_for_a_slow_one() {
+        let _b = budget();
+        // Job 0 ends only once the 11 others have, which they can only do on the 3 other
+        // helpers while it runs (the wait gives up after 5 s so a failure does not hang).
+        let done = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+        let work = |j: u32| {
+            let mut n = done.0.lock().unwrap();
+            if j == 0 {
+                drop(done.1.wait_timeout_while(n, Duration::from_secs(5), |n| *n < 11).unwrap());
+            } else {
+                *n += 1;
+                done.1.notify_all();
+            }
+            j
+        };
+        let mut got = Vec::new();
+        unordered::<_, _, ()>(4, HelperReads::Serial, 0..12, &work, &mut |j| {
+            got.push(j);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got.last(), Some(&0), "{got:?}");
+        got.sort_unstable();
+        assert_eq!(got, (0..12).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn an_error_stops_the_jobs() {
         let started = AtomicUsize::new(0);
         let work = |j: u32| {
@@ -532,6 +680,27 @@ mod tests {
         p.push(move || Ok((3, here)));
         assert!(p.wait_next().unwrap().is_err());
         assert_eq!(p.wait_next().unwrap().unwrap().0, 3);
+    }
+
+    #[test]
+    fn pulled_jobs_are_handed_in_order_the_next_read_while_one_is_used() {
+        use crate::BlockSource;
+        use crate::test_util::{Gate, GateSource};
+        let _c = Capped::new(8);
+        let gate = Gate::new(1);
+        let mem = std::sync::Arc::new(crate::MemSource::new((0..4u8).flat_map(|i| [i; 1024]).collect()));
+        let src = std::sync::Arc::new(GateSource::new(mem, gate.clone()).hold(0..1024).count(1024..4096));
+        gate.arm();
+        let reader = src.clone();
+        let pieces = pulled(2, 0..4u64, move |i| {
+            let mut b = vec![0u8; 1024];
+            reader.read_exact_at(i * 1024, &mut b)?;
+            Ok(b[0])
+        });
+        let got: Vec<u8> = pieces.map(Result::unwrap).collect();
+        assert_eq!(got, [0, 1, 2, 3]);
+        assert!(gate.met(), "the second piece was read while the first was");
+        assert_eq!(src.reads().len(), 4);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //!   data) lives in FS-tree nodes, which change tracking dates by their `o_xid`.
 
 use crate::format::btree::{Physical, Reader, Resolve, walk};
-use crate::format::omap::{ENCRYPTED_MSG, Virtual, seal_of};
+use crate::format::omap::{ENCRYPTED_MSG, ObjectMap, Virtual, seal_of};
 use crate::format::records::{
     APFS_TYPE_FILE_EXTENT, APFS_TYPE_INODE, APFS_TYPE_XATTR, FileExtent, Inode, OBJ_PHYSICAL, OBJ_STORAGETYPE_MASK,
     OBJECT_TYPE_FEXT_TREE, OBJECT_TYPE_FSTREE, XattrStream, j_key, parse_xattr,
@@ -55,7 +55,9 @@ pub fn walk_volume(r: &Reader, xid: u64, v: &Volume) -> Result<VolumeOutcome> {
     if v.sb.encrypted() {
         return Ok(VolumeOutcome::Encrypted("volume is encrypted (no APFS_FS_UNENCRYPTED flag)".into()));
     }
-    let omap = r.omap(v.sb.omap_oid, xid, StructureKind::ApfsVolumeObjectMap)?;
+    let omap = ObjectMap::open(r, v.sb.omap_oid, xid, StructureKind::ApfsVolumeObjectMap)?;
+    // The walk resolves every node of the FS tree: every leaf of the map, read together first.
+    omap.for_each_mapping(&mut |_, _, _| Ok(()))?;
     let virt = Virtual { omap: &omap, block_size: r.geo.block_size, seal: seal_of(r, &omap, &v.sb)? };
     let root_res: &dyn Resolve =
         if v.sb.root_tree_type & OBJ_STORAGETYPE_MASK == OBJ_PHYSICAL { &Physical } else { &virt };

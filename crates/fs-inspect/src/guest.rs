@@ -18,7 +18,8 @@
 
 use crate::CancelToken;
 use fs_inspect_core::ByteRange;
-use std::sync::OnceLock;
+use fs_inspect_io::ahead::HelperReads;
+use std::sync::{Mutex, PoisonError};
 
 use crate::device::PartitionEntry;
 use crate::fs::{FsHandle, Name, NodeId, NodeKind, RootId, RootInfo, RootKind, StreamId};
@@ -112,8 +113,7 @@ impl std::fmt::Display for MountPoint {
     }
 }
 
-/// A volume as the guest search sees it: its file system's facts and browse handle, opened
-/// on first use.
+/// A volume as the guest search sees it: its file system's facts and browse handle.
 struct Opened {
     info: FsInfo,
     fs: Option<FsHandle>,
@@ -130,12 +130,11 @@ impl Opened {
 struct Search<'a> {
     set: &'a DiskSet,
     vols: &'a [VolumeEntry],
-    opened: Vec<OnceLock<Option<Opened>>>,
     diag: Diagnostics,
     systems: Vec<GuestSystem>,
     mounts: Vec<GuestMount>,
     /// The volumes whose system files could not be read, and why ([`Guest::unread`]).
-    unread: std::cell::RefCell<Vec<(VolumeIndex, ErrorKind)>>,
+    unread: Mutex<Vec<(VolumeIndex, ErrorKind)>>,
 }
 
 impl DiskSet {
@@ -161,28 +160,29 @@ impl<'a> Search<'a> {
         let mut s = Search {
             set,
             vols,
-            opened: vols.iter().map(|_| OnceLock::new()).collect(),
             diag: set.guest_diag(),
             systems: Vec::new(),
             mounts: Vec::new(),
-            unread: std::cell::RefCell::default(),
+            unread: Mutex::default(),
         };
+        // Each volume opens in a chain of dependent reads: opened all at once first, the
+        // search below finds them open (the set keeps them, see `DiskSet::open_volume`).
+        let opening = vols.iter().filter(|v| searched(v).is_some()).map(|v| v.index);
+        let depth = set.queue_depth();
+        fs_inspect_io::ahead::try_map(depth, HelperReads::Ahead, opening, &|vi| s.open(vi).map(drop))?;
         let mut windows: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut linux: Vec<(usize, Vec<FstabEntry>)> = Vec::new();
-        for v in vols {
-            if v.readable == Readability::No {
-                continue;
-            }
-            match v.fs_kind {
-                Some(FsKind::Ntfs) => {
-                    let Some(root) = s.open(v.index)?.and_then(Opened::default_root) else { continue };
+        for (v, os) in vols.iter().filter_map(|v| Some((v, searched(v)?))) {
+            match os {
+                GuestOs::Windows => {
+                    let Some(root) = s.open(v.index)?.and_then(|o| o.default_root()) else { continue };
                     if let Some(hive) = s.read(v.index, root, "Windows/System32/config/SYSTEM", MAX_HIVE)? {
                         windows.push((s.systems.len(), hive));
                         s.systems.push(GuestSystem { os: GuestOs::Windows, volume: v.index, root });
                     }
                 }
-                Some(FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 | FsKind::Xfs | FsKind::Btrfs | FsKind::Zfs) => {
-                    let roots: Vec<RootInfo> = s.open(v.index)?.map(|o| o.roots.clone()).unwrap_or_default();
+                GuestOs::Linux => {
+                    let roots: Vec<RootInfo> = s.open(v.index)?.map(|o| o.roots).unwrap_or_default();
                     // A writable snapshot can be the default (openSUSE boots one).
                     for r in
                         roots.iter().filter(|r| (r.kind != RootKind::Snapshot || r.default) && r.access.is_readable())
@@ -204,8 +204,8 @@ impl<'a> Search<'a> {
                         }
                     }
                 }
-                Some(FsKind::Apfs) => {
-                    let roots: Vec<RootInfo> = s.open(v.index)?.map(|o| o.roots.clone()).unwrap_or_default();
+                GuestOs::MacOs => {
+                    let roots: Vec<RootInfo> = s.open(v.index)?.map(|o| o.roots).unwrap_or_default();
                     for sys in roots.iter().filter(|r| r.role == Some(VolumeRole::System)) {
                         let si = s.systems.len();
                         s.systems.push(GuestSystem { os: GuestOs::MacOs, volume: v.index, root: RootId(sys.root.0) });
@@ -220,7 +220,6 @@ impl<'a> Search<'a> {
                         }
                     }
                 }
-                _ => {}
             }
         }
         for (si, hive) in windows {
@@ -230,7 +229,7 @@ impl<'a> Search<'a> {
             s.linux_mounts(si, &entries)?;
         }
         s.zfs_mounts()?;
-        let mut unread = s.unread.into_inner();
+        let mut unread = s.unread.into_inner().unwrap_or_else(PoisonError::into_inner);
         unread.sort_by_key(|(v, _)| *v);
         unread.dedup_by_key(|(v, _)| *v);
         Ok(Guest { systems: s.systems, mounts: s.mounts, unread })
@@ -238,30 +237,23 @@ impl<'a> Search<'a> {
 
     /// Volume `vi`'s system files cannot be read, by an error of `kind`.
     fn unread(&self, vi: VolumeIndex, kind: ErrorKind) {
-        self.unread.borrow_mut().push((vi, kind));
+        self.unread.lock().unwrap_or_else(PoisonError::into_inner).push((vi, kind));
     }
 
-    /// Volume `vi`'s file system, opened once; `None` when it does not open (logged). An
-    /// error that is not the volume's (not [`Scope::Unit`]) is returned.
-    fn open(&self, vi: VolumeIndex) -> Result<Option<&Opened>> {
-        let cell = &self.opened[vi.0 as usize];
-        if let Some(o) = cell.get() {
-            return Ok(o.as_ref());
-        }
-        let opened = match self.try_open(vi) {
-            Ok(o) => Some(o),
+    /// Volume `vi`'s file system, as the set opened it; `None` when it does not open (logged).
+    /// An error that is not the volume's (not [`Scope::Unit`]) is returned.
+    fn open(&self, vi: VolumeIndex) -> Result<Option<Opened>> {
+        match self.try_open(vi) {
+            Ok(o) => Ok(Some(o)),
             Err(e) => match e.scope() {
                 Scope::Unit => {
                     tracing::debug!(volume = %vi, error = %e, "guest search: the volume does not open");
                     self.unread(vi, e.kind());
-                    None
+                    Ok(None)
                 }
-                Scope::Source | Scope::Caller | Scope::Cancelled => {
-                    return Err(e.context(format_args!("volume {vi}")));
-                }
+                Scope::Source | Scope::Caller | Scope::Cancelled => Err(e.context(format_args!("volume {vi}"))),
             },
-        };
-        Ok(cell.get_or_init(|| opened).as_ref())
+        }
     }
 
     fn try_open(&self, vi: VolumeIndex) -> Result<Opened> {
@@ -347,7 +339,7 @@ impl<'a> Search<'a> {
                 _ => continue,
             };
             let root = match found {
-                Some(vi) => self.open(vi)?.and_then(Opened::default_root),
+                Some(vi) => self.open(vi)?.and_then(|o| o.default_root()),
                 None => None,
             };
             match (found, root) {
@@ -481,7 +473,7 @@ impl<'a> Search<'a> {
     /// The ZFS volume and root of dataset `ds`.
     fn dataset(&self, ds: &str) -> Result<Option<(VolumeIndex, RootId)>> {
         for v in self.vols.iter().filter(|v| v.fs_kind == Some(FsKind::Zfs) && v.readable != Readability::No) {
-            if let Some(r) = self.open(v.index)?.and_then(|o| o.roots.iter().find(|r| r.path == ds)) {
+            if let Some(r) = self.open(v.index)?.and_then(|o| o.roots.into_iter().find(|r| r.path == ds)) {
                 return Ok(Some((v.index, r.root)));
             }
         }
@@ -502,6 +494,20 @@ impl<'a> Search<'a> {
     }
 }
 
+/// The system whose files the search looks for on volume `v`: one a file system of its kind
+/// boots, when the volume is readable.
+fn searched(v: &VolumeEntry) -> Option<GuestOs> {
+    if v.readable == Readability::No {
+        return None;
+    }
+    match v.fs_kind? {
+        FsKind::Ntfs => Some(GuestOs::Windows),
+        FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 | FsKind::Xfs | FsKind::Btrfs | FsKind::Zfs => Some(GuestOs::Linux),
+        FsKind::Apfs => Some(GuestOs::MacOs),
+        _ => None,
+    }
+}
+
 /// Regular file `path` (names separated by `/`) under directory `dir`, at most `max` bytes;
 /// `None` when no regular file is there.
 fn read_file(h: &FsHandle, dir: NodeId, path: &str, max: u64) -> Result<Option<Vec<u8>>> {
@@ -519,17 +525,7 @@ fn read_file(h: &FsHandle, dir: NodeId, path: &str, max: u64) -> Result<Option<V
     if f.size() > max {
         return Err(Error::limit(format!("{path} is {} bytes, more than {max}", f.size())));
     }
-    let mut buf = vec![0u8; f.size() as usize];
-    let mut at = 0;
-    while at < buf.len() {
-        let n = f.read_at(at as u64, &mut buf[at..], None)?;
-        if n == 0 {
-            buf.truncate(at);
-            break;
-        }
-        at += n;
-    }
-    Ok(Some(buf))
+    Ok(Some(f.read_whole()?))
 }
 
 fn partition_guid(v: &VolumeEntry) -> Option<&str> {

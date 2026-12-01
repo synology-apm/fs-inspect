@@ -363,6 +363,46 @@ pub(crate) fn set_helper() {
     HELPER.set(true);
 }
 
+/// Byte ranges of a source read ahead together, close ones in one request ([`read_runs`]): a
+/// reader that will need several small places of a remote source (each a round trip of its
+/// own read alone) reads them first, then [`get`](Self::get)s each, and reads alone one that
+/// is not here.
+#[derive(Debug, Default)]
+pub struct Prefetched {
+    /// What read, by offset; ranges that overlap are each kept whole.
+    read: Vec<(u64, Vec<u8>)>,
+}
+
+impl Prefetched {
+    /// `ranges` of `src` read together. A range past the end of `src`, or whose run does not
+    /// read, is left out: its own read meets its error. Fails only when cancelled.
+    pub fn read(src: &dyn BlockSource, ranges: impl IntoIterator<Item = ByteRange>) -> Result<Prefetched, SourceError> {
+        let size = src.size();
+        let items = ranges
+            .into_iter()
+            .filter(|r| r.length > 0 && r.offset.checked_add(r.length).is_some_and(|end| end <= size))
+            .map(|r| (r.offset, r.length, r.offset))
+            .collect();
+        let mut read = Vec::new();
+        read_runs::<_, SourceError>(src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |at, b| {
+            if let Some(b) = b {
+                read.push((at, b.to_vec()));
+            }
+            Ok(())
+        })?;
+        Ok(Prefetched { read })
+    }
+
+    /// The `length` bytes at `offset`, when a range read holds them whole.
+    pub fn get(&self, offset: u64, length: u64) -> Option<&[u8]> {
+        let end = offset.checked_add(length)?;
+        self.read.iter().find_map(|(at, b)| {
+            let i = usize::try_from(offset.checked_sub(*at)?).ok()?;
+            (end <= at + b.len() as u64).then(|| &b[i..i + length as usize])
+        })
+    }
+}
+
 /// Whether this thread is a helper of a [`read_runs`].
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -373,6 +413,29 @@ pub(crate) fn is_helper() -> bool {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[test]
+    fn prefetched_ranges_are_got_whole_and_others_left_out() {
+        let src = MemSource::new(img(8192));
+        let p = Prefetched::read(
+            &src,
+            [ByteRange::new(0, 512), ByteRange::new(4096, 512), ByteRange::new(8000, 512), ByteRange::new(100, 0)],
+        )
+        .unwrap();
+        assert_eq!(p.get(0, 512).unwrap(), &src.read_vec(0, 512).unwrap()[..]);
+        assert_eq!(p.get(4196, 16).unwrap(), &src.read_vec(4196, 16).unwrap()[..], "inside a range read");
+        assert_eq!(p.get(4500, 200), None, "past a range read");
+        assert_eq!(p.get(8000, 192), None, "past the source: not read");
+        assert_eq!(p.get(u64::MAX, 2), None);
+    }
+
+    #[test]
+    fn prefetching_fails_only_when_cancelled() {
+        let src = FaultySource::cancelling(Arc::new(MemSource::new(img(8192))), 0..1);
+        assert!(Prefetched::read(&src, [ByteRange::new(0, 512)]).is_err_and(|e| e.is_cancelled()));
+        let failing = FaultySource::new(Arc::new(MemSource::new(img(8192))), 0..1);
+        assert_eq!(Prefetched::read(&failing, [ByteRange::new(0, 512)]).unwrap().get(0, 512), None);
+    }
+
     use super::*;
     use crate::MemSource;
     use crate::test_util::{CountingSource, FaultySource};

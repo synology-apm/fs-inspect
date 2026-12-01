@@ -247,6 +247,48 @@ fn a_walk_gives_the_leaves_in_order_within_its_limits() {
     corrupt_saying(Err::<(), _>(err.unwrap()), "no MSB+ signature");
 }
 
+/// A root over two leaves, each keyed by its last key, the last by the empty key.
+fn keyed(left: &[&[u8]], right: &[&[u8]]) -> Vec<(u64, Vec<u8>)> {
+    let (r2, r3) = (ref_bytes(2, None), ref_bytes(3, None));
+    let leaf = |lcn, keys: &[&[u8]]| page(lcn, TABLE, 0, &keys.iter().map(|k| (*k, &b"v"[..], 0)).collect::<Vec<_>>());
+    vec![
+        (1, page(1, TABLE, 1, &[(left[left.len() - 1], &r2, 0), (b"", &r3, 0)])),
+        (2, leaf(2, left)),
+        (3, leaf(3, right)),
+    ]
+}
+
+/// The keys from the first not below `probe`, after a seek of `pages` ordering keys as bytes
+/// (`None` for a key starting with `?`).
+fn sought(pages: &[(u64, Vec<u8>)], probe: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
+    let order = |a: &[u8], b: &[u8]| Ok((a[0] != b'?' && b[0] != b'?').then(|| a.cmp(b)));
+    let mut w = walk_of(pages, &Limits::default());
+    if !w.seek_key(&order, &|k| order(k, probe))? {
+        return Ok(None);
+    }
+    let (k, _, err) = keys(&mut w);
+    assert!(err.is_none(), "{err:?}");
+    Ok(Some(k))
+}
+
+#[test]
+fn a_seek_by_key_starts_at_the_first_not_below_it_and_checks_the_order() {
+    let good = keyed(&[b"a", b"b"], &[b"c", b"d"]);
+    let all: Vec<Vec<u8>> = [b"a", b"b", b"c", b"d"].iter().map(|k| k.to_vec()).collect();
+    assert_eq!(sought(&good, b"a").unwrap().unwrap(), all);
+    assert_eq!(sought(&good, b"b").unwrap().unwrap(), all[1..]);
+    assert_eq!(sought(&good, b"bb").unwrap().unwrap(), all[2..]);
+    assert_eq!(sought(&good, b"z").unwrap().unwrap(), Vec::<Vec<u8>>::new());
+    // Out of order within a leaf, below the key before it in the parent, above its own.
+    corrupt_saying(sought(&keyed(&[b"b", b"a"], &[b"c"]), b"a"), "table 0x7: keys out of order");
+    corrupt_saying(sought(&keyed(&[b"a", b"b"], &[b"a", b"d"]), b"c"), "keys out of order");
+    let mut over = keyed(&[b"a", b"b"], &[b"d"]);
+    over[1] = (2, page(2, TABLE, 0, &[(b"a", b"v", 0), (b"c", b"v", 0)]));
+    corrupt_saying(sought(&over, b"a"), "keys out of order");
+    // The order of the key sought against one on the path cannot be told.
+    assert!(sought(&keyed(&[b"?", b"b"], &[b"c"]), b"a").unwrap().is_none());
+}
+
 #[test]
 fn a_walk_seeks_once_from_its_root() {
     let limits = Limits::default();

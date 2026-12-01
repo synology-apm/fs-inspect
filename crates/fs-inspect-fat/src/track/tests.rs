@@ -104,7 +104,7 @@ fn files(img: &[u8]) -> (Vec<Named>, DriverExtra) {
     let sc = open(fs.clone()).unwrap();
     let o = opts();
     let allocated = testing::allocation(&fs).unwrap();
-    let cx = ScanContext { source: &src, fs: &fs, hints: &o, allocated: &allocated, prev: None, offline: false };
+    let cx = ScanContext::new(&src, &fs, &o, &allocated);
     let names: std::collections::HashMap<u64, String> = paths(img).into_iter().collect();
     let mut first = std::collections::HashMap::new();
     sc.scan_files(&cx, &mut |f| {
@@ -1249,7 +1249,7 @@ fn tokens_with(img: &[u8], o: &SnapshotHints) -> (Vec<(String, u64)>, Vec<String
     let fs = filesystem(&src);
     let sc = open(fs.clone()).unwrap();
     let allocated = testing::allocation(&fs).unwrap();
-    let cx = ScanContext { source: &src, fs: &fs, hints: o, allocated: &allocated, prev: None, offline: false };
+    let cx = ScanContext::new(&src, &fs, o, &allocated);
     let names: std::collections::HashMap<u64, String> = paths(img).into_iter().collect();
     let mut first = std::collections::HashMap::new();
     sc.scan_files(&cx, &mut |f| {

@@ -457,8 +457,11 @@ impl NodeFlags {
     pub const COMPRESSED: NodeFlags = NodeFlags(1);
     pub const ENCRYPTED: NodeFlags = NodeFlags(1 << 1);
     pub const SPARSE: NodeFlags = NodeFlags(1 << 2);
-    /// A node the file system itself needs (its metadata: `$MFT`, NTFS's `$Extend` tree, the
-    /// ext journal inode): never left out of a backup, left out of an export by default.
+    /// A node the file system itself needs, as its stat tells without reading more (its
+    /// metadata: NTFS's reserved records below the first user record, the root aside, not the
+    /// files below `$Extend`; the ext journal inode): left out of an export by default, with
+    /// everything below a marked directory. A driver never leaves a file its file system needs
+    /// out of a backup, marked or not ([`Namespace::exclusion_ranges`]).
     pub const SYSTEM: NodeFlags = NodeFlags(1 << 3);
     /// The data is held in metadata (NTFS resident, ext inline data, a btrfs inline extent).
     pub const INLINE: NodeFlags = NodeFlags(1 << 4);
@@ -1037,7 +1040,8 @@ impl<T: Default + Send + Sync + 'static> Held<T> {
 
 /// Browsing a file system. See the [module](self) documentation.
 pub trait Namespace: crate::sealed::Ns + Send + Sync {
-    /// The roots, the first the main one.
+    /// The roots, the first the main one. Like [`Driver::open`](crate::Driver), reads a few
+    /// blocks per root, not a structure in proportion to the volume's metadata.
     fn roots(&self) -> Result<Vec<RootInfo>>;
 
     /// Node `node`'s [`Stat`] and the facets in `want` ([`Want::OPEN`] aside: see
@@ -1136,7 +1140,9 @@ pub trait Namespace: crate::sealed::Ns + Send + Sync {
 
     /// The volume ranges that leaving file `node` out of a backup frees: its data in every
     /// stream and, on file systems with snapshots, the versions of it no other file holds. Never
-    /// a block another file may share. Sorted and coalesced; excluding a file by path uses it.
+    /// a block another file may share; nothing for a file the file system needs, whether
+    /// [`NodeFlags::SYSTEM`] marks it or not. Sorted and coalesced; excluding a file by path
+    /// uses it.
     /// The default fails with [`Unsupported`](crate::ErrorKind::Unsupported).
     fn exclusion_ranges(&self, node: NodeId) -> Result<Vec<ByteRange>> {
         Err(Error::unsupported(format!("the ranges of node {node}")))
@@ -1209,7 +1215,7 @@ pub fn path_roots(ns: &dyn Namespace) -> Result<Vec<RootInfo>> {
 }
 
 /// The regular files that excluding `path` names: the file at `path` in each of `roots` that
-/// has one. Files the file system needs ([`NodeFlags::SYSTEM`]) are left out.
+/// has one. Files marked [`NodeFlags::SYSTEM`] are left out.
 pub fn find_files(ns: &dyn Namespace, roots: &[RootInfo], path: &VolumePath) -> Result<Vec<Stat>> {
     let mut out = Vec::new();
     for r in roots {

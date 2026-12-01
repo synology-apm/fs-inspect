@@ -7,6 +7,7 @@
 //! them out. They are always excluded (an implicit exclusion: `--no-default-excludes` keeps
 //! them out too).
 
+use crate::format::Frn;
 use crate::format::exclude::data_clusters;
 use crate::format::volume::{NtfsVolume, system_records};
 use fs_inspect_core::DiagCode;
@@ -14,37 +15,42 @@ use fs_inspect_core::vss::is_vss_storage_name;
 use std::collections::BTreeSet;
 
 /// Clusters `(lcn, count)` of the `$DATA` streams of the shadow-storage files (like any
-/// exclusion, the MFT record and other attributes stay). A missing directory yields nothing;
-/// so does a lookup error (reported), except a cancel. A damaged entry is kept (reported).
+/// exclusion, the MFT record and other attributes stay), their entries read together
+/// ([`NtfsVolume::entries`]: a volume keeps one per snapshot, hundreds). A missing directory
+/// yields nothing; so does a lookup error (reported), except a cancel. A damaged entry is kept
+/// (reported).
 pub fn vss_storage_clusters(vol: &NtfsVolume) -> crate::format::Result<Vec<(u64, u64)>> {
-    let mut records = BTreeSet::new();
-    let mut out = Vec::new();
     let svi_name: Vec<u16> = fs_inspect_core::vss::DIRECTORY.encode_utf16().collect();
-    let found = (|| -> crate::format::Result<()> {
-        let Some(root) = vol.entry(system_records::ROOT)? else { return Ok(()) };
-        let Some(hit) = vol.lookup(&root, &svi_name)? else { return Ok(()) };
-        let Some(svi) = vol.entry_frn(hit.frn)? else { return Ok(()) };
-        for e in vol.dir_entries(&svi)? {
-            let Some(fname) = e.file_name() else { continue };
-            if !is_vss_storage_name(&fname.name.to_string_lossy()) || records.contains(&e.frn) {
+    let found = (|| -> crate::format::Result<Vec<(u64, u64)>> {
+        let Some(root) = vol.entry(system_records::ROOT)? else { return Ok(Vec::new()) };
+        let Some(hit) = vol.lookup(&root, &svi_name)? else { return Ok(Vec::new()) };
+        let Some(svi) = vol.entry_frn(hit.frn)? else { return Ok(Vec::new()) };
+        // Each store once, a store with two names too.
+        let mut seen = BTreeSet::new();
+        let stores: Vec<Frn> = vol
+            .dir_entries(&svi)?
+            .iter()
+            .filter(|e| e.file_name().is_some_and(|n| is_vss_storage_name(&n.name.to_string_lossy())))
+            .map(|e| e.frn)
+            .filter(|&frn| seen.insert(frn))
+            .collect();
+        let records: Vec<u64> = stores.iter().map(|frn| frn.record).collect();
+        let mut out = Vec::new();
+        for (frn, entry) in stores.iter().zip(vol.entries(&records)?) {
+            let Some(f) = entry?.filter(|f| f.frn.seq == frn.seq) else { continue };
+            if f.has_problem() {
+                vol.diagnostics().warn(
+                    DiagCode::ExclusionSkipped,
+                    format!("VSS storage file {} has a damaged MFT entry; it is kept", frn.record),
+                );
                 continue;
             }
-            if let Some(f) = vol.entry_frn(e.frn)? {
-                records.insert(e.frn);
-                if f.has_problem() {
-                    vol.diagnostics().warn(
-                        DiagCode::ExclusionSkipped,
-                        format!("VSS storage file {} has a damaged MFT entry; it is kept", e.frn.record),
-                    );
-                    continue;
-                }
-                out.extend(data_clusters(&f));
-            }
+            out.extend(data_clusters(&f));
         }
-        Ok(())
+        Ok(out)
     })();
     match found {
-        Ok(()) => Ok(out),
+        Ok(out) => Ok(out),
         Err(e) if e.is_cancelled() => Err(e),
         Err(e) => {
             vol.diagnostics().warn(
@@ -85,6 +91,34 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(expected.iter().map(|r| r.1).sum::<u64>(), 16 + 4, "the test's own volume");
         assert_eq!(got, expected);
+    }
+
+    /// A volume's many store files (one per snapshot) are read together, a few reads for all;
+    /// each is left out as read alone.
+    #[test]
+    fn many_store_files_are_read_together() {
+        use fs_inspect_io::test_util::CountingSource;
+        let mut synth = SyntheticVolume::format(VolumeSpec { clusters: 16384, ..Default::default() });
+        let svi = synth.create_dir(ROOT, fs_inspect_core::vss::DIRECTORY);
+        let stores: Vec<u64> = synth.batch(|synth| {
+            (0..50u64)
+                .map(|i| {
+                    let name =
+                        format!("{{a7d1f78b-c429-11f1-bf21-44a3bb38b{i:03}}}{{3808876b-c176-4e48-b7ae-04046e6cc752}}");
+                    synth.create_file(svi, &name, 8 << 10, i, Placement::Scattered)
+                })
+                .collect()
+        });
+        let mut expected: Vec<(u64, u64)> = stores.iter().flat_map(|&s| data_of(&synth, s)).collect();
+        expected.sort_unstable();
+        let src = CountingSource::new(std::sync::Arc::new(synth.source()));
+        let vol = NtfsVolume::open(src.clone()).unwrap();
+        let before = src.stats();
+        let mut got = vss_storage_clusters(&vol).unwrap();
+        let reads = src.stats().since(&before).reads;
+        got.sort_unstable();
+        assert_eq!(got, expected);
+        assert!(reads < 20, "{reads} reads for 50 store files");
     }
 
     #[test]

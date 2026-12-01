@@ -42,11 +42,14 @@ The contract is in [design/browse.md](../design/browse.md#browsing); the code is
   parent the volume). A root's number is the volume index, plus `xid << 8` for a snapshot.
   Node ids are inode numbers; the root directory is 2. An encrypted volume is listed as
   `encrypted` and every call on it returns `Unsupported`. A volume whose superblock, object map
-  or seal cannot be read is listed too (`RootAccess::Unreadable` with the error's kind; nameless
-  when its superblock is what is lost) and every call on it returns that error; the other
-  volumes read. A failing source fails the container's roots and is not kept. Sealed system
-  volumes and their snapshots are listed normally, with the volume's own content only (no
-  firmlinks into the Data volume).
+  (its header or its tree's root) or seal cannot be read is listed too (`RootAccess::Unreadable`
+  with the error's kind; nameless when its superblock is what is lost) and every call on it
+  returns that error; the other volumes read. Browsing searches the object maps one object at
+  a time: listing the roots reads of a volume's object map its root and the nodes on the path
+  to each object asked for, however large the map; a node deeper in a map that cannot be read
+  fails the calls that need it. A failing source fails the container's roots and is not kept.
+  Sealed system volumes and their snapshots are listed normally, with the volume's own content
+  only (no firmlinks into the Data volume).
 - **Root facts**: a volume's `path` is its name, a snapshot's its own name. `role` is the
   volume superblock's `apfs_role` (System, Data, Preboot, Recovery, VM, ...; `None` for none
   and for values not listed). `volume_group` is `apfs_volume_group_id`, upper case, `None`

@@ -33,6 +33,7 @@ use fs_inspect_core::DiagnosticExt;
 use fs_inspect_core::bytes::{u16_at, u32_at, u64_at};
 use fs_inspect_core::{ByteRange, DiagCode, Diagnostic, Error, Limits, Result};
 use fs_inspect_io::BlockSource;
+use fs_inspect_io::batch::Prefetched;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -92,15 +93,10 @@ fn read_block(slot: &dyn BlockSource, off: u64) -> Result<Vec<u8>> {
     slot.read_vec(off, 4096)
 }
 
-/// 0.90 at the end of `slot`.
-fn read_090(slot: &dyn BlockSource) -> Result<Option<Super>> {
+/// Where a 0.90 superblock of `slot` is: 64 KiB-aligned, 64 KiB before its end.
+fn place_090(slot: &dyn BlockSource) -> Option<u64> {
     let len = slot.size();
-    if len < 128 << 10 {
-        return Ok(None);
-    }
-    let off = (len & !(64 * 1024 - 1)) - 64 * 1024;
-    let b = read_block(slot, off)?;
-    Ok(parse_090(slot, &b, off))
+    (len >= 128 << 10).then(|| (len & !(64 * 1024 - 1)) - 64 * 1024)
 }
 
 /// The 0.90 superblock `b` read at `off`, if it is one.
@@ -158,15 +154,6 @@ fn parse_090(slot: &dyn BlockSource, b: &[u8], off: u64) -> Option<Super> {
         // 0.91 (a reshape in progress) is not read at all: the member stays data.
         unsupported: None,
     })
-}
-
-/// 1.x at `off` of `slot`.
-fn read_1x(slot: &dyn BlockSource, off: u64, version: u8) -> Result<Option<Super>> {
-    if off + 4096 > slot.size() {
-        return Ok(None);
-    }
-    let b = read_block(slot, off)?;
-    Ok(parse_1x(slot, &b, off, version))
 }
 
 /// The 1.x superblock `b` read at `off`, if it is one (checked: magic, major version, device
@@ -328,23 +315,36 @@ fn read_bitmap(slot: &dyn BlockSource, at: u64, events: u64) -> Option<(u64, Vec
 }
 
 /// The superblock of `slot`: 1.2, 1.1, 1.0, then 0.90. `Err`: none was found and a place one
-/// may be could not be read (the read error).
+/// may be at could not be read (the read error). The places are read together first (the end
+/// ones are a round trip each on a remote disk); one that does not read so is read alone.
 pub fn read_super(slot: &dyn BlockSource) -> Result<Option<Super>> {
     let len = slot.size();
     if len < 8192 {
         return Ok(None);
     }
     let end10 = (len - 8192) & !4095;
+    // (offset, 1.x minor version, or 0.90).
+    let places: Vec<(u64, Option<u8>)> = [(4096, Some(12)), (0, Some(11)), (end10, Some(10))]
+        .into_iter()
+        .filter(|&(off, _)| off + 4096 <= len)
+        .chain(place_090(slot).map(|off| (off, None)))
+        .collect();
+    let fetched = Prefetched::read(slot, places.iter().map(|&(off, _)| ByteRange::new(off, 4096)))?;
     let mut err = None;
-    let tries: [&dyn Fn() -> Result<Option<Super>>; 4] =
-        [&|| read_1x(slot, 4096, 12), &|| read_1x(slot, 0, 11), &|| read_1x(slot, end10, 10), &|| read_090(slot)];
-    for t in tries {
-        match t() {
-            Ok(Some(sb)) => return Ok(Some(sb)),
-            Ok(None) => {}
+    for (off, version) in places {
+        let b = match fetched.get(off, 4096).map_or_else(|| read_block(slot, off), |b| Ok(b.to_vec())) {
+            Ok(b) => b,
             Err(e) => {
                 err.get_or_insert(e);
+                continue;
             }
+        };
+        let sb = match version {
+            Some(v) => parse_1x(slot, &b, off, v),
+            None => parse_090(slot, &b, off),
+        };
+        if sb.is_some() {
+            return Ok(sb);
         }
     }
     err.map_or(Ok(None), Err)
@@ -372,11 +372,16 @@ pub fn assemble(
     unreadable: &mut Vec<(usize, Error)>,
 ) -> Vec<Container> {
     let mut groups: HashMap<[u8; 16], Vec<(usize, Super)>> = HashMap::new();
-    for (i, s) in slots.iter().enumerate() {
-        if taken.contains(&i) {
-            continue;
-        }
-        let sb = match read_super(&*s.source) {
+    // The superblock places of every slot read at once: those at a slot's end are a round trip
+    // of their own on a remote disk.
+    let free: Vec<usize> = (0..slots.len()).filter(|i| !taken.contains(i)).collect();
+    let depth = free.iter().map(|&i| fs_inspect_io::queue_depth_of(&*slots[i].source)).max().unwrap_or(1);
+    let supers = fs_inspect_io::ahead::map(depth, fs_inspect_io::ahead::HelperReads::Ahead, &free, &|&i| {
+        read_super(&*slots[i].source)
+    });
+    for (&i, sb) in free.iter().zip(supers) {
+        let s = &slots[i];
+        let sb = match sb {
             Ok(Some(sb)) => sb,
             Ok(None) => continue,
             Err(e) => {
@@ -1485,5 +1490,55 @@ mod tests {
         let c = assembled(&h);
         assert_eq!((c.status, c.volumes.len()), (ContainerStatus::Unsupported, 0));
         assert!(c.notes.iter().any(|n| n.message.contains("does not fit its members")), "{:?}", c.notes);
+    }
+
+    /// Assembles the members of a 1.0 mirror whose sources `gated` wraps; true when its gate met.
+    fn assembled_through(
+        gated: impl Fn(usize, DynSource, u64) -> DynSource,
+        gate: &fs_inspect_io::test_util::Gate,
+    ) -> bool {
+        let s = spec(10, 1, 0, 2, 1 << 20);
+        let (m, _) = array(&s, 3 << 20, &data(1 << 20));
+        let slots: Vec<Slot> = m
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let source = gated(i, Arc::new(MemSource::new(b.clone())), b.len() as u64);
+                Slot { source, hint: SlotHint::Unknown, has_fs: false, parent: None }
+            })
+            .collect();
+        gate.arm();
+        let c = assemble_all(&slots, &[], &Limits::default()).remove(0);
+        assert_eq!((c.status, c.members.len()), (ContainerStatus::Complete, 2));
+        gate.met()
+    }
+
+    /// The superblock places of a member are read at once: those at its end are a round trip
+    /// each on a remote disk.
+    #[test]
+    fn superblock_places_are_read_at_once() {
+        use fs_inspect_io::test_util::{Gate, GateSource};
+        // The first member's start (1.2 at 4 KiB, 1.1 at 0) waits until a place at its end starts.
+        let gate = Gate::new(1);
+        let gated = |i: usize, src: DynSource, len: u64| -> DynSource {
+            match i {
+                0 => Arc::new(GateSource::new(src, gate.clone()).hold(0..8192).count(len - (128 << 10)..len)),
+                _ => src,
+            }
+        };
+        assert!(assembled_through(gated, &gate), "a member's places were read one at a time");
+    }
+
+    /// The members' superblocks are read at once.
+    #[test]
+    fn members_are_read_at_once() {
+        use fs_inspect_io::test_util::{Gate, GateSource};
+        // The first member's reads wait until one of the second's starts.
+        let gate = Gate::new(1);
+        let gated = |i: usize, src: DynSource, len: u64| -> DynSource {
+            let g = GateSource::new(src, gate.clone());
+            Arc::new(if i == 0 { g.hold(0..len) } else { g.count(0..len) })
+        };
+        assert!(assembled_through(gated, &gate), "the members were read one at a time");
     }
 }

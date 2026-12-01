@@ -6,7 +6,8 @@
 //! - `lib/`: the C library (crate `fs-inspect-ffi`), shared and static, with the import library
 //!   on Windows;
 //! - `include/fs_inspect.h`;
-//! - `LICENSE`, `README.md`.
+//! - `LICENSE`, `THIRD-PARTY-NOTICES.txt` (the licenses of the crates the binaries include:
+//!   [`crate::notices`]), `README.md`.
 //!
 //! Windows builds link the C runtime statically (`+crt-static`, `.cargo/config.toml`) so that
 //! the CLI and the DLL run where no VC++ runtime is installed, and a program linking the static
@@ -79,7 +80,7 @@ fn package(args: &[String]) -> Result<(), String> {
         copy(&built.join(lib), &stage.join("lib").join(lib))?;
     }
     copy(&root().join("crates/fs-inspect-ffi/include/fs_inspect.h"), &stage.join("include").join("fs_inspect.h"))?;
-    for doc in ["LICENSE", "README.md"] {
+    for doc in ["LICENSE", crate::notices::NOTICES, "README.md"] {
         copy(&root().join(doc), &stage.join(doc))?;
     }
     if target == host {

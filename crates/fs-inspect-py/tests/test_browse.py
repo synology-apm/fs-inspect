@@ -90,6 +90,8 @@ def test_resolve_stat_and_read(ntfs: fi.Fs) -> None:
     assert st.times.modified.to_datetime().year >= 2026
     f = ntfs.open(e.node)
     assert f.size == 307323 and f.stat.node == e.node
+    # The reads of it worth having in flight: its disk's queue depth.
+    assert f.queue_depth == 4
     assert hashlib.sha256(read_all(f)).hexdigest() == PLAIN_SHA
     # read_at fills a caller's buffer of any kind, directly; short only at the end.
     buf = bytearray(f.size + 100)
@@ -368,7 +370,8 @@ def test_a_name_finds_its_entry_whatever_encoding_the_volume_stores_names_in() -
     with disks("guest/linux/lvm-disk1.fsbs") as ds:
         [efi] = [v for v in ds.catalog().volumes if v.fs_kind == fi.FsKind.FAT32]
         assert isinstance(efi.state, fi.CatalogState.Readable)
-        fs, node = efi.state.root.fs, efi.state.root.node
+        root = ds.browse(efi.id)
+        fs, node = root.fs, root.node
         top = listing(fs, node)
         assert top.find("EFI") == 0
         assert top.find("efi") is None

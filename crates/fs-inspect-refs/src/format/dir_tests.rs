@@ -3,6 +3,7 @@
 //! stops.
 
 use crate::format::dirkey::{Key, collate};
+use crate::format::files::object;
 use crate::format::fs::RefsFs;
 use crate::synth::{Synth, Version};
 use fs_inspect_core::Scope;
@@ -130,6 +131,96 @@ fn open_counting(s: &Synth) -> (Arc<RefsFs>, Arc<CountingSource>) {
     let counting = CountingSource::new(Arc::new(s.build()));
     let src: DynSource = counting.clone();
     (Arc::new(RefsFs::open(src, &DriverContext::default()).unwrap()), counting)
+}
+
+/// A directory's table found by a seek of the Object ID table is the one the whole table lists
+/// for it; an id it does not list finds none (Windows' volumes, and a synthetic table of
+/// several levels with gaps between its ids).
+#[test]
+fn directories_are_found_by_their_object_id() {
+    let mut s = Synth::new(Version::V3_14, 4096, 3);
+    s.fanout = 3;
+    for i in 0..40 {
+        s.add_dir(0x701 + 2 * i, 0x600, &format!("D{i}"));
+    }
+    let synthetic =
+        ("synthetic".to_string(), Arc::new(RefsFs::open(Arc::new(s.build()), &DriverContext::default()).unwrap()));
+    for (label, fs) in fixtures().into_iter().chain([synthetic]) {
+        let all = fs.directories().unwrap();
+        assert!(all.len() > 1, "{label}");
+        for d in &all {
+            assert_eq!(fs.directory(d.id).unwrap(), Some(*d), "{label}: {:#x}", d.id);
+        }
+        let listed: std::collections::HashSet<u64> = all.iter().map(|d| d.id).collect();
+        let last = all.iter().map(|d| d.id).max().unwrap();
+        let absent = (object::ROOT..last + 3).filter(|id| !listed.contains(id)).chain([0, 9, u64::MAX]);
+        for id in absent {
+            assert_eq!(fs.directory(id).unwrap(), None, "{label}: {id:#x}");
+        }
+    }
+}
+
+/// A directory's table is found by the path to its row in the Object ID table, not by reading
+/// the table; the nodes on the path are kept for the next.
+#[test]
+fn a_listing_reads_the_object_id_table_along_one_path() {
+    let mut s = Synth::new(Version::V3_14, 4096, 3);
+    s.meta = 2048 + 2000 * 8;
+    s.fanout = 100;
+    for i in 0..2000 {
+        s.add_dir(0x701 + i, 0x600, &format!("D{i}"));
+    }
+    let (fs, counting) = open_counting(&s);
+    let root = fs.roots().unwrap()[0].node;
+    // The 16 KiB pages a lookup of a subdirectory in the root and its listing read.
+    let pages = |name: &str| {
+        let before = counting.stats().bytes;
+        let dir = fs.lookup(root, &Name::new(name)).unwrap().unwrap().node;
+        ns::list(&*fs, dir).unwrap();
+        (counting.stats().bytes - before) / 16384
+    };
+    // 2002 rows of 100 a node: 21 leaves under one root. The root and the leaf of each row
+    // (the root directory's, the subdirectory's), the root directory's table (its root, a
+    // leaf), the subdirectory's table.
+    assert_eq!(pages("D1000"), 6);
+    // Its sibling's row is in a leaf held: the root directory's table, then its own.
+    assert_eq!(pages("D1001"), 3);
+}
+
+/// The Object ID table's pages a seek read are kept for the walk of the whole table after it,
+/// and the other way round.
+#[test]
+fn the_object_id_table_is_read_once_by_seeks_and_its_walk() {
+    let mut s = Synth::new(Version::V3_14, 4096, 3);
+    s.meta = 2048 + 2000 * 8;
+    s.fanout = 100;
+    for i in 0..2000 {
+        s.add_dir(0x701 + i, 0x600, &format!("D{i}"));
+    }
+    let pages = |c: &CountingSource, f: &mut dyn FnMut()| {
+        let before = c.stats().bytes;
+        f();
+        (c.stats().bytes - before) / 16384
+    };
+    let (fresh, c) = open_counting(&s);
+    let whole = pages(&c, &mut || drop(fresh.directories().unwrap()));
+    let (fs, c) = open_counting(&s);
+    // The root and the last of 21 leaves (one in the middle would be read through, as a gap
+    // between leaves read together).
+    assert_eq!(
+        pages(&c, &mut || {
+            fs.directory(0x701 + 1999).unwrap().unwrap();
+        }),
+        2
+    );
+    assert_eq!(pages(&c, &mut || drop(fs.directories().unwrap())), whole - 2, "the walk after the seek");
+    assert_eq!(
+        pages(&c, &mut || {
+            fs.directory(0x701 + 500).unwrap().unwrap();
+        }),
+        0,
+        "a seek after the walk"
+    );
 }
 
 #[test]

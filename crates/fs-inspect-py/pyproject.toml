@@ -7,15 +7,30 @@ name = "synology-fs-inspect"
 description = "Read file systems inside disk images, snapshot devices and backups: NTFS, ReFS, FAT, exFAT, ext, XFS, Btrfs, APFS, ZFS, on LVM, md, LDM"
 requires-python = ">=3.12"
 license = "Apache-2.0"
+# Copies of the repository's LICENSE and THIRD-PARTY-NOTICES.txt (`cargo xtask gen notices`).
+license-files = ["LICENSE", "THIRD-PARTY-NOTICES.txt"]
 readme = "README.md"
+authors = [{ name = "Synology Inc." }]
+keywords = ["filesystem", "disk-image", "forensics", "backup", "ntfs", "apfs", "ext4", "btrfs", "zfs"]
 dynamic = ["version"]
 classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Rust",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: Free Threading :: 2 - Beta",
   "Topic :: System :: Filesystems",
   "Typing :: Typed",
 ]
+
+[project.urls]
+Homepage = "https://github.com/synology-apm/fs-inspect"
+Documentation = "https://synology-apm.github.io/fs-inspect/"
+Repository = "https://github.com/synology-apm/fs-inspect"
+Issues = "https://github.com/synology-apm/fs-inspect/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=8", "mypy>=1.15"]
@@ -28,6 +43,21 @@ features = ["extension-module"]
 exclude = [
     { path = "python/**/__pycache__/**", format = "wheel" },
     { path = "python/fs_inspect/*.pdb", format = "wheel" },
+]
+
+# What a project installing this package from its directory (a uv path source) rebuilds it
+# for: the package's own files and every crate of the workspace it builds from.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "README.md" },
+    { file = "python/**/*.py" },
+    { file = "python/**/*.pyi" },
+    { file = "../../Cargo.toml" },
+    { file = "../../Cargo.lock" },
+    { file = "../*/Cargo.toml" },
+    { file = "../*/src/**/*.rs" },
 ]
 
 [tool.pytest.ini_options]

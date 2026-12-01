@@ -128,7 +128,7 @@ fn integrity_and_compression_flags() {
     let (fs, sc) = open_src(&src).unwrap();
     let o = opts();
     let allocated = testing::allocation(&fs).unwrap();
-    let cx = ScanContext { source: &src, fs: &fs, hints: &o, allocated: &allocated, prev: None, offline: false };
+    let cx = ScanContext::new(&src, &fs, &o, &allocated);
     let mut files: Vec<FileState> = Vec::new();
     sc.scan_files(&cx, &mut |f| {
         files.push(f);

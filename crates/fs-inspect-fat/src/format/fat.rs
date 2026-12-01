@@ -661,10 +661,21 @@ impl fs_inspect_core::Filesystem for FatFs {
         let meta_end = self.fat.heap;
         let max = u64::from(self.fat.max_cluster);
         let cs = self.fat.cluster_bytes;
-        let mut next = 2u64;
-        let mut started = false;
-        let mut buf = Vec::new();
+        let heap = self.fat.heap;
+        // Each piece's entries, `queue depth` pieces read at once: one by one, each is a round
+        // trip.
+        let depth = fs_inspect_io::queue_depth_of(&*self.fat.src);
         let fs = self;
+        let mut pieces = fs_inspect_io::ahead::pulled(depth, (2..=max).step_by(per_chunk as usize), move |next| {
+            let k = per_chunk.min(max + 1 - next);
+            let (start, _) = width.entry_pos(next);
+            let (last, last_len) = width.entry_pos(next + k - 1);
+            let len = usize::try_from(last + last_len - start).map_err(|_| Error::corrupt("FAT chunk"))?;
+            let mut buf = vec![0; len];
+            fs.fat.read_raw(start, &mut buf)?;
+            Ok((next, k, start, buf))
+        });
+        let mut started = false;
         Ok(Box::new(FnCursor::new(move |out: &mut Vec<ByteRange>| {
             if !started {
                 // Reserved sectors, every FAT copy and the FAT12/16 root directory.
@@ -672,16 +683,9 @@ impl fs_inspect_core::Filesystem for FatFs {
                 started = true;
                 return Ok(true);
             }
-            if next > max {
-                return Ok(false);
-            }
-            let k = per_chunk.min(max + 1 - next);
-            let (start, _) = width.entry_pos(next);
-            let (last, last_len) = width.entry_pos(next + k - 1);
-            let len = usize::try_from(last + last_len - start).map_err(|_| Error::corrupt("FAT chunk"))?;
-            buf.resize(len, 0);
-            fs.fat.read_raw(start, &mut buf)?;
-            let cluster = |n: u64| fs.fat.heap + (n - 2) * cs;
+            let Some(piece) = pieces.next() else { return Ok(false) };
+            let (next, k, start, buf) = piece?;
+            let cluster = |n: u64| heap + (n - 2) * cs;
             match width {
                 // Whole entries straight from the buffer, a run of used clusters per range.
                 Width::Fat16 => push_used_runs(out, buf.as_chunks::<2>().0.iter().map(|e| *e != [0, 0]), next, cluster),
@@ -699,7 +703,6 @@ impl fs_inspect_core::Filesystem for FatFs {
                     }
                 }
             }
-            next += k;
             Ok(true)
         })))
     }

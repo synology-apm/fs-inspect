@@ -93,7 +93,7 @@ class CatalogProblemKind(StrEnum):
 class CatalogStateKind(StrEnum):
     """Catalog state."""
 
-    #: Its file system, opened, and the root it shows; read in full, or through redundancy with
+    #: Its file system opened and the root it shows reads: in full, or through redundancy with
     #: members missing (``Readability.DEGRADED``).
     READABLE = "readable"
     #: Why it cannot be read.

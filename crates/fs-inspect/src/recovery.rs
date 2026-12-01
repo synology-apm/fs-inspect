@@ -8,14 +8,16 @@
 //! reading uses and zero what both read as zero, browsing reads the recovered files; change
 //! tracking dates the bytes as they are on disk (principle 5).
 //!
-//! [`Instances`] keeps a volume's instances, opened the first time one is asked for: the one
-//! opened on disk, the one that reads with fewer checksums ([`Checksums::Trust`]), and the same
-//! two over the replay, which is made once.
+//! [`Instances`] keeps a volume's instances: the one opened with it, on disk, which serves the
+//! set's checksum policy ([`OpenOptions::checksums`](crate::OpenOptions::checksums)); one for
+//! the other policy, opened when asked for; and the same over the replay, which is made once.
 
-use fs_inspect_core::{Checksums, Consistency, Driver, DriverContext, Error, Filesystem, Replayed, Result};
+use fs_inspect_core::{
+    ChecksumPolicy, Checksums, Consistency, Driver, DriverContext, Error, Filesystem, Relaxer, Replayed, Result,
+};
 use fs_inspect_io::DynSource;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 pub use fs_inspect_core::ReplaySummary;
 pub use fs_inspect_core::store::StoreKind;
@@ -95,44 +97,75 @@ pub(crate) struct Opener {
 }
 
 /// A volume's instances (see the [module](self)).
+///
+/// The one opened with the volume ([`shared`](Self::shared)) is opened verifying and serves
+/// the readers of the set's policy ([`get`](Self::get)); a reader of the other policy gets an
+/// instance of its own, so a verifying one never meets what was read unchecked. For a trusting
+/// set, `shared` reads its state and its replay verifying, then relaxes, before it serves a
+/// reader.
 pub(crate) struct Instances {
-    /// Opened on disk with every checksum computed ([`Checksums::Verify`]).
-    on_disk: Arc<dyn Filesystem>,
+    shared: Arc<dyn Filesystem>,
     /// `None`: a raw volume (one instance for everything).
     opener: Option<Opener>,
     /// Whether to replay ([`OpenOptions::replay`](crate::OpenOptions::replay)).
     replay: bool,
+    /// The policy whose readers `shared` serves.
+    serves: Checksums,
+    /// Relaxes `shared`'s policy: `Some` when it serves [`Checksums::Trust`].
+    relaxer: Option<Relaxer>,
+    /// `shared`'s consistency, read once, verifying.
+    consistency: OnceLock<Consistency>,
     recovery: Mutex<Option<Recovery>>,
     opened: Mutex<HashMap<(View, Checksums), Arc<dyn Filesystem>>>,
 }
 
 impl std::fmt::Debug for Instances {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Instances").field("on_disk", &self.on_disk.info().kind).finish_non_exhaustive()
+        f.debug_struct("Instances").field("shared", &self.shared.info().kind).finish_non_exhaustive()
     }
 }
 
 impl Instances {
-    pub(crate) fn new(on_disk: Arc<dyn Filesystem>, opener: Option<Opener>, replay: bool) -> Self {
-        Instances { on_disk, opener, replay, recovery: Mutex::new(None), opened: Mutex::default() }
+    /// `shared` opened by `opener` (`None` for a raw volume) verifying: with a relaxable policy
+    /// and its [`Relaxer`] to serve trusting readers ([`ChecksumPolicy::relaxable`]), else with
+    /// [`Checksums::Verify`] for good.
+    pub(crate) fn new(shared: Arc<dyn Filesystem>, opener: Option<(Opener, Option<Relaxer>)>, replay: bool) -> Self {
+        let (opener, relaxer) = opener.map_or((None, None), |(o, r)| (Some(o), r));
+        Instances {
+            shared,
+            opener,
+            replay,
+            serves: if relaxer.is_some() { Checksums::Trust } else { Checksums::Verify },
+            relaxer,
+            consistency: OnceLock::new(),
+            recovery: Mutex::new(None),
+            opened: Mutex::default(),
+        }
     }
 
-    /// The instance opened on disk with every checksum.
-    pub(crate) fn on_disk(&self) -> &Arc<dyn Filesystem> {
-        &self.on_disk
+    /// The instance opened with the volume, for what reads the same under either policy (what
+    /// the file system says of itself, its free counters).
+    pub(crate) fn shared(&self) -> &Arc<dyn Filesystem> {
+        &self.shared
     }
 
-    /// The volume's replay, made the first time (see [`Recovery`]).
+    /// Whether the volume's metadata is consistent on disk, read once, verifying.
+    pub(crate) fn consistency(&self) -> Consistency {
+        self.consistency.get_or_init(|| self.shared.consistency()).clone()
+    }
+
+    /// The volume's replay, made the first time (see [`Recovery`]), verifying: `shared` relaxes
+    /// only once it is made ([`get`](Self::get)).
     pub(crate) fn recovery(&self) -> Result<Recovery> {
         let mut kept = self.recovery.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(r) = &*kept {
             return Ok(r.clone());
         }
-        let r = match self.on_disk.consistency() {
+        let r = match self.consistency() {
             Consistency::Inconsistent { .. } if !self.replay => Recovery::NotReplayed(NotReplayed::Disabled),
             Consistency::Inconsistent { .. } => {
                 let started = std::time::Instant::now();
-                match tracing::debug_span!("fs.replay").in_scope(|| self.on_disk.replay()) {
+                match tracing::debug_span!("fs.replay").in_scope(|| self.shared.replay()) {
                     None => Recovery::NotReplayed(NotReplayed::Unsupported),
                     Some(Ok(r)) => {
                         tracing::debug!(summary = ?r.summary(), elapsed = ?started.elapsed(), "log replayed in memory");
@@ -158,7 +191,7 @@ impl Instances {
 
     /// The state [`Volume::state`](crate::Volume::state) reports.
     pub(crate) fn state(&self) -> Result<VolumeState> {
-        Ok(match self.on_disk.consistency() {
+        Ok(match self.consistency() {
             Consistency::Clean => VolumeState::Clean,
             Consistency::Inconsistent { why, allocation_covered, .. } => match self.recovery()? {
                 Recovery::Done(r) => VolumeState::Recovered(r.summary()),
@@ -175,25 +208,32 @@ impl Instances {
         })
     }
 
-    /// The instance that reads `view` with `checksums`, opened from `source` the first time:
-    /// the recovered view of a volume not replayed is its on-disk one, and a driver without
-    /// checksums to skip ([`Driver::validates`]) has one instance for both.
+    /// The instance that reads `view` with `checksums`: `shared` for the policy it serves, else
+    /// one opened from `source` the first time. The recovered view of a volume not replayed is
+    /// its on-disk one, and a driver without checksums to skip ([`Driver::validates`]) reads
+    /// the same with either policy.
     pub(crate) fn get(&self, source: &DynSource, view: View, checksums: Checksums) -> Result<Arc<dyn Filesystem>> {
-        let Some(o) = &self.opener else { return Ok(self.on_disk.clone()) };
-        let checksums = if o.driver.validates { checksums } else { Checksums::Verify };
+        let Some(o) = &self.opener else { return Ok(self.shared.clone()) };
+        let checksums = if o.driver.validates { checksums } else { self.serves };
         let replayed = match view {
             View::Recovered => self.recovery()?.replayed().cloned(),
             View::OnDisk => None,
         };
-        let view = if replayed.is_some() { View::Recovered } else { View::OnDisk };
-        if view == View::OnDisk && checksums == Checksums::Verify {
-            return Ok(self.on_disk.clone());
+        if replayed.is_none() && checksums == self.serves {
+            if let Some(r) = &self.relaxer {
+                // The state and the replay are read verifying before `shared` trusts.
+                self.recovery()?;
+                r.relax();
+            }
+            return Ok(self.shared.clone());
         }
+        let view = if replayed.is_some() { View::Recovered } else { View::OnDisk };
         if let Some(fs) = self.opened.lock().unwrap_or_else(PoisonError::into_inner).get(&(view, checksums)) {
             return Ok(fs.clone());
         }
-        let fs = tracing::debug_span!("fs.open.again", ?view, ?checksums)
-            .in_scope(|| open(o, source, &DriverContext { checksums, ..o.ctx.clone() }, replayed))?;
+        let ctx = DriverContext { checksums: ChecksumPolicy::new(checksums), ..o.ctx.clone() };
+        let fs =
+            tracing::debug_span!("fs.open.again", ?view, ?checksums).in_scope(|| open(o, source, &ctx, replayed))?;
         let mut opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(opened.entry((view, checksums)).or_insert(fs).clone())
     }
@@ -212,7 +252,8 @@ impl Instances {
             View::Recovered => self.recovery()?.replayed().cloned(),
             View::OnDisk => None,
         };
-        open(o, source, &DriverContext { checksums, findings, ..o.ctx.clone() }, replayed).map(Some)
+        let ctx = DriverContext { checksums: ChecksumPolicy::new(checksums), findings, ..o.ctx.clone() };
+        open(o, source, &ctx, replayed).map(Some)
     }
 }
 

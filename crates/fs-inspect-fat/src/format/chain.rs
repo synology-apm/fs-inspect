@@ -299,6 +299,29 @@ impl ClusterStream {
         n
     }
 
+    /// Where the stream's bytes lie on the volume, in stream order: `(offset, length)` runs,
+    /// clusters next to each other joined. Found by following the chain alone, as
+    /// [`read`](Self::read) would.
+    pub(crate) fn extents(mut self) -> Result<Vec<(u64, u64)>> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        while let Some(c) = self.cur {
+            if self.remaining == Some(0) {
+                break;
+            }
+            if self.off >= self.fat.cluster_bytes {
+                self.advance()?;
+                continue;
+            }
+            let at = self.fat.cluster_offset(c)? + self.off;
+            let n = self.take(u64::MAX);
+            match out.last_mut() {
+                Some((o, l)) if *o + *l == at => *l += n,
+                _ => out.push((at, n)),
+            }
+        }
+        Ok(out)
+    }
+
     /// Fill as much of `buf` as the stream holds; returns the bytes read (short only at the end).
     /// Clusters that follow each other on disk are read with one read.
     pub(crate) fn read(&mut self, buf: &mut [u8]) -> Result<usize> {

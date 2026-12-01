@@ -9,6 +9,7 @@ use crate::format::reader::BlockReader;
 use crate::format::{dnode::Dnode, zap};
 use fs_inspect_core::bytes::u64_at;
 use fs_inspect_core::{Error, Result};
+use std::collections::HashMap;
 
 /// `dsl_dataset_phys_t` (the bonus of a DSL dataset object).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,24 +83,20 @@ pub struct MountProps {
 }
 
 impl MountProps {
-    /// The values of DSL directory `dir`'s properties ZAP.
+    /// The values of DSL directory `dir`'s properties ZAP, its entries read once.
     pub fn read(r: &BlockReader, mos: &Objset, dir: &Dir, max: u64) -> Result<MountProps> {
         if dir.props_zapobj == 0 {
             return Ok(MountProps::default());
         }
-        let props = mos_object(r, mos, dir.props_zapobj)?;
-        let own = |name: &str| -> Result<Option<zap::Entry>> {
-            match zap::lookup(r, &props, name.as_bytes(), max)? {
-                Some(e) => Ok(Some(e)),
-                None => zap::lookup(r, &props, format!("{name}$recvd").as_bytes(), max),
-            }
-        };
+        let entries = zap::entries(r, &mos_object(r, mos, dir.props_zapobj)?, max)?;
+        let named = |name: &[u8]| entries.iter().find(|e| e.name == name);
+        let own = |name: &str| named(name.as_bytes()).or_else(|| named(format!("{name}$recvd").as_bytes()));
         // A string: one byte per integer, NUL-terminated.
-        let mountpoint = own("mountpoint")?.filter(|e| e.intlen == 1).map(|e| {
+        let mountpoint = own("mountpoint").filter(|e| e.intlen == 1).map(|e| {
             let b: Vec<u8> = e.values.iter().map(|&b| b as u8).take_while(|&b| b != 0).collect();
             String::from_utf8_lossy(&b).into_owned()
         });
-        let canmount = own("canmount")?.filter(|e| e.intlen == 8).and_then(|e| e.first());
+        let canmount = own("canmount").filter(|e| e.intlen == 8).and_then(|e| e.first());
         Ok(MountProps { mountpoint, canmount })
     }
 }
@@ -126,24 +123,49 @@ pub fn mountpoint(name: &str, chain: &[MountProps]) -> Option<String> {
     Some(format!("{}/{}", set.trim_end_matches('/'), rest.join("/")))
 }
 
-/// [`mountpoint`] of dataset `name` whose DSL directory is `dir_obj`, its properties read up
-/// the directories to the pool's.
-pub fn read_mountpoint(r: &BlockReader, mos: &Objset, name: &str, dir_obj: u64, max: u64) -> Result<Option<String>> {
-    let mut chain = Vec::new();
-    let mut obj = dir_obj;
-    for _ in 0..name.split('/').count() {
-        if obj == 0 {
-            break;
-        }
-        let dd = mos_object(r, mos, obj)?;
-        if dd.bonustype != ot::DSL_DIR {
-            return Err(Error::corrupt(format!("MOS object {obj} is no DSL directory")));
-        }
-        let dir = Dir::parse(&dd.bonus)?;
-        chain.push(MountProps::read(r, mos, &dir, max)?);
-        obj = dir.parent_obj;
+/// Where datasets mount ([`mountpoint`]), each DSL directory's properties read once however
+/// many datasets below it ask.
+pub struct Mountpoints<'a> {
+    r: &'a BlockReader,
+    mos: &'a Objset,
+    max: u64,
+    /// By DSL directory object: its parent directory and its properties.
+    dirs: HashMap<u64, (u64, MountProps)>,
+}
+
+impl<'a> Mountpoints<'a> {
+    pub fn new(r: &'a BlockReader, mos: &'a Objset, max: u64) -> Self {
+        Mountpoints { r, mos, max, dirs: HashMap::new() }
     }
-    Ok(mountpoint(name, &chain))
+
+    /// [`mountpoint`] of dataset `name` whose DSL directory is `dir_obj`, its properties read
+    /// up the directories to the pool's.
+    pub fn of(&mut self, name: &str, dir_obj: u64) -> Result<Option<String>> {
+        let mut chain = Vec::new();
+        let mut obj = dir_obj;
+        for _ in 0..name.split('/').count() {
+            if obj == 0 {
+                break;
+            }
+            let (parent, props) = self.dir(obj)?;
+            chain.push(props.clone());
+            obj = *parent;
+        }
+        Ok(mountpoint(name, &chain))
+    }
+
+    fn dir(&mut self, obj: u64) -> Result<&(u64, MountProps)> {
+        if !self.dirs.contains_key(&obj) {
+            let dd = mos_object(self.r, self.mos, obj)?;
+            if dd.bonustype != ot::DSL_DIR {
+                return Err(Error::corrupt(format!("MOS object {obj} is no DSL directory")));
+            }
+            let dir = Dir::parse(&dd.bonus)?;
+            let props = MountProps::read(self.r, self.mos, &dir, self.max)?;
+            self.dirs.insert(obj, (dir.parent_obj, props));
+        }
+        Ok(&self.dirs[&obj])
+    }
 }
 
 /// A MOS object that must exist.
@@ -364,12 +386,10 @@ mod tests {
         let root = fs.dir_value("root_dataset").unwrap();
         let dd = mos_object(r, mos, root).unwrap();
         let props = MountProps::read(r, mos, &Dir::parse(&dd.bonus).unwrap(), 1 << 16).unwrap();
-        assert_eq!(
-            read_mountpoint(r, mos, "p/x/y", root, 1 << 16).unwrap(),
-            mountpoint("p/x/y", std::slice::from_ref(&props))
-        );
-        assert!(read_mountpoint(r, mos, "p", 1, 1 << 16).unwrap_err().message().contains("no DSL directory"));
-        assert_eq!(read_mountpoint(r, mos, "p", 0, 1 << 16).unwrap(), mountpoint("p", &[]));
+        let mut mp = Mountpoints::new(r, mos, 1 << 16);
+        assert_eq!(mp.of("p/x/y", root).unwrap(), mountpoint("p/x/y", std::slice::from_ref(&props)));
+        assert!(mp.of("p", 1).unwrap_err().message().contains("no DSL directory"));
+        assert_eq!(mp.of("p", 0).unwrap(), mountpoint("p", &[]));
         let heads = named_heads(r, mos, "p", root, 1 << 16).unwrap();
         assert!(heads.len() > 2);
         assert_eq!(named_heads(r, mos, "p", root, 0).unwrap_err().kind(), fs_inspect_core::ErrorKind::Limit);

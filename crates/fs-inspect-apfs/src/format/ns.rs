@@ -332,6 +332,8 @@ impl Namespace for ApfsFs {
     fn roots(&self) -> Result<Vec<RootInfo>> {
         let l = self.lookups()?;
         let mut out = l.roots.clone();
+        // Each volume's snapshots, read at once (kept by the volume).
+        l.reader.each(&l.vols, |v| drop(v.snapshots(&l.reader)));
         for v in &l.vols {
             // A volume whose snapshots cannot be read is still browsed; its snapshots are not.
             let Ok(snaps) = v.snapshots(&l.reader) else { continue };
@@ -392,7 +394,7 @@ impl Namespace for ApfsFs {
                     let held = self.held.get();
                     let r = held.map_or_else(|| r.batch(), |c| r.with_nodes(c));
                     let ids: Vec<u64> = order[at..at + same].iter().map(|&i| nodes[i].id).collect();
-                    (v.cache_leaves(&r, &ids, last), Some((r, v)))
+                    (v.cache_leaves(&r, &ids, last)?, Some((r, v)))
                 }
                 Err(_) => (same, None),
             };

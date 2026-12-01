@@ -10,17 +10,7 @@ from collections.abc import Buffer, Callable, Sequence
 from typing import ClassVar, Self, cast
 
 from fs_inspect._file import File, Writable
-from fs_inspect._kinds import (
-    CatalogStateKind,
-    DiskProblem,
-    FsKind,
-    MetaFacets,
-    Projection,
-    Readability,
-    SetDiskKind,
-    VolumeTail,
-    Want,
-)
+from fs_inspect._kinds import DiskProblem, MetaFacets, Projection, SetDiskKind, VolumeTail, Want
 from fs_inspect._native import (
     Answer,
     BlockSource,
@@ -28,13 +18,7 @@ from fs_inspect._native import (
     ByteRange,
     CancelToken,
     Catalog,
-    CatalogDisk,
-    CatalogGroup,
-    CatalogMount,
-    CatalogProblem,
     CatalogRoot,
-    CatalogState,
-    CatalogVolume,
     ContainerInfo,
     Device,
     DeviceInfo,
@@ -95,10 +79,7 @@ from fs_inspect._source import Source
 
 __all__ = [
     "AsyncBlockSource",
-    "AsyncCatalog",
     "AsyncCatalogRoot",
-    "AsyncCatalogState",
-    "AsyncCatalogVolume",
     "AsyncDevice",
     "AsyncDirCursor",
     "AsyncDiskSet",
@@ -162,11 +143,18 @@ class AsyncDiskSet:
     async def guest(self) -> Guest:
         return await self.runner.run_cancellable(self.sync.guest)
 
-    async def catalog(self) -> AsyncCatalog:
-        """The volumes in groups, named as the guest systems know them, each readable one's file
-        system open. A source that fails raises; calling again reads again."""
-        got = await self.runner.run_cancellable(self.sync.catalog)
-        return AsyncCatalog(got, self.runner)
+    async def catalog(self) -> Catalog:
+        """The volumes in groups, named as the guest systems know them. A source that fails
+        raises; calling again reads again."""
+        return await self.runner.run_cancellable(self.sync.catalog)
+
+    async def browse(self, id: str, options: BrowseOptions | None = None, /) -> AsyncCatalogRoot:
+        """The file system of the catalog volume ``id`` names, opened to browse (the one the
+        catalog opened), and the root the catalog shows. ``InvalidArgumentError`` for an id that
+        is not ``[a-z0-9-]``, ``NotFoundError`` for one no volume of the set has; a volume that
+        cannot be read raises the error of why."""
+        got = await self.runner.run_cancellable(self.sync.browse, id, options)
+        return AsyncCatalogRoot(got, self.runner)
 
     @property
     def diagnostics(self) -> list[Diagnostic]:
@@ -761,180 +749,12 @@ class AsyncCatalogRoot:
         return AsyncFs(got, self.runner)
 
     @property
-    def root(self) -> int:
-        return self.sync.root
-
-    @property
     def node(self) -> NodeId:
+        """The root's directory (its root: ``NodeId.root``)."""
         return self.sync.node
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, AsyncCatalogRoot) and self.sync == other.sync
-
-    def __hash__(self) -> int:
-        return hash(self.sync)
-
-    def __repr__(self) -> str:
-        return f"Async{self.sync!r}"
-
-
-class AsyncCatalogState:
-    """``CatalogState`` with its handles async, a class per variant
-    (``AsyncCatalogState.Readable``, ...). ``sync`` is the value it mirrors, what it
-    compares and hashes by."""
-
-    Readable: ClassVar[type[_AsyncCatalogStateReadable]]
-    Unreadable: ClassVar[type[_AsyncCatalogStateUnreadable]]
-
-    def __init__(self, sync: CatalogState, runner: Runner | None = None) -> None:
-        self.sync = sync
-        self.runner = runner or default_runner()
-
-    @staticmethod
-    def _of(sync: CatalogState, runner: Runner) -> AsyncCatalogState:
-        """The mirror of ``sync``, of its variant's class."""
-        return _ASYNC_CATALOG_STATE[type(sync)](sync, runner)
-
-    @property
-    def kind(self) -> CatalogStateKind:
-        return self.sync.kind
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, AsyncCatalogState) and self.sync == other.sync
-
-    def __hash__(self) -> int:
-        return hash(self.sync)
-
-    def __repr__(self) -> str:
-        return f"Async{self.sync!r}"
-
-
-class _AsyncCatalogStateReadable(AsyncCatalogState):
-    """``CatalogState.Readable`` with its handles async."""
-
-    __match_args__ = ("root", "readability")
-
-    @property
-    def _variant(self) -> CatalogState.Readable:
-        return cast(CatalogState.Readable, self.sync)
-
-    @property
-    def root(self) -> AsyncCatalogRoot:
-        got = self._variant.root
-        return AsyncCatalogRoot(got, self.runner)
-
-    @property
-    def readability(self) -> Readability:
-        return self._variant.readability
-
-
-class _AsyncCatalogStateUnreadable(AsyncCatalogState):
-    """``CatalogState.Unreadable`` with its handles async."""
-
-    __match_args__ = ("why",)
-
-    @property
-    def _variant(self) -> CatalogState.Unreadable:
-        return cast(CatalogState.Unreadable, self.sync)
-
-    @property
-    def why(self) -> DiskProblem:
-        return self._variant.why
-
-
-AsyncCatalogState.Readable = _AsyncCatalogStateReadable
-AsyncCatalogState.Unreadable = _AsyncCatalogStateUnreadable
-_ASYNC_CATALOG_STATE: dict[type[CatalogState], type[AsyncCatalogState]] = {
-    CatalogState.Readable: _AsyncCatalogStateReadable,
-    CatalogState.Unreadable: _AsyncCatalogStateUnreadable,
-}
-
-
-class AsyncCatalogVolume:
-    """``CatalogVolume`` with its handles async. ``sync`` is the value it mirrors, what it
-    compares and hashes by."""
-
-    def __init__(self, sync: CatalogVolume, runner: Runner | None = None) -> None:
-        self.sync = sync
-        self.runner = runner or default_runner()
-
-    @property
-    def volume(self) -> int:
-        return self.sync.volume
-
-    @property
-    def group(self) -> int:
-        return self.sync.group
-
-    @property
-    def name(self) -> str:
-        return self.sync.name
-
-    @property
-    def id(self) -> str:
-        """Its identity, the same however the disks are given; ``DiskSet.find_volume`` takes
-        it. Not always a set volume's key: an APFS volume's is its container's with
-        ``-vol-{index}``."""
-        return self.sync.id
-
-    @property
-    def fs_kind(self) -> FsKind | None:
-        return self.sync.fs_kind
-
-    @property
-    def label(self) -> str | None:
-        return self.sync.label
-
-    @property
-    def mount(self) -> CatalogMount | None:
-        return self.sync.mount
-
-    @property
-    def disks(self) -> list[int]:
-        return self.sync.disks
-
-    @property
-    def state(self) -> AsyncCatalogState:
-        got = self.sync.state
-        return AsyncCatalogState._of(got, self.runner)
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, AsyncCatalogVolume) and self.sync == other.sync
-
-    def __hash__(self) -> int:
-        return hash(self.sync)
-
-    def __repr__(self) -> str:
-        return f"Async{self.sync!r}"
-
-
-class AsyncCatalog:
-    """``Catalog`` with its handles async. ``sync`` is the value it mirrors, what it
-    compares and hashes by."""
-
-    def __init__(self, sync: Catalog, runner: Runner | None = None) -> None:
-        self.sync = sync
-        self.runner = runner or default_runner()
-
-    @property
-    def volumes(self) -> list[AsyncCatalogVolume]:
-        got = self.sync.volumes
-        return [AsyncCatalogVolume(x0, self.runner) for x0 in got]
-
-    @property
-    def groups(self) -> list[CatalogGroup]:
-        return self.sync.groups
-
-    @property
-    def disks(self) -> list[CatalogDisk]:
-        return self.sync.disks
-
-    @property
-    def problems(self) -> list[CatalogProblem]:
-        return self.sync.problems
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, AsyncCatalog) and self.sync == other.sync
 
     def __hash__(self) -> int:
         return hash(self.sync)
@@ -956,6 +776,11 @@ class AsyncFile:
     def size(self) -> int:
         """The stream's length in bytes."""
         return self.sync.size
+
+    @property
+    def queue_depth(self) -> int:
+        """Reads of the stream worth having in flight at once: its volume's queue depth."""
+        return self.sync.queue_depth
 
     @property
     def stat(self) -> Stat:

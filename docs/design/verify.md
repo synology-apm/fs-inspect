@@ -21,11 +21,13 @@ records during replay) compute their checksums directly and report findings thro
 | `Validate` | A single copy; detects damage only | ext inodes, directory, htree, xattr and journal blocks, XFS and ReFS pages, the ReFS boot sector, exFAT entry sets and up-case table, APFS objects, single btrfs nodes and ZFS blocks | Not computed |
 
 - **Policy** (`Checksums`): `Verify` computes every checksum; `Trust` skips `Validate`. The map,
-  ranges, layout and change tracking always use a `Verify` instance.
+  ranges, layout and change tracking always read through a `Verify` instance.
 - **Browsing**: `Volume::browse` defaults to `Trust` (`BrowseOptions::checksums` chooses
-  `Verify`). The first browse opens a second instance of the same driver on the same source. A
-  driver without `Validate` sites (`Driver::validates` false, such as NTFS or FAT12/16/32) has
-  one instance for both.
+  `Verify`). The instance the volume opened with serves the set's policy
+  (`OpenOptions::checksums`, `Trust` by default): it opens verifying and, for a `Trust` set,
+  reads its consistency and replay verifying before it relaxes. A reader of the other policy
+  opens an instance of its own on the same source. A driver without `Validate` sites
+  (`Driver::validates` false, such as NTFS or FAT12/16/32) has one instance for both.
 - **What `Trust` promises**: when single-copy metadata is damaged, browsing may give wrong
   entries, attributes or content instead of an error. It never gives a panic, a read out of
   bounds or an endless loop: the limits hold. Under `Trust`, an index lookup's "not found" does

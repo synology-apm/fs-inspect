@@ -40,8 +40,8 @@ pub struct ApfsFs {
     limits: Limits,
     pub(crate) diag: Diagnostics,
     pub(crate) integrity: Integrity,
-    /// The object maps read, loaded once.
-    pub(crate) omaps: Arc<crate::format::omap::OmapCache>,
+    /// The nodes of the object maps read (and the maps' own blocks), read once while kept.
+    pub(crate) omaps: Arc<crate::format::btree::NodeCache>,
     /// The volumes path lookups read, found once.
     pub(crate) lookups: std::sync::OnceLock<Result<crate::format::lookup::Lookups>>,
     /// The node cache the batches of a walk share while it holds it ([`Namespace::hold`]).
@@ -105,7 +105,7 @@ impl ApfsFs {
             limits: ctx.limits.clone(),
             diag: ctx.diagnostics.clone(),
             integrity,
-            omaps: Arc::default(),
+            omaps: Arc::new(crate::format::btree::NodeCache::holding(crate::format::omap::OBJECT_MAP_BYTES)),
             lookups: std::sync::OnceLock::new(),
             held: Default::default(),
         })
@@ -175,38 +175,39 @@ impl ApfsFs {
         }
     }
 
-    /// One step of the walk of the used blocks: chunk `*i` (and the blocks between the previous
-    /// chunk, ending at `*end`, and it) appended to `out`, or past the last chunk the blocks the
-    /// space manager does not describe. `false` when done.
-    fn used_step(
-        &self,
-        i: &mut usize,
-        end: &mut u64,
-        batch: &mut ItemWindow,
-        out: &mut Vec<ByteRange>,
-    ) -> Result<bool> {
+    /// The used blocks of chunks `span`, and the blocks between each and the chunk before it,
+    /// appended to `out`. The bitmaps of `span` next to each other on disk are read together.
+    fn used_span(&self, span: std::ops::Range<usize>, out: &mut Vec<ByteRange>) -> Result<()> {
         let bs = self.geo.block_size as u64;
         let total = self.geo.block_count;
         let list = &self.chunks.list;
-        let Some(ci) = list.get(*i) else {
-            // Blocks the space manager does not describe count as used.
-            let e = (*end).min(total);
-            push_range(out, e * bs, (total - e) * bs);
-            return Ok(false);
-        };
-        if ci.addr > *end {
-            push_range(out, *end * bs, (ci.addr.min(total) - (*end).min(total)) * bs);
+        let mut batch = ItemWindow::new(bs);
+        let mut end = span.start.checked_sub(1).map_or(0, |p| list[p].addr + list[p].block_count as u64);
+        for i in span.clone() {
+            let ci = &list[i];
+            if ci.addr > end {
+                push_range(out, end * bs, (ci.addr.min(total) - end.min(total)) * bs);
+            }
+            self.emit_chunk(ci, list[i + 1..span.end].iter().copied(), &mut batch, out)?;
+            end = ci.addr + ci.block_count as u64;
         }
-        self.emit_chunk(ci, list[*i + 1..].iter().copied(), batch, out)?;
-        (*i, *end) = (*i + 1, ci.addr + ci.block_count as u64);
-        Ok(true)
+        Ok(())
+    }
+
+    /// The blocks past the last chunk, which the space manager does not describe: they count
+    /// as used.
+    fn used_tail(&self, out: &mut Vec<ByteRange>) {
+        let bs = self.geo.block_size as u64;
+        let total = self.geo.block_count;
+        let end = self.chunks.list.last().map_or(0, |c| c.addr + c.block_count as u64).min(total);
+        push_range(out, end * bs, (total - end) * bs);
     }
 
     /// The used blocks of the container, as byte ranges (sorted, coalesced).
     pub fn used_ranges(&self) -> Result<Vec<ByteRange>> {
-        let mut batch = ItemWindow::new(u64::from(self.geo.block_size));
-        let (mut i, mut end, mut out) = (0usize, 0u64, Vec::new());
-        while self.used_step(&mut i, &mut end, &mut batch, &mut out)? {}
+        let mut out = Vec::new();
+        self.used_span(0..self.chunks.list.len(), &mut out)?;
+        self.used_tail(&mut out);
         fs_inspect_core::range::list::normalize(&mut out);
         Ok(out)
     }
@@ -308,10 +309,27 @@ impl fs_inspect_core::Filesystem for ApfsFs {
     }
 
     fn allocated(self: Arc<Self>) -> Result<Box<dyn RangeCursor>> {
-        let mut batch = ItemWindow::new(u64::from(self.geo.block_size));
+        // The chunks whose bitmaps one read can take: each job's ranges, `queue depth` jobs read
+        // at once (one by one, each is a round trip).
+        let per_job = usize::try_from(BATCH_BYTES / u64::from(self.geo.block_size)).unwrap_or(usize::MAX).max(1);
+        let chunks = self.chunks.list.len();
+        let depth = fs_inspect_io::queue_depth_of(&**self.blocks.source());
+        let fs = self.clone();
+        let mut pieces = fs_inspect_io::ahead::pulled(depth, (0..chunks).step_by(per_job), move |first| {
+            let mut out = Vec::new();
+            fs.used_span(first..first.saturating_add(per_job).min(chunks), &mut out)?;
+            Ok(out)
+        });
         let fs = self;
-        // The next chunk, and the block after the previous one.
-        let (mut i, mut end) = (0usize, 0u64);
-        Ok(Box::new(FnCursor::new(move |out: &mut Vec<ByteRange>| fs.used_step(&mut i, &mut end, &mut batch, out))))
+        Ok(Box::new(FnCursor::new(move |out: &mut Vec<ByteRange>| {
+            let Some(piece) = pieces.next() else {
+                fs.used_tail(out);
+                return Ok(false);
+            };
+            for r in piece? {
+                push_range(out, r.offset, r.length);
+            }
+            Ok(true)
+        })))
     }
 }

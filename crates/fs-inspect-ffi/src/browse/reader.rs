@@ -47,6 +47,13 @@ pub extern "C" fn fs_inspect_file_get_size(f: *const FsInspectFile, out: *mut u6
     guard(|| put(out, "out", file_ref(f)?.file.size()))
 }
 
+/// `*out` = how many reads of the stream are worth having in flight at once, as
+/// `fs_inspect_file_copy_range` has: its volume's queue depth (1 without a volume).
+#[unsafe(no_mangle)]
+pub extern "C" fn fs_inspect_file_get_queue_depth(f: *const FsInspectFile, out: *mut usize) -> FsInspectStatus {
+    guard(|| put(out, "out", file_ref(f)?.file.queue_depth()))
+}
+
 /// The metadata of the file, read when it was opened.
 #[unsafe(no_mangle)]
 pub extern "C" fn fs_inspect_file_get_stat(f: *const FsInspectFile, out: *mut FsInspectStat) -> FsInspectStatus {

@@ -212,7 +212,9 @@
 // Sparse: holes that read as zeros.
 #define FS_INSPECT_NODE_FLAG_SPARSE (1 << 2)
 
-// A node the file system itself needs (`$MFT`, NTFS's `$Extend` tree, the ext journal).
+// A node the file system itself needs, as its stat tells without reading more (NTFS's
+// reserved records below the first user record, the root aside, not the files below
+// `$Extend`; the ext journal).
 #define FS_INSPECT_NODE_FLAG_SYSTEM (1 << 3)
 
 // The data is held in metadata (NTFS resident, ext inline data, a btrfs inline extent).
@@ -431,7 +433,7 @@
 // Windows SYSTEM hive), could not be read. The other systems are known.
 #define FS_INSPECT_CATALOG_PROBLEM_GUEST_UNREAD 2
 
-// Its file system, opened, and the root it shows; read in full, or through redundancy with
+// Its file system opened and the root it shows reads: in full, or through redundancy with
 // members missing (`FS_INSPECT_READABLE_DEGRADED`).
 #define FS_INSPECT_CATALOG_STATE_READABLE 1
 
@@ -2330,9 +2332,8 @@ typedef struct fs_inspect_catalog_volume {
   // `FS_INSPECT_FS_*`: what the set's probe recognized, whether it can be read or not; 0
   // when nothing was.
   uint32_t fs_kind;
-  // `FS_INSPECT_CATALOG_STATE_*`. `_READABLE`: `root` and `root_node` hold the root it
-  // shows, and `fs_inspect_catalog_volume_fs` opens its file system. `_UNREADABLE`:
-  // `unreadable` says why it cannot be read.
+  // `FS_INSPECT_CATALOG_STATE_*`. `_READABLE`: its file system and the root it shows read
+  // (`fs_inspect_disks_browse` opens them). `_UNREADABLE`: `unreadable` says why not.
   uint32_t state;
   // `FS_INSPECT_READABLE_*`. When readable, `FS_INSPECT_READABLE_FULL` or `_DEGRADED` (read
   // through redundancy, members missing); else `FS_INSPECT_READABLE_NO`.
@@ -2345,22 +2346,20 @@ typedef struct fs_inspect_catalog_volume {
   uint32_t mount_os;
   // How many disks it lives on (`fs_inspect_catalog_volume_disks_read`).
   size_t disk_count;
-  // When readable, the root it shows (`fs_inspect_root_info.root`) and that root's top
-  // directory; else all zero.
-  uint64_t root;
-  struct fs_inspect_node root_node;
   // Its name as the guest shows it, UTF-8 (`Local Disk (C:)`, `fedora (/)`). It is unique in
   // the set, and may change with what can be read.
   const char *name;
   // Its identity: the same however the disks are given and whichever of them can be read.
   // It is the volume's key (`fs_inspect_volume_entry.key`, built only from facts that every
   // disk or member holding the volume records); an APFS volume adds `-vol-{index}`, its
-  // place in the container. `fs_inspect_disks_find_volume` takes it.
+  // place in the container. `fs_inspect_disks_browse` opens the volume it names.
   const char *id;
   // The file system's label (an APFS volume's name); "" when none.
   const char *label;
   // The mount point (`C:`, `/boot/efi`); "" when `mount_by` is 0.
   const char *mount_at;
+  // Bytes its file system spans (an APFS volume's: its container's); 0 when it did not open.
+  uint64_t size;
 } fs_inspect_catalog_volume;
 
 // A group of the catalog: a disk's volumes or a container's. `name` and `key` are the
@@ -2650,6 +2649,13 @@ typedef struct fs_inspect_open_options {
   const struct fs_inspect_io_stats *io_stats;
   // Limits against hostile input (`fs_inspect_limits`). NULL: the defaults.
   const struct fs_inspect_limits *limits;
+  // `FS_INSPECT_CHECKSUMS_*` the readers sharing each volume's opened file system compute;
+  // 0 is `FS_INSPECT_CHECKSUMS_TRUST`, for browsing. A browse with the other policy
+  // (`fs_inspect_browse_options.checksums`), the map and change tracking (which verify)
+  // open the volume's file system again for themselves. `_VERIFY` when they come first.
+  uint32_t checksums;
+  // Set to 0.
+  uint32_t reserved;
 } fs_inspect_open_options;
 
 // A place of a set: a disk read, or one that cannot be read, and why.
@@ -3774,6 +3780,10 @@ fs_inspect_status fs_inspect_fs_open(const struct fs_inspect_fs *fs,
 // `*out` = the stream's length in bytes.
 fs_inspect_status fs_inspect_file_get_size(const struct fs_inspect_file *f, uint64_t *out);
 
+// `*out` = how many reads of the stream are worth having in flight at once, as
+// `fs_inspect_file_copy_range` has: its volume's queue depth (1 without a volume).
+fs_inspect_status fs_inspect_file_get_queue_depth(const struct fs_inspect_file *f, size_t *out);
+
 // The metadata of the file, read when it was opened.
 fs_inspect_status fs_inspect_file_get_stat(const struct fs_inspect_file *f,
                                            struct fs_inspect_stat *out);
@@ -3919,12 +3929,19 @@ fs_inspect_status fs_inspect_catalog_volume_disks_read(const struct fs_inspect_c
                                                        size_t cap,
                                                        size_t *n_written);
 
-// The file system of volume `index`, already open. Volumes of the catalog on the same file
-// system (an APFS container's) share it. A volume that cannot be read is
-// `FS_INSPECT_E_UNAVAILABLE`. Free `*out` with `fs_inspect_fs_free`.
-fs_inspect_status fs_inspect_catalog_volume_fs(const struct fs_inspect_catalog *catalog,
-                                               size_t index,
-                                               struct fs_inspect_fs **out);
+// The file system of the catalog volume `id` names (`fs_inspect_catalog_volume.id`, kept as
+// text or not), opened to browse as `opts` says (NULL: the default), and the root the catalog
+// shows of it (`*root`: that root's top directory). It is the file system the catalog opened:
+// volumes on the same one (an APFS container's) share it. An id that is not `[a-z0-9-]` is
+// `FS_INSPECT_E_INVALID_ARGUMENT`; no volume of the set with that id is
+// `FS_INSPECT_E_NOT_FOUND`; a volume that cannot be read, the error of why
+// (`fs_inspect_catalog_volume.unreadable`). Free `*out` with `fs_inspect_fs_free`.
+fs_inspect_status fs_inspect_disks_browse(const struct fs_inspect_disks *disks,
+                                          const char *id,
+                                          const struct fs_inspect_browse_options *opts,
+                                          struct fs_inspect_fs **out,
+                                          struct fs_inspect_node *root,
+                                          const struct fs_inspect_cancel *cancel);
 
 // How many groups `catalog` has.
 fs_inspect_status fs_inspect_catalog_group_count(const struct fs_inspect_catalog *catalog,

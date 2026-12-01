@@ -310,6 +310,86 @@ pub(crate) fn extend_dirs(vol: &NtfsVolume) -> Result<Option<HashSet<Frn>>> {
     }
 }
 
+/// A directory's parent, as [`chain_under_extend`] asks for it.
+pub(crate) enum Parent {
+    /// The parent of its preferred name ([`FileEntry::primary_name`]).
+    Of(Frn),
+    /// Not known yet: a walk over the records has not reached it.
+    NotSeen,
+    /// It does not read as a directory of that sequence number (damage, past the MFT), or has
+    /// no name.
+    Broken,
+}
+
+/// What [`chain_under_extend`] keeps: each directory's answer, `None` for a chain that breaks.
+pub(crate) trait ExtendMemo {
+    fn get(&mut self, d: Frn) -> Option<Option<bool>>;
+    fn put(&mut self, d: Frn, under: Option<bool>);
+}
+
+impl ExtendMemo for HashMap<Frn, Option<bool>> {
+    fn get(&mut self, d: Frn) -> Option<Option<bool>> {
+        HashMap::get(self, &d).copied()
+    }
+    fn put(&mut self, d: Frn, under: Option<bool>) {
+        self.insert(d, under);
+    }
+}
+
+/// Whether the parent chain from directory `start` reaches `$Extend` (`Some(true)`,
+/// `$Extend` itself included) or the root (`Some(false)`), each directory's parent from
+/// `parent`; `Some(None)` when it breaks, loops or goes deeper than `max_depth`. The outer
+/// `None` when it reaches a directory `parent` has not seen. The answers of the directories
+/// on a chain that breaks or ends are kept in `memo` and reused (not those of one that loops
+/// or goes too deep: from another start it may not).
+pub(crate) fn chain_under_extend(
+    start: Frn,
+    max_depth: usize,
+    memo: &mut dyn ExtendMemo,
+    parent: &mut dyn FnMut(Frn) -> Result<Parent>,
+) -> Result<Option<Option<bool>>> {
+    let mut chain: Vec<Frn> = Vec::new();
+    let mut cur = start;
+    let answer = loop {
+        match cur.record {
+            system_records::EXTEND => break Some(true),
+            system_records::ROOT => break Some(false),
+            _ => {}
+        }
+        if let Some(a) = memo.get(cur) {
+            break a;
+        }
+        if chain.len() >= max_depth || chain.contains(&cur) {
+            return Ok(Some(None));
+        }
+        chain.push(cur);
+        match parent(cur)? {
+            Parent::Of(p) => cur = p,
+            Parent::NotSeen => return Ok(None),
+            Parent::Broken => break None,
+        }
+    };
+    for d in chain {
+        memo.put(d, answer);
+    }
+    Ok(Some(answer))
+}
+
+/// Directory `d`'s parent as its record gives it. A source failure or a cancel is an error.
+pub(crate) fn read_parent(vol: &NtfsVolume, d: Frn) -> Result<Parent> {
+    if d.record >= vol.record_count() {
+        return Ok(Parent::Broken);
+    }
+    match vol.entry(d.record) {
+        Ok(Some(e)) if e.is_dir() && e.frn.seq == d.seq => {
+            Ok(e.primary_name().map_or(Parent::Broken, |n| Parent::Of(n.parent)))
+        }
+        Ok(_) => Ok(Parent::Broken),
+        Err(e) if e.scope() == Scope::Unit => Ok(Parent::Broken),
+        Err(e) => Err(e),
+    }
+}
+
 /// What [`ParentWalker`] does with a directory a walk has not seen.
 #[derive(Clone, Copy)]
 pub(crate) enum Unseen<'a> {
@@ -321,15 +401,15 @@ pub(crate) enum Unseen<'a> {
     Unresolved,
 }
 
-/// Resolves whether a file lives in the `$Extend` tree (file system metadata), with a cache of
-/// directories.
+/// Resolves whether a file lives in the `$Extend` tree (file system metadata), from the
+/// directories a walk over the records saw ([`chain_under_extend`]).
 pub(crate) struct ParentWalker {
     /// Most directories in a chain.
     max_depth: usize,
-    /// Directory record -> under `$Extend` (or `$Extend` itself); `None`: unresolvable.
-    dirs: HashMap<u64, Option<bool>>,
-    /// Directory record -> its sequence number and the parent of its first name (`None`: no
-    /// name), as a walk over the records saw it: a chain through it needs no read.
+    /// Each directory's answer.
+    dirs: HashMap<Frn, Option<bool>>,
+    /// Directory record -> its sequence number and the parent of its preferred name (`None`:
+    /// no name), as a walk over the records saw it: a chain through it needs no read.
     seen: HashMap<u64, (u16, Option<Frn>)>,
 }
 
@@ -340,7 +420,7 @@ impl ParentWalker {
 
     /// Note directory `e`, met by a walk over the records.
     pub(crate) fn note_dir(&mut self, e: &FileEntry) {
-        self.seen.insert(e.frn.record, (e.frn.seq, e.names.first().map(|n| n.parent)));
+        self.seen.insert(e.frn.record, (e.frn.seq, e.primary_name().map(|n| n.parent)));
     }
 
     /// `Some(true)` when any of the `parents` of a file's names is under `$Extend`, `None`
@@ -354,59 +434,22 @@ impl ParentWalker {
         }
         let mut any = false;
         for &p in parents {
-            match self.dir(p, unseen)? {
+            let seen = &self.seen;
+            let mut parent = |d: Frn| -> Result<Parent> {
+                Ok(match (seen.get(&d.record), unseen) {
+                    (Some(&(seq, p)), _) if seq == d.seq => p.map_or(Parent::Broken, Parent::Of),
+                    (Some(_), _) | (None, Unseen::Unresolved) => Parent::Broken,
+                    (None, Unseen::Defer) => Parent::NotSeen,
+                    (None, Unseen::Read(vol)) => read_parent(vol, d)?,
+                })
+            };
+            match chain_under_extend(p, self.max_depth, &mut self.dirs, &mut parent)? {
                 Some(Some(u)) => any |= u,
                 Some(None) => return Ok(Some(None)),
                 None => return Ok(None),
             }
         }
         Ok(Some(Some(any)))
-    }
-
-    fn dir(&mut self, start: Frn, unseen: Unseen<'_>) -> Result<Option<Option<bool>>> {
-        let mut chain: Vec<u64> = Vec::new();
-        let mut cur = start;
-        let result = loop {
-            if cur.record == system_records::EXTEND {
-                break Some(true);
-            }
-            if cur.record == system_records::ROOT {
-                break Some(false);
-            }
-            if let Some(r) = self.dirs.get(&cur.record) {
-                break *r;
-            }
-            if chain.len() >= self.max_depth || chain.contains(&cur.record) {
-                break None;
-            }
-            chain.push(cur.record);
-            if let Some(&(seq, parent)) = self.seen.get(&cur.record) {
-                match parent {
-                    Some(p) if seq == cur.seq => cur = p,
-                    _ => break None,
-                }
-                continue;
-            }
-            match unseen {
-                Unseen::Defer => return Ok(None),
-                Unseen::Unresolved => break None,
-                // A parent past the MFT is damage, as one that cannot be read.
-                Unseen::Read(vol) if cur.record >= vol.record_count() => break None,
-                Unseen::Read(vol) => match vol.entry(cur.record) {
-                    Ok(Some(d)) if d.is_dir() && d.frn.seq == cur.seq => match d.names.first() {
-                        Some(n) => cur = n.parent,
-                        None => break None,
-                    },
-                    Ok(_) => break None,
-                    Err(e) if e.scope() == Scope::Unit => break None,
-                    Err(e) => return Err(e),
-                },
-            }
-        };
-        for r in chain {
-            self.dirs.insert(r, result);
-        }
-        Ok(Some(result))
     }
 }
 
@@ -582,6 +625,55 @@ mod tests {
         );
         let walk = counter.stats().reads - before;
         assert!(walk <= fs.volume().mft().runs.len() as u64, "{walk} reads");
+    }
+
+    /// A chain resolves to `$Extend`, the root, or nowhere; the answers of a chain that ends or
+    /// breaks are kept for every directory on it, those of one that loops or goes too deep are
+    /// not; a directory not seen leaves it open.
+    #[test]
+    fn a_chain_keeps_the_answers_it_can() {
+        let f = |r: u64| Frn { record: r, seq: 1 };
+        // 30 -> 31 -> $Extend, 40 -> 41 -> root, 50 broken, 60 <-> 61, 70 not seen.
+        let parent = |d: Frn| -> Result<Parent> {
+            Ok(match d.record {
+                30 => Parent::Of(f(31)),
+                31 => Parent::Of(Frn { record: system_records::EXTEND, seq: 11 }),
+                40 => Parent::Of(f(41)),
+                41 => Parent::Of(Frn { record: system_records::ROOT, seq: 5 }),
+                51 => Parent::Of(f(50)),
+                60 => Parent::Of(f(61)),
+                61 => Parent::Of(f(60)),
+                71 => Parent::Of(f(70)),
+                70 => Parent::NotSeen,
+                _ => Parent::Broken,
+            })
+        };
+        let mut memo: HashMap<Frn, Option<bool>> = HashMap::new();
+        let asked = std::cell::Cell::new(0);
+        let resolve = |memo: &mut HashMap<Frn, Option<bool>>, d: u64, depth: usize| {
+            chain_under_extend(f(d), depth, memo, &mut |x| {
+                asked.set(asked.get() + 1);
+                parent(x)
+            })
+            .unwrap()
+        };
+        assert_eq!(resolve(&mut memo, 30, 16), Some(Some(true)));
+        assert_eq!(resolve(&mut memo, 40, 16), Some(Some(false)));
+        assert_eq!(resolve(&mut memo, 51, 16), Some(None));
+        assert_eq!(resolve(&mut memo, 60, 16), Some(None));
+        assert_eq!(resolve(&mut memo, 71, 16), None);
+        let mut fresh = HashMap::new();
+        assert_eq!(resolve(&mut fresh, 30, 1), Some(None), "deeper than 1");
+        assert!(fresh.is_empty(), "{fresh:?}");
+        let kept: HashMap<Frn, Option<bool>> =
+            [(30, Some(true)), (31, Some(true)), (40, Some(false)), (41, Some(false)), (50, None), (51, None)]
+                .into_iter()
+                .map(|(r, a)| (f(r), a))
+                .collect();
+        assert_eq!(memo, kept);
+        let before = asked.get();
+        assert_eq!(resolve(&mut memo, 31, 16), Some(Some(true)), "kept");
+        assert_eq!(asked.get(), before);
     }
 
     /// A parent chain read from the volume (directories a walk has not seen): to the root, to

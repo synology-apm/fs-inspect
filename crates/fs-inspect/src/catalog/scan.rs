@@ -1,24 +1,18 @@
 //! The first stage of a catalog: what a set holds (the guest systems, the containers, each
 //! volume and its file system opened or why it cannot be), before anything is named.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-use fs_inspect_io::cancel::{call_token, with_call_token};
+use fs_inspect_io::ahead::HelperReads;
 
 use super::naming::{ApfsFacts, ApfsRole, PartitionFacts, VolumeFacts};
-use super::{CatalogDisk, CatalogProblem, CatalogRoot, CatalogState};
+use super::{CatalogDisk, CatalogProblem, CatalogState};
 use crate::DiskProblem;
 use crate::device::PartitionEntry;
-use crate::fs::{RootAccess, RootId, RootInfo};
+use crate::fs::{BrowseOptions, FsHandle, RootAccess, RootId, RootInfo};
 use crate::guest::Guest;
 use crate::set::{
     ContainerInfo, ContainerKind, DeviceRef, DiskIndex, DiskSet, Readability, VolumeEntry, VolumeIndex, VolumeLocation,
 };
 use fs_inspect_core::{ByteRange, FsKind, Result, VolumeRole};
-
-/// How many volumes' file systems open at a time.
-const OPENING: usize = 8;
 
 /// What a set holds, as naming and the groups need it.
 pub(super) struct Scan {
@@ -51,10 +45,12 @@ pub(super) struct Found {
     pub volume: VolumeIndex,
     /// The root it shows, when known (an encrypted APFS volume's is).
     pub root: Option<RootId>,
-    /// Its file system and root opened, or why it cannot be read.
+    /// Whether its file system and root read, or why not.
     pub state: CatalogState,
     pub fs: Option<FsKind>,
     pub label: Option<String>,
+    /// Bytes its file system spans, when it opened.
+    pub size: Option<u64>,
     /// The disks it lives on, by place in the set, sorted.
     pub disks: Vec<u32>,
     pub facts: VolumeFacts,
@@ -129,41 +125,73 @@ fn disks(set: &DiskSet) -> Result<Vec<CatalogDisk>> {
         .collect()
 }
 
-/// [`volume`] of each of `listed`, [`OPENING`] at a time, in `listed`'s order; the first
-/// error (a cancel) stops the rest.
+/// [`volume`] of each of `listed`, the set's [queue depth](DiskSet::queue_depth) at a time, in
+/// `listed`'s order; the first error (a cancel) stops the rest.
 fn open_all(set: &DiskSet, listed: &[Listed<'_>]) -> Result<Vec<Vec<Found>>> {
-    if listed.len() <= 1 {
-        return listed.iter().map(|l| volume(set, l)).collect();
+    fs_inspect_io::ahead::try_map(set.queue_depth(), HelperReads::Ahead, listed, &|l| volume(set, l))
+}
+
+/// A set volume's file system as a catalog lists it ([`open`]).
+pub(super) enum Opened {
+    /// Opened to browse: its label, the bytes it spans, and the roots it shows (an APFS
+    /// container's volumes, else the default root first).
+    Open { label: Option<String>, size: u64, handle: Box<FsHandle>, roots: Vec<RootInfo> },
+    /// It holds nothing to browse: no file system recognized, or one without files (raw,
+    /// swap, an XFS log).
+    Nothing,
+    /// Why it cannot be read.
+    Unreadable(DiskProblem),
+}
+
+/// Volume `v` of `set` opened to browse as `opts` says, or why it cannot be read: members
+/// missing, what its slot holds unknown, damage; or that it holds nothing to browse. A source
+/// that fails (a [`Scope::Source`](crate::Scope::Source) error) is an error.
+pub(super) fn open(set: &DiskSet, v: &VolumeEntry, opts: &BrowseOptions) -> Result<Opened> {
+    if v.readable == Readability::No {
+        return Ok(Opened::Unreadable(DiskProblem::MembersMissing));
     }
-    let next = AtomicUsize::new(0);
-    let out: Mutex<Vec<Option<Result<Vec<Found>>>>> = Mutex::new((0..listed.len()).map(|_| None).collect());
-    let token = call_token();
-    std::thread::scope(|s| {
-        for _ in 0..OPENING.min(listed.len()) {
-            s.spawn(|| {
-                with_call_token(token.clone(), || {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(l) = listed.get(i) else { break };
-                        let r = volume(set, l);
-                        let stop = r.is_err();
-                        if let Ok(mut out) = out.lock() {
-                            out[i] = Some(r);
-                        }
-                        if stop {
-                            next.store(listed.len(), Ordering::Relaxed);
-                        }
-                    }
-                });
-            });
-        }
+    if v.fs_kind.is_none()
+        && let Some(problem) = set.slot_problem(v.index)?
+    {
+        return Ok(Opened::Unreadable(problem));
+    }
+    if !v.fs_kind.is_some_and(browsable) {
+        return Ok(Opened::Nothing);
+    }
+    let opened = set.open_volume(v.index, None).and_then(|vol| {
+        let fs = &vol.info().fs;
+        let (label, size) = (fs.label.clone(), fs.size);
+        let handle = vol.browse(opts, None)?;
+        let roots = handle.visible_roots(None)?;
+        Ok(Opened::Open { label, size, handle: Box::new(handle), roots })
     });
-    let out = out.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut all = Vec::with_capacity(out.len());
-    for r in out.into_iter().flatten() {
-        all.push(r?);
+    match opened {
+        Ok(o) => Ok(o),
+        Err(e) => match DiskProblem::of(e.kind()) {
+            Some(why) => {
+                tracing::info!(volume = %v.index, error = %e, "a volume's file system cannot be read");
+                Ok(Opened::Unreadable(why))
+            }
+            None => Err(e.context(format_args!("volume {}", v.key))),
+        },
     }
-    Ok(all)
+}
+
+/// Whether root `r` of volume `key` reads ([`Readability`] `readable` when it does).
+pub(super) fn root_state(r: &RootInfo, key: &str, readable: Readability) -> Result<CatalogState> {
+    Ok(match r.access {
+        RootAccess::Readable => CatalogState::Readable { readability: readable },
+        RootAccess::Encrypted => CatalogState::Unreadable(DiskProblem::Encrypted),
+        RootAccess::Unreadable(kind) => match DiskProblem::of(kind) {
+            Some(why) => CatalogState::Unreadable(why),
+            // `RootAccess::Unreadable` holds a unit's error only: any other is a driver's
+            // broken promise, failing the catalog rather than read as damage.
+            None => {
+                return Err(fs_inspect_core::Error::new(kind, "a root unreadable by an error not its own")
+                    .context(format_args!("volume {key} root {}", r.root)));
+            }
+        },
+    })
 }
 
 /// The volumes of the catalog volume `listed` gives: none, one, or an APFS container's one per
@@ -177,63 +205,26 @@ fn volume(set: &DiskSet, listed: &Listed<'_>) -> Result<Vec<Found>> {
         state: CatalogState::Unreadable(unreadable),
         fs: v.fs_kind,
         label: None,
+        size: None,
         disks: disks_of(v),
         facts: VolumeFacts { fs: v.fs_kind, ..base_facts(v, listed.logical_volume.clone()) },
     };
-    if v.readable == Readability::No {
-        return Ok(vec![base(DiskProblem::MembersMissing)]);
-    }
-    if v.fs_kind.is_none()
-        && let Some(problem) = set.slot_problem(v.index)?
-    {
-        // What it holds is not known: listed, with why.
-        return Ok(vec![base(problem)]);
-    }
-    if !v.fs_kind.is_some_and(browsable) {
-        return Ok(if listed.mounted { vec![base(DiskProblem::Unrecognized)] } else { Vec::new() });
-    }
-    let opened = set.open_volume(v.index, None).and_then(|vol| {
-        let label = vol.info().fs.label.clone();
-        let h = vol.browse(&crate::fs::BrowseOptions::default(), None)?;
-        let roots = h.visible_roots(None)?;
-        Ok((label, h, roots))
-    });
-    let (label, handle, roots) = match opened {
-        Ok(o) => o,
-        Err(e) => match DiskProblem::of(e.kind()) {
-            Some(why) => {
-                tracing::info!(volume = %v.index, error = %e, "a volume's file system cannot be read");
-                return Ok(vec![base(why)]);
-            }
-            None => return Err(e.context(format_args!("volume {}", v.key))),
-        },
-    };
-    let state = |r: &RootInfo| -> Result<CatalogState> {
-        Ok(match r.access {
-            RootAccess::Readable => CatalogState::Readable {
-                root: Box::new(CatalogRoot { fs: handle.clone(), root: RootId(r.root.0), node: r.node }),
-                readability: v.readable,
-            },
-            RootAccess::Encrypted => CatalogState::Unreadable(DiskProblem::Encrypted),
-            RootAccess::Unreadable(kind) => match DiskProblem::of(kind) {
-                Some(why) => CatalogState::Unreadable(why),
-                // `RootAccess::Unreadable` holds a unit's error only: any other is a driver's
-                // broken promise, failing the catalog rather than read as damage.
-                None => {
-                    return Err(fs_inspect_core::Error::new(kind, "a root unreadable by an error not its own")
-                        .context(format_args!("volume {} root {}", v.key, r.root)));
-                }
-            },
-        })
+    let (label, size, roots) = match open(set, v, &BrowseOptions::default())? {
+        Opened::Open { label, size, roots, .. } => (label, size, roots),
+        // Listed only when a guest mounts it.
+        Opened::Nothing => {
+            return Ok(if listed.mounted { vec![base(DiskProblem::Unrecognized)] } else { Vec::new() });
+        }
+        Opened::Unreadable(why) => return Ok(vec![base(why)]),
     };
     if v.fs_kind == Some(FsKind::Apfs) {
         // Each APFS volume one of its own.
         return roots
             .into_iter()
             .map(|r| {
-                let mut f = base(DiskProblem::Damaged);
+                let mut f = Found { size: Some(size), ..base(DiskProblem::Damaged) };
                 // Its place in the container's `nx_fs_oid[]`, which every checkpoint records.
-                f.facts.key = format!("{}-vol-{}", v.key, r.root);
+                f.facts.key = super::CatalogVolumeId::apfs(&v.key, r.root.0);
                 // A volume whose superblock cannot be read has no name to give.
                 let label = Some(r.name.clone()).filter(|n| !n.is_empty());
                 f.label.clone_from(&label);
@@ -246,7 +237,7 @@ fn volume(set: &DiskSet, listed: &Listed<'_>) -> Result<Vec<Found>> {
                         _ => ApfsRole::Other,
                     },
                 });
-                f.state = state(&r)?;
+                f.state = root_state(&r, &v.key, v.readable)?;
                 f.root = Some(RootId(r.root.0));
                 Ok(f)
             })
@@ -256,10 +247,10 @@ fn volume(set: &DiskSet, listed: &Listed<'_>) -> Result<Vec<Found>> {
     let Some(root) = roots.into_iter().next() else {
         return Ok(vec![base(DiskProblem::Damaged)]);
     };
-    let mut f = base(DiskProblem::Damaged);
+    let mut f = Found { size: Some(size), ..base(DiskProblem::Damaged) };
     f.label.clone_from(&label);
     f.facts.label = label;
-    f.state = state(&root)?;
+    f.state = root_state(&root, &v.key, v.readable)?;
     f.root = Some(RootId(root.root.0));
     Ok(vec![f])
 }

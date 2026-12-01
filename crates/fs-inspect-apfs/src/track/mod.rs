@@ -63,7 +63,9 @@ use std::sync::Arc;
 pub fn open(fs: Arc<dyn Filesystem>) -> Result<Box<dyn FsScanner>> {
     let fs = Opened::<ApfsFs>::new(fs)?;
     let log = ObjectLog::recording();
-    let c = crate::format::volumes::Container::open_logged(&fs, log.clone())?;
+    let c = crate::format::volumes::Container::open(&fs, log.clone())?;
+    // Every block of the container object map is dated by the log, not only those a lookup read.
+    c.omap.for_each_mapping(&mut |_, _, _| Ok(()))?;
     Ok(Box::new(ApfsScanner::new(fs, c, log)))
 }
 

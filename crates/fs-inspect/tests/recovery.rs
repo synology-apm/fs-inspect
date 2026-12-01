@@ -133,7 +133,7 @@ fn replayed_volumes() {
         };
         assert_eq!(recovery_notes(&vol), Vec::<String>::new(), "{dir}");
         // ... which the map read as on disk reports, every note of its consistency.
-        let notes = match fs_inspect::unstable::filesystem(&on_disk).consistency() {
+        let notes = match fs_inspect::unstable::filesystem(&on_disk).unwrap().consistency() {
             fs_inspect_core::Consistency::Inconsistent { notes, .. } => notes,
             other => panic!("{dir}: {other:?}"),
         };

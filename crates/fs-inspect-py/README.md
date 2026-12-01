@@ -29,7 +29,8 @@ with DiskSet.open([DiskSpec.path("disk0.vhdx"), DiskSpec.path("disk1.vhdx")]) as
         match vol.state:
             case CatalogState.Unreadable(why):
                 print("   cannot be read:", why)
-            case CatalogState.Readable(root):
+            case CatalogState.Readable():
+                root = disks.browse(vol.id)
                 with root.fs.dir(root.node, DirOptions(want=Want.STAT)) as cursor:
                     for e in cursor:
                         size = e.info.stat.size if isinstance(e.info, NodeInfo) else "?"
@@ -84,11 +85,12 @@ each in its group: a disk or a container (LVM, md, LDM, ZFS; `Catalog.groups`,
 - `name` (`Local Disk (C:)`, `fedora (/)`) is the name the guest shows, unique in the
   catalog. It may change with what can be read.
 - `id` is the volume's identity, the same whatever can be read (`part-<guid>`, `lv-<uuid>`;
-  an APFS volume's is its container's with `-vol-{index}`). `DiskSet.find_volume` takes it.
-- Also: the file system the probe recognized, the disks it lives on, the guest's `mount`, and
-  its `state`: `CatalogState.Readable` (`root`: its `Fs`, opened with the catalog and
-  outliving the set, and the node it shows; `readability`) or `CatalogState.Unreadable`
-  (`why`).
+  an APFS volume's is its container's with `-vol-{index}`). `DiskSet.browse(id)` opens the
+  volume it names (a `CatalogRoot`: its `fs`, outliving the set, and the `node` it shows);
+  `DiskSet.find_volume` takes it too.
+- Also: the file system the probe recognized, its `size`, the disks it lives on, the guest's
+  `mount`, and its `state`: `CatalogState.Readable` (`readability`) or
+  `CatalogState.Unreadable` (`why`).
 - `Catalog.disks` says why a disk's partitions cannot be read; `Catalog.problems`, what of
   the guest systems could not be read.
 
@@ -104,7 +106,8 @@ is) gives a `Volume`: `info`, `state()`, `map()`, `verify()`, `file_ranges(patte
   `bitmap`, and `bitmap_into(block_class, buf)` into your buffer. A `unit` left out or `None`
   is the map's own.
 - Files to leave out of a map (`VolumeMapOptions(excludes=[...])`) and `file_ranges` take an
-  `ExcludePattern("/pagefile.sys")`. Its [syntax](../../docs/design/map.md#exclude-patterns)
+  `ExcludePattern("/pagefile.sys")`. Its
+  [syntax](https://github.com/synology-apm/fs-inspect/blob/main/docs/design/map.md#exclude-patterns)
   is checked when it is made (`InvalidArgumentError`).
 
 ### Browsing
@@ -128,6 +131,8 @@ as on any binary stream.
   returns fewer bytes only at the end (a call named `read_into`, as `BlockSource.read_into`,
   always fills `buf`).
 - `extents()`, `available(range)`.
+- `queue_depth`: reads of the stream worth having in flight at once (its volume's queue
+  depth), as `copy_range` has; a reader you write can keep that many ranges in flight.
 - `copy_to(path, range)` copies to a file without passing the bytes through Python, zeros
   left as holes (`sparse=False` writes them). `copy_into(stream, range)` copies to a binary
   stream: every byte in order, `write` called again until it took each piece whole.
@@ -167,7 +172,7 @@ cannot represent for it, or one the host refused, is in the `MetadataReport`'s `
 facets still written; it raises only when the node cannot be read or `path` does not exist, and
 `InvalidArgumentError` for bits no `MetaFacets` member names. Set a directory's times after what
 it holds is written. What each facet writes on each host:
-[design/browse.md](../../docs/design/browse.md#restoring-metadata).
+[design/browse.md](https://github.com/synology-apm/fs-inspect/blob/main/docs/design/browse.md#restoring-metadata).
 
 ### Small files
 
@@ -239,10 +244,11 @@ attributes, and `message` and `location`. Some are also a built-in exception:
 ## Cancelling
 
 Pass `cancel=CancelToken()` and call `.cancel()` from any thread. The
-[rule](../../docs/design/overview.md#cancelling): a call's token covers that call. The token
-given to a call that makes a handle (`DiskSet.open`, `Volume.browse`, `Fs.dir`, `walker`,
-`open`, `read_ahead`) is the handle's: it covers every later read of the handle, iteration
-and `File.read` included, beside each call's own. `DiskSet.cancel_token` is the set's.
+[rule](https://github.com/synology-apm/fs-inspect/blob/main/docs/design/overview.md#cancelling):
+a call's token covers that call. The token given to a call that makes a handle
+(`DiskSet.open`, `Volume.browse`, `Fs.dir`, `walker`, `open`, `read_ahead`) is the handle's: it
+covers every later read of the handle, iteration and `File.read` included, beside each call's
+own. `DiskSet.cancel_token` is the set's.
 
 ## asyncio
 
@@ -253,7 +259,7 @@ nothing blocks the event loop.
 
 - What a call returns comes back with its handles async, also inside values: a value holding a
   handle comes as its generated mirror (`AsyncSetDisk.Present(device=AsyncDevice)`,
-  `AsyncCatalog` down to `AsyncCatalogRoot.fs`), matched as the value itself.
+  `AsyncCatalogRoot.fs`), matched as the value itself.
 - Iterators are async iterators under a token of their own (a child of the `cancel` they were
   made with). What closes has `aclose()`, no `close()`, and is an async context manager.
 - `AsyncFs.export`'s `progress` is called on the event loop; `disk_id` is awaited too.
@@ -279,15 +285,16 @@ the built module) and ruff. CI runs it with 3.12, 3.14 and 3.14t on Linux, macOS
 Two more checks cover the binding:
 
 - `cargo xtask lint` checks that every public item of the library is bound, under the name
-  `api/parity.toml` gives ([api-stability.md](../../docs/api-stability.md#parity)).
+  `api/parity.toml` gives
+  ([api-stability.md](https://github.com/synology-apm/fs-inspect/blob/main/docs/api-stability.md#parity)).
 - `cargo xtask parity-run` checks that `tests/parity_scenario.py` (a script, not collected by
   pytest) prints the same text as the library's other interfaces for one scenario.
 
 `__init__.py`, `_kinds.py`, `_errors.py` and `_aio.py` are generated by `cargo xtask gen
 bindings` from the library's registry and the stub
-([api-stability.md](../../docs/api-stability.md#python-binding)); the stub `_native.pyi` and
-the other modules are written by hand. After changing the stub, `ruff format` it, then run
-`cargo xtask gen bindings`.
+([api-stability.md](https://github.com/synology-apm/fs-inspect/blob/main/docs/api-stability.md#python-binding));
+the stub `_native.pyi` and the other modules are written by hand. After changing the stub,
+`ruff format` it, then run `cargo xtask gen bindings`.
 
 Releases (`release.yml`) build the wheels listed under [Install](#install) (Windows with the
 static C runtime), check each installed in a clean environment (`tests/wheel_check.py`),
@@ -296,4 +303,6 @@ upload them to PyPI once the whole release is built and checked, then attach the
 
 ## License
 
-Apache License 2.0.
+Apache License 2.0 (`LICENSE`). The package includes third-party crates under their own
+licenses, listed with their texts in `THIRD-PARTY-NOTICES.txt`; the wheel and the sdist ship
+both files.

@@ -525,7 +525,8 @@ pub fn omap_entry(oid: u64, xid: u64, paddr: u64) -> (Vec<u8>, Vec<u8>) {
     (k, v)
 }
 
-fn omap_phys(blk: u64, xid: u64, tree: u64) -> Vec<u8> {
+/// An object map (`omap_phys_t`) at block `blk` whose physical tree's root is block `tree`.
+pub fn omap_phys(blk: u64, xid: u64, tree: u64) -> Vec<u8> {
     let mut b = vec![0u8; BS as usize];
     header(&mut b, blk, xid, PHYSICAL | 0x0B);
     put_u32(&mut b, 0x28, PHYSICAL | 2);

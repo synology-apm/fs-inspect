@@ -15,7 +15,8 @@ pub use fs_inspect_change::{
 };
 
 use crate::{CancelToken, FsKind, Volume};
-use fs_inspect_core::Filesystem;
+use fs_inspect_core::{ByteRange, Filesystem};
+use fs_inspect_io::DynSource;
 use std::sync::Arc;
 
 type Open = fn(Arc<dyn Filesystem>) -> Result<Box<dyn FsScanner>>;
@@ -46,7 +47,45 @@ pub fn has_tracker(kind: FsKind) -> bool {
 /// volume (a feature it does not know, a damaged structure). It reads the volume as it is on
 /// disk, its log not replayed (why: [`fs_inspect_change`]).
 pub fn tracker(vol: &Volume, cancel: Option<&CancelToken>) -> Option<Result<Box<dyn FsScanner>>> {
-    fs_inspect_io::cancel::with_bound(cancel, || driver_tracker(vol.on_disk().clone()))
+    let open = opener(vol.info().fs.kind)?;
+    fs_inspect_io::cancel::with_bound(cancel, || Some(vol.on_disk().and_then(open)))
+}
+
+/// What a scan of a volume reads ([`scan_volume`]): its bytes, and its file system as it is on
+/// disk, the one its [`tracker`] reads.
+#[derive(Clone)]
+pub struct ScanVolume {
+    source: DynSource,
+    fs: Arc<dyn Filesystem>,
+}
+
+impl std::fmt::Debug for ScanVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScanVolume").field("kind", &self.fs.info().kind).finish_non_exhaustive()
+    }
+}
+
+/// What a scan of `vol` reads: [`ScanVolume::context`] gives the [`ScanContext`] its
+/// [`tracker`]'s scan takes.
+pub fn scan_volume(vol: &Volume, cancel: Option<&CancelToken>) -> Result<ScanVolume> {
+    fs_inspect_io::cancel::with_bound(cancel, || Ok(ScanVolume::of(vol.source().clone(), vol.on_disk()?)))
+}
+
+impl ScanVolume {
+    pub(crate) fn of(source: DynSource, fs: Arc<dyn Filesystem>) -> ScanVolume {
+        ScanVolume { source, fs }
+    }
+
+    /// The volume's bytes readable (an image may end before the volume does).
+    pub fn readable(&self) -> u64 {
+        self.source.size()
+    }
+
+    /// The scan of this volume, the current snapshot allocating `allocated` (sorted), with no
+    /// previous snapshot ([`ScanContext::with_prev`]).
+    pub fn context<'a>(&'a self, hints: &'a SnapshotHints, allocated: &'a [ByteRange]) -> ScanContext<'a> {
+        ScanContext::new(&self.source, &self.fs, hints, allocated)
+    }
 }
 
 /// The tracker of a file system opened through the [driver layer](crate::unstable::driver). A

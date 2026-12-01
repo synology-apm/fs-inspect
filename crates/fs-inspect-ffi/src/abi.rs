@@ -18,7 +18,7 @@ frozen! { SizedStruct:
     FsInspectCatalogDisk = 12,
     FsInspectCatalogGroup = 56,
     FsInspectCatalogProblem = 24,
-    FsInspectCatalogVolume = 104,
+    FsInspectCatalogVolume = 80,
     FsInspectCloudFile = 21,
     FsInspectContainer = 48,
     FsInspectDeviceInfo = 88,

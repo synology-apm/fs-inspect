@@ -42,7 +42,7 @@
 
 pub use crate::ahead::{Answer, AnswerKind, ReadAhead, ReadAheadOptions, ReadAheadStats, Sibling};
 pub use crate::listing::{DirOrder, Listing};
-use crate::map::{BlockClass, VolumeMapOptions};
+use crate::map::VolumeMapOptions;
 use crate::volume::Volume;
 pub use crate::walk::{OnError, Order, WalkOptions};
 pub use crate::walker::{WalkEntry, Walker};
@@ -128,6 +128,8 @@ pub struct BrowseOptions {
     /// that only tell a structure without another copy is damaged: a damaged one may then give
     /// wrong entries or content rather than an error (never a panic, never past the limits).
     /// Copies are still chosen by their checksums. [`Checksums::Verify`] computes every one.
+    /// A policy other than the set's ([`OpenOptions::checksums`](crate::OpenOptions::checksums))
+    /// opens the file system again.
     pub checksums: Checksums,
 }
 
@@ -176,8 +178,9 @@ impl FsHandle {
         FsHandle { ns, max_depth, source, volume: None, usage: Arc::new(OnceLock::new()), cancel: None }
     }
 
-    /// Reads of a file's content this handle's readers ([`export`](crate::fs::FsHandle::export))
-    /// have in flight at once: the volume's queue depth (1 without a volume).
+    /// Reads of a file's content worth having in flight at once, as this handle's readers do
+    /// (a [`File`], [`export`](crate::fs::FsHandle::export)): the volume's queue depth (1
+    /// without a volume).
     pub(crate) fn queue_depth(&self) -> usize {
         self.source.as_ref().map_or(1, |s| fs_inspect_io::queue_depth_of(&**s))
     }
@@ -204,9 +207,9 @@ impl FsHandle {
         fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || Ok(visible(self.ns.roots()?)))
     }
 
-    /// How full the file system is (read once, from its free counters or else from its whole
-    /// map, then kept). [`ErrorKind::Unsupported`](crate::ErrorKind) for a handle without a
-    /// volume.
+    /// How full the file system is (read once, from its free counters or else from its
+    /// allocation: the bytes its [map](crate::Volume::map) lists unused; then kept).
+    /// [`ErrorKind::Unsupported`](crate::ErrorKind) for a handle without a volume.
     pub fn usage(&self, cancel: Option<&CancelToken>) -> Result<Usage> {
         fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || {
             if let Some(u) = self.usage.get() {
@@ -217,12 +220,7 @@ impl FsHandle {
             let total = fs.size;
             let free = match vol.free_bytes() {
                 Some(free) => free,
-                None => {
-                    let map = vol.map(&VolumeMapOptions::default().with_default_excludes(false), None)?;
-                    crate::range::intersect(map.ranges(BlockClass::Unused), [ByteRange::new(0, total)])
-                        .map(|r| r.length)
-                        .sum()
-                }
+                None => vol.unused_bytes(&VolumeMapOptions::default().with_default_excludes(false), total)?,
             };
             let u = Usage { unit: fs.unit, total_bytes: total, free_bytes: free };
             Ok(*self.usage.get_or_init(|| u))
@@ -959,6 +957,12 @@ impl std::fmt::Debug for File {
 }
 
 impl File {
+    /// Reads of the stream worth having in flight at once, as
+    /// [`copy_range`](Self::copy_range) has: its volume's queue depth (1 without a volume).
+    pub fn queue_depth(&self) -> usize {
+        self.ahead
+    }
+
     /// The stream's size in bytes.
     pub fn size(&self) -> u64 {
         self.reader.len()
@@ -1023,6 +1027,41 @@ impl File {
             let start = range.offset.min(len);
             let end = range.end().min(len);
             copy_pieces(&*self.reader, &[ByteRange::new(start, end - start)], self.ahead, sink)
+        })
+    }
+
+    /// The whole stream, each of its runs (as the file system stores it) read in one request,
+    /// up to the volume's queue depth of runs at once, the next started as soon as one is read:
+    /// a small file read whole in the fewest round trips.
+    pub(crate) fn read_whole(&self) -> Result<Vec<u8>> {
+        fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), None, || {
+            let len = self.reader.len();
+            let mut buf = vec![0u8; usize::try_from(len).map_err(|_| Error::limit(format!("a {len}-byte stream")))?];
+            let runs: Vec<ByteRange> = self
+                .reader
+                .segments()?
+                .iter()
+                .filter(|s| s.logical < len && s.length > 0)
+                .map(|s| ByteRange::new(s.logical, s.length.min(len - s.logical)))
+                .collect();
+            let work = |r: ByteRange| {
+                let mut got = vec![0u8; r.length as usize];
+                self.reader.read_exact_at(r.offset, &mut got).map(|()| (r.offset, got))
+            };
+            // Unordered: each run fills its own part of `buf`, and a run much larger than the
+            // others (most of a hive) does not hold them back.
+            fs_inspect_io::ahead::unordered::<_, _, Error>(
+                self.ahead,
+                fs_inspect_io::ahead::HelperReads::Serial,
+                runs,
+                &work,
+                &mut |got: Result<(u64, Vec<u8>)>| {
+                    let (at, bytes) = got?;
+                    buf[at as usize..][..bytes.len()].copy_from_slice(&bytes);
+                    Ok(())
+                },
+            )?;
+            Ok(buf)
         })
     }
 

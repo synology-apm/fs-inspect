@@ -211,7 +211,7 @@ A handle returned through an `out` argument belongs to the caller. Free it with 
 | `fs_inspect_diagnostics`, `fs_inspect_partition_table`, `fs_inspect_layout`, `fs_inspect_areas` | `fs_inspect_disks_diagnostics`, `fs_inspect_volume_diagnostics`; `_disks_partitions`; `_disks_layout`; `fs_inspect_layout_split` | their `_free` |
 | `fs_inspect_map` | `fs_inspect_volume_map`, `fs_inspect_disks_map`, `fs_inspect_map_moved_to` | `fs_inspect_map_free` |
 | `fs_inspect_ranges` | `fs_inspect_map_blocks`, `fs_inspect_layout_ranges` (and `_unsynced`, `_system`, `_structures`), `fs_inspect_volume_file_ranges`, `_file_content` | `fs_inspect_ranges_free` |
-| `fs_inspect_fs` | `fs_inspect_volume_browse`, `fs_inspect_catalog_volume_fs` | `fs_inspect_fs_free` |
+| `fs_inspect_fs` | `fs_inspect_volume_browse`, `fs_inspect_disks_browse` | `fs_inspect_fs_free` |
 | `fs_inspect_roots` | `fs_inspect_fs_roots`, `_visible_roots` | `fs_inspect_roots_free` |
 | `fs_inspect_dir`, `fs_inspect_listing` | `fs_inspect_dir_open`; `fs_inspect_dir_collect` | `fs_inspect_dir_free`, `fs_inspect_listing_free` |
 | `fs_inspect_walk` | `fs_inspect_fs_walk` | `fs_inspect_walk_free` |
@@ -327,6 +327,9 @@ fs_inspect_volume *vol;   fs_inspect_disks_open_volume(disks, index, &vol, NULL)
 - **Open options** (`fs_inspect_open_options`):
   - `queue_depth`: reads in flight at once on a disk the library opens.
   - `FS_INSPECT_OPEN_FLAG_NO_REPLAY`: read every volume as it is on disk.
+  - `checksums`: the `FS_INSPECT_CHECKSUMS_*` the readers sharing each volume's opened file
+    system compute (0: `_TRUST`, for browsing). A browse with the other policy, the map and
+    change tracking open it again for themselves.
   - `scratch_dir` and `max_replay_memory`: where a log replay keeps what it holds.
   - `io_stats`: counters every read of the set adds to ([Read counters](#read-counters)).
   - `limits`: an `fs_inspect_limits` against hostile input. Each field 0 is its default;
@@ -532,8 +535,10 @@ The set keeps what the library worked around.
 ### Catalog
 
 `fs_inspect_disks_catalog` lays out and names the volumes as the guest systems know them. The
-snapshot's text stays valid until `fs_inspect_catalog_free`. File systems taken from it
-outlive it.
+snapshot's text stays valid until `fs_inspect_catalog_free`. It holds no file system:
+`fs_inspect_disks_browse` opens the one a volume's `id` names, the one the catalog opened to
+describe it, and gives the root the catalog shows (`FS_INSPECT_E_NOT_FOUND` for an id no volume
+of the set has, `FS_INSPECT_E_INVALID_ARGUMENT` for one that is no id).
 
 - **Groups**: one per disk (`Disk {n}`, by its place in the set, absent places counted) and
   one per container, by its own name. Read them with `_group_count`, `_group_get`,
@@ -545,13 +550,13 @@ outlive it.
     set and may change with what can be read;
   - its `id`: its identity, made only of what every disk or member holding it records. An
     APFS volume's is its container's key with `-vol-{index}`. `fs_inspect_disks_find_volume`
-    takes it;
-  - the file system the probe recognized, and the mount it is named after;
+    takes it too;
+  - the file system the probe recognized, its `size` (0 when it did not open), and the mount
+    it is named after;
   - its `state`: `FS_INSPECT_CATALOG_STATE_READABLE` (`readable` is
-    `FS_INSPECT_READABLE_FULL` or `_DEGRADED`) with its root, whose file system
-    `fs_inspect_catalog_volume_fs` hands out already open; or
-    `FS_INSPECT_CATALOG_STATE_UNREADABLE`, with why in `unreadable`
-    (`FS_INSPECT_DISK_PROBLEM_*`).
+    `FS_INSPECT_READABLE_FULL` or `_DEGRADED`), or `FS_INSPECT_CATALOG_STATE_UNREADABLE`
+    with why in `unreadable` (`FS_INSPECT_DISK_PROBLEM_*`), whose error kind
+    `fs_inspect_disks_browse` returns.
 - **Disks**: `_disk_count` and `_disk_get(place)` give each disk, with why its partitions
   cannot be read (`problem`, `FS_INSPECT_DISK_PROBLEM_*`) when they cannot.
 - **Problems**: `_problem_count` and `_problem_get` give what of the guest systems could not
@@ -787,7 +792,8 @@ fs_inspect_dir_free(d);
   `FS_INSPECT_E_IS_A_DIRECTORY`; any other node that is not a regular file is
   `FS_INSPECT_E_UNSUPPORTED`.
 - `fs_inspect_file_read_at` and `_copy_range` may be called from several threads at once.
-  `_get_size` and `_get_stat` give what was read at opening.
+  `_get_size` and `_get_stat` give what was read at opening; `_get_queue_depth` how many
+  reads of it are worth having in flight at once (its volume's queue depth).
 - `fs_inspect_file_extents_new(file, &extents, cancel)` gives the file's pieces (data, zero,
   hole, absent) as an `fs_inspect_file_extents` (`_count`, `_read`, `_free`).
 - Holes read as zeros. A cloud file's range that is not on the volume is

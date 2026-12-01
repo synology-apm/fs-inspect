@@ -14,9 +14,7 @@ import pytest
 import fs_inspect as fi
 from fs_inspect.aio import (
     AsyncBlockSource,
-    AsyncCatalog,
     AsyncCatalogRoot,
-    AsyncCatalogState,
     AsyncDevice,
     AsyncDiskSet,
     AsyncFile,
@@ -124,14 +122,15 @@ def test_every_handle_comes_back_async() -> None:
             assert isinstance(await d.reader(0), AsyncBlockSource)
             assert await vol.members() == [], "not a pool"
             catalog = await d.catalog()
-            assert catalog == AsyncCatalog(catalog.sync) and catalog.groups[0].name == "Disk 1"
+            assert isinstance(catalog, fi.Catalog) and catalog.groups[0].name == "Disk 1"
             match catalog.volumes[0].state:
-                case AsyncCatalogState.Readable(root=root, readability=readability):
-                    assert isinstance(root, AsyncCatalogRoot) and isinstance(root.fs, AsyncFs)
+                case fi.CatalogState.Readable(readability=readability):
                     assert readability is fi.Readability.FULL
-                    assert (await root.fs.stat(root.node)).kind is fi.NodeKind.DIR
                 case other:
                     raise AssertionError(other)
+            root = await d.browse(catalog.volumes[0].id)
+            assert isinstance(root, AsyncCatalogRoot) and isinstance(root.fs, AsyncFs)
+            assert (await root.fs.stat(root.node)).kind is fi.NodeKind.DIR
             match d.disks:
                 case [AsyncSetDisk.Present(device=device)]:
                     assert isinstance(device, AsyncDevice)

@@ -26,7 +26,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -109,6 +109,8 @@ coverage-fail-under = 91.0
 coverage-ignore = 'crates[/\\](xtask|fs-inspect-testkit)[/\\]|(.*[/\\])?(synth|testing)[/\\]|(.*[/\\])?(test_util|testns|testing)\.rs$'
 
 [workspace.metadata.xtask.tools]
+# Its binary is behind the `cli` feature.
+cargo-about = { version = "0.9.3", features = ["cli"] }
 cargo-deny = "0.22.1"
 cargo-llvm-cov = "0.9.2"
 cargo-nextest = "0.9.152"

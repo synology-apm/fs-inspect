@@ -631,7 +631,7 @@ impl fs_inspect_core::Filesystem for ExFatFs {
         let cs = self.boot.cluster_bytes();
         let nbits_total = u64::from(self.boot.cluster_count);
         let need = nbits_total.div_ceil(8);
-        let mut streams = Vec::new();
+        let mut bitmaps = Vec::new();
         for b in &self.bitmaps {
             if b.length < need {
                 self.diag.warn(
@@ -643,20 +643,34 @@ impl fs_inspect_core::Filesystem for ExFatFs {
                 );
             }
             let len = b.length.min(need);
-            let s = if len == 0 {
-                None
+            let extents = if len == 0 {
+                Vec::new()
             } else {
-                Some(
-                    ClusterStream::new(self.fat.clone(), b.first_cluster, Some(len), Clusters::Chained)?
-                        .with_fallback(self.diag.clone()),
-                )
+                ClusterStream::new(self.fat.clone(), b.first_cluster, Some(len), Clusters::Chained)?
+                    .with_fallback(self.diag.clone())
+                    .extents()?
             };
-            streams.push(s);
+            bitmaps.push(extents);
         }
-        let mut pos = 0u64;
+        // Each piece of the bitmaps, `queue depth` pieces read at once: one by one, each is a
+        // round trip.
+        let src = self.fat.src.clone();
+        let depth = fs_inspect_io::queue_depth_of(&*src);
+        let mut pieces = fs_inspect_io::ahead::pulled(depth, (0..need).step_by(BATCH_BYTES as usize), move |pos| {
+            let len = BATCH_BYTES.min(need - pos);
+            let mut acc = vec![0u8; len as usize];
+            let mut buf = Vec::new();
+            // Used in either bitmap (TexFAT keeps two) counts as used.
+            for extents in &bitmaps {
+                buf.clear();
+                // Bytes beyond the bitmap's clusters stay 0xFF (used).
+                buf.resize(len as usize, 0xFFu8);
+                read_extents(&*src, extents, pos, &mut buf)?;
+                fs_inspect_core::bits::or_into(&mut acc, &buf);
+            }
+            Ok((pos, acc))
+        });
         let mut started = false;
-        let mut acc = Vec::new();
-        let mut buf = Vec::new();
         Ok(Box::new(FnCursor::new(move |out: &mut Vec<ByteRange>| {
             if !started {
                 // Boot regions, FAT(s) and everything else before the cluster heap.
@@ -664,31 +678,15 @@ impl fs_inspect_core::Filesystem for ExFatFs {
                 started = true;
                 return Ok(true);
             }
-            if pos >= need {
-                return Ok(false);
-            }
-            let len = BATCH_BYTES.min(need - pos) as usize;
-            acc.clear();
-            acc.resize(len, 0u8);
-            // Used in either bitmap (TexFAT keeps two) counts as used.
-            for s in streams.iter_mut() {
-                buf.clear();
-                buf.resize(len, 0xFFu8);
-                if let Some(s) = s {
-                    // Bytes beyond the bitmap's length stay 0xFF (used).
-                    s.read(&mut buf)?;
-                }
-                fs_inspect_core::bits::or_into(&mut acc, &buf);
-            }
+            let Some(piece) = pieces.next() else { return Ok(false) };
+            let (pos, acc) = piece?;
             let first_bit = pos * 8;
-            let nbits = (len as u64 * 8).min(nbits_total - first_bit);
+            let nbits = (acc.len() as u64 * 8).min(nbits_total - first_bit);
             push_bit_runs(out, &acc, nbits, heap + first_bit * cs, cs);
-            pos += len as u64;
             Ok(true)
         })))
     }
 
-    /// The boot sector's VolumeDirty flag.
     fn consistency(&self) -> fs_inspect_core::Consistency {
         let dirty = || crate::format::state::exfat_dirty(&self.fat.src);
         self.consistency.get_or_init(|| crate::format::state::consistency(dirty())).clone()
@@ -701,4 +699,23 @@ impl fs_inspect_core::Filesystem for ExFatFs {
     fn namespace(self: Arc<Self>) -> Option<Arc<dyn fs_inspect_core::Namespace>> {
         Some(self)
     }
+}
+
+/// The bytes `pos..pos + buf.len()` of a stream lying in `extents` (as
+/// [`ClusterStream::extents`]), read into `buf`; bytes past the extents are left as they are.
+fn read_extents(src: &dyn fs_inspect_io::BlockSource, extents: &[(u64, u64)], pos: u64, buf: &mut [u8]) -> Result<()> {
+    let end = pos + buf.len() as u64;
+    let mut at = 0u64;
+    for &(offset, length) in extents {
+        let (from, to) = (at.max(pos), (at + length).min(end));
+        if from < to {
+            let dst = &mut buf[(from - pos) as usize..(to - pos) as usize];
+            src.read_exact_at(offset + (from - at), dst)?;
+        }
+        at += length;
+        if at >= end {
+            break;
+        }
+    }
+    Ok(())
 }

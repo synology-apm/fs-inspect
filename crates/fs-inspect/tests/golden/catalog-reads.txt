@@ -1,0 +1,12 @@
+guest/apfs/macos.fsbs: reads 39 distinct 37 bytes 2058244
+guest/linux/lvm-disk1.fsbs + guest/linux/lvm-disk2.fsbs: reads 103 distinct 85 bytes 8568312
+guest/btrfs/fedora.fsbs: reads 32 distinct 28 bytes 1532932
+guest/btrfs/opensuse.fsbs: reads 32 distinct 30 bytes 1455108
+guest/zfs/ubuntu-zfs.fsbs: reads 184 distinct 152 bytes 7731716
+apfs/macos/gpt-mac.fsbs: reads 41 distinct 38 bytes 1074176
+btrfs/linux/btrfs.fsbs: reads 17 distinct 16 bytes 504320
+ext/linux/ext4.fsbs: reads 9 distinct 7 bytes 348672
+ntfs/windows/ntfs-4k.fsbs: reads 12 distinct 11 bytes 498176
+refs/windows/ws2025.fsbs: reads 49 distinct 47 bytes 5996352
+xfs/linux/xfs.fsbs: reads 31 distinct 30 bytes 4144128
+zfs/linux/basic.fsbs: reads 114 distinct 81 bytes 6767616

@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use crate::errors::{IntoPy, invalid};
-use crate::fs::Fs;
+use crate::fs::{BrowseOptions, Fs};
 use crate::io::{BlockSource, IoStats, Limits, SourceArg};
 use crate::kinds::K;
 use crate::values::{
@@ -116,8 +116,8 @@ impl DiskSpec {
 }
 
 /// [`OpenOptions`]' fields, as its constructor takes them.
-const OPEN_FIELDS: [&str; 7] =
-    ["queue_depth", "replay", "scratch_dir", "max_replay_memory", "io_stats", "limits", "max_cache_bytes"];
+const OPEN_FIELDS: [&str; 8] =
+    ["queue_depth", "replay", "checksums", "scratch_dir", "max_replay_memory", "io_stats", "limits", "max_cache_bytes"];
 
 /// How a set opens.
 #[pyclass(module = "fs_inspect", frozen, from_py_object)]
@@ -127,12 +127,13 @@ pub struct OpenOptions(pub fs_inspect::OpenOptions);
 #[pymethods]
 impl OpenOptions {
     #[new]
-    #[pyo3(signature = (*, queue_depth = None, replay = None, scratch_dir = None, max_replay_memory = None, io_stats = None, limits = None, max_cache_bytes = None))]
+    #[pyo3(signature = (*, queue_depth = None, replay = None, checksums = None, scratch_dir = None, max_replay_memory = None, io_stats = None, limits = None, max_cache_bytes = None))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
         py: Python<'_>,
         queue_depth: Option<usize>,
         replay: Option<bool>,
+        checksums: Option<crate::kinds::K<fs_inspect::fs::Checksums>>,
         scratch_dir: Option<std::path::PathBuf>,
         max_replay_memory: Option<u64>,
         io_stats: Option<IoStats>,
@@ -146,6 +147,9 @@ impl OpenOptions {
         o.queue_depth = queue_depth.and_then(std::num::NonZeroUsize::new);
         if let Some(v) = replay {
             o.replay = v;
+        }
+        if let Some(v) = checksums {
+            o.checksums = crate::opts::Field::into_rust(v);
         }
         if scratch_dir.is_some() {
             o.scratch_dir = scratch_dir;
@@ -171,6 +175,11 @@ impl OpenOptions {
     #[getter]
     fn replay(&self) -> bool {
         self.0.replay
+    }
+    /// The checksums the readers sharing each volume's opened file system compute.
+    #[getter]
+    fn checksums(&self) -> crate::kinds::K<fs_inspect::fs::Checksums> {
+        crate::opts::Field::from_rust(&self.0.checksums)
     }
     #[getter]
     fn scratch_dir(&self) -> Option<std::path::PathBuf> {
@@ -747,11 +756,11 @@ impl crate::values::Wrap for fs_inspect::guest::Guest {
     }
 }
 
-value! { CatalogRoot { fs: Py<Fs>, root: u64, node: NodeId } }
+value! { CatalogRoot { fs: Py<Fs>, node: NodeId } }
 variants! {
-    /// Whether a catalog's volume can be read: its root, or why not.
+    /// Whether a catalog's volume can be read, or why not.
     CatalogState: rc::CatalogStateKind {
-        Readable { root: Py<CatalogRoot>, readability: K<fs_inspect::Readability> },
+        Readable { readability: K<fs_inspect::Readability> },
         Unreadable { why: K<fs_inspect::DiskProblem> },
     }
 }
@@ -771,6 +780,7 @@ value! {
         id: String,
         fs_kind: Option<K<fs_inspect::FsKind>>,
         label: Option<String>,
+        size: Option<u64>,
         mount: Option<Py<CatalogMount>>,
         disks: Vec<u32>,
         state: Py<CatalogState>,
@@ -805,14 +815,7 @@ impl crate::values::Wrap for rc::CatalogVolume {
     type Out = CatalogVolume;
     fn wrap(&self, py: Python<'_>) -> PyResult<CatalogVolume> {
         let state = match &self.state {
-            rc::CatalogState::Readable { root, readability } => {
-                let r = CatalogRoot {
-                    fs: Py::new(py, Fs::new(root.fs.clone()))?,
-                    root: root.root.0,
-                    node: root.node.into(),
-                };
-                CatalogState::Readable { root: Py::new(py, r)?, readability: K(*readability) }
-            }
+            rc::CatalogState::Readable { readability } => CatalogState::Readable { readability: K(*readability) },
             rc::CatalogState::Unreadable(u) => CatalogState::Unreadable { why: K(*u) },
             _ => return Err(unknown(py, "catalog state")),
         };
@@ -835,6 +838,7 @@ impl crate::values::Wrap for rc::CatalogVolume {
             id: self.id.to_string(),
             fs_kind: self.fs_kind.map(K),
             label: self.label.clone(),
+            size: self.size,
             mount,
             disks: self.disks.iter().map(|d| d.0).collect(),
             state: state.into_pyobject(py)?.unbind(),
@@ -1017,6 +1021,21 @@ impl DiskSet {
         let s = self.set(py)?;
         let c = cancellable(py, cancel, |c| s.catalog(c)).py_err(py)?;
         obj(py, &c)
+    }
+
+    #[pyo3(signature = (id, options = None, /, *, cancel = None))]
+    fn browse(
+        &self,
+        py: Python<'_>,
+        id: &str,
+        options: Option<BrowseOptions>,
+        cancel: Option<&CancelToken>,
+    ) -> PyResult<Py<CatalogRoot>> {
+        let s = self.set(py)?;
+        let id: rc::CatalogVolumeId = id.parse().py_err(py)?;
+        let o = options.unwrap_or_default().0;
+        let r = cancellable(py, cancel, |c| s.browse(&id, &o, c)).py_err(py)?;
+        Py::new(py, CatalogRoot { fs: Py::new(py, Fs::new(r.fs))?, node: r.node.into() })
     }
 
     #[getter]

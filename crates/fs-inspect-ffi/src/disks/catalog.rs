@@ -4,7 +4,7 @@
 //! Both are snapshots the caller frees: their text fields point into the snapshot and stay
 //! valid until it is freed.
 
-use crate::browse::{FsInspectFs, FsInspectNode};
+use crate::browse::{FsInspectBrowseOptions, FsInspectFs, FsInspectNode};
 use crate::disks::{FsInspectDisks, disks_ref};
 use crate::support::*;
 use fs_inspect::{
@@ -195,9 +195,8 @@ pub struct FsInspectCatalogVolume {
     /// `FS_INSPECT_FS_*`: what the set's probe recognized, whether it can be read or not; 0
     /// when nothing was.
     pub fs_kind: u32,
-    /// `FS_INSPECT_CATALOG_STATE_*`. `_READABLE`: `root` and `root_node` hold the root it
-    /// shows, and `fs_inspect_catalog_volume_fs` opens its file system. `_UNREADABLE`:
-    /// `unreadable` says why it cannot be read.
+    /// `FS_INSPECT_CATALOG_STATE_*`. `_READABLE`: its file system and the root it shows read
+    /// (`fs_inspect_disks_browse` opens them). `_UNREADABLE`: `unreadable` says why not.
     pub state: u32,
     /// `FS_INSPECT_READABLE_*`. When readable, `FS_INSPECT_READABLE_FULL` or `_DEGRADED` (read
     /// through redundancy, members missing); else `FS_INSPECT_READABLE_NO`.
@@ -210,22 +209,20 @@ pub struct FsInspectCatalogVolume {
     pub mount_os: u32,
     /// How many disks it lives on (`fs_inspect_catalog_volume_disks_read`).
     pub disk_count: usize,
-    /// When readable, the root it shows (`fs_inspect_root_info.root`) and that root's top
-    /// directory; else all zero.
-    pub root: u64,
-    pub root_node: FsInspectNode,
     /// Its name as the guest shows it, UTF-8 (`Local Disk (C:)`, `fedora (/)`). It is unique in
     /// the set, and may change with what can be read.
     pub name: *const c_char,
     /// Its identity: the same however the disks are given and whichever of them can be read.
     /// It is the volume's key (`fs_inspect_volume_entry.key`, built only from facts that every
     /// disk or member holding the volume records); an APFS volume adds `-vol-{index}`, its
-    /// place in the container. `fs_inspect_disks_find_volume` takes it.
+    /// place in the container. `fs_inspect_disks_browse` opens the volume it names.
     pub id: *const c_char,
     /// The file system's label (an APFS volume's name); "" when none.
     pub label: *const c_char,
     /// The mount point (`C:`, `/boot/efi`); "" when `mount_by` is 0.
     pub mount_at: *const c_char,
+    /// Bytes its file system spans (an APFS volume's: its container's); 0 when it did not open.
+    pub size: u64,
 }
 
 crate::sized_struct!(FsInspectCatalogVolume, mount_at);
@@ -355,10 +352,10 @@ pub extern "C" fn fs_inspect_catalog_volume_get(
             _ => 0,
         };
         let opt = |s: &Option<CString>| s.as_ref().map_or(c"".as_ptr(), |s| s.as_ptr());
-        let (root, readable, unreadable) = match &v.state {
-            CatalogState::Readable { root, readability } => (Some(root), code(*readability), 0),
-            CatalogState::Unreadable(why) => (None, crate::FS_INSPECT_READABLE_NO, code(*why)),
-            _ => (None, crate::FS_INSPECT_READABLE_NO, 0),
+        let (readable, unreadable) = match &v.state {
+            CatalogState::Readable { readability } => (code(*readability), 0),
+            CatalogState::Unreadable(why) => (crate::FS_INSPECT_READABLE_NO, code(*why)),
+            _ => (crate::FS_INSPECT_READABLE_NO, 0),
         };
         put_sized(
             out,
@@ -374,12 +371,11 @@ pub extern "C" fn fs_inspect_catalog_volume_get(
                 mount_by,
                 mount_os,
                 disk_count: v.disks.len(),
-                root: root.map_or(0, |r| r.root.0),
-                root_node: root.map_or_else(FsInspectNode::default, |r| r.node.into()),
                 name: t.name.as_ptr(),
                 id: t.key.as_ptr(),
                 label: opt(&t.label),
                 mount_at: opt(&t.mount),
+                size: v.size.unwrap_or(0),
             },
         )
     })
@@ -402,21 +398,31 @@ pub extern "C" fn fs_inspect_catalog_volume_disks_read(
     })
 }
 
-/// The file system of volume `index`, already open. Volumes of the catalog on the same file
-/// system (an APFS container's) share it. A volume that cannot be read is
-/// `FS_INSPECT_E_UNAVAILABLE`. Free `*out` with `fs_inspect_fs_free`.
+/// The file system of the catalog volume `id` names (`fs_inspect_catalog_volume.id`, kept as
+/// text or not), opened to browse as `opts` says (NULL: the default), and the root the catalog
+/// shows of it (`*root`: that root's top directory). It is the file system the catalog opened:
+/// volumes on the same one (an APFS container's) share it. An id that is not `[a-z0-9-]` is
+/// `FS_INSPECT_E_INVALID_ARGUMENT`; no volume of the set with that id is
+/// `FS_INSPECT_E_NOT_FOUND`; a volume that cannot be read, the error of why
+/// (`fs_inspect_catalog_volume.unreadable`). Free `*out` with `fs_inspect_fs_free`.
 #[unsafe(no_mangle)]
-pub extern "C" fn fs_inspect_catalog_volume_fs(
-    catalog: *const FsInspectCatalog,
-    index: usize,
+pub extern "C" fn fs_inspect_disks_browse(
+    disks: *const FsInspectDisks,
+    id: *const c_char,
+    opts: *const FsInspectBrowseOptions,
     out: *mut *mut FsInspectFs,
+    root: *mut FsInspectNode,
+    cancel: *const crate::cancel::FsInspectCancel,
 ) -> FsInspectStatus {
     guard(|| {
-        let (v, t) = volume_of(catalog_ref(catalog)?, index)?;
-        let CatalogState::Readable { root, .. } = &v.state else {
-            return Err(FfiError::new(crate::FS_INSPECT_E_UNAVAILABLE, format!("volume {:?} cannot be read", t.name)));
-        };
-        boxed(out, FsInspectFs { fs: root.fs.clone() })
+        let set = &disks_ref(disks)?.set;
+        let id: fs_inspect::catalog::CatalogVolumeId = str_arg(id, "id")?.parse()?;
+        let bo = crate::browse::browse_options(opts)?;
+        out_arg(out, "out")?;
+        out_arg(root, "root")?;
+        let r = crate::cancel::under(cancel, |c| set.browse(&id, &bo, c))?;
+        put(root, "root", FsInspectNode::from(r.node))?;
+        boxed(out, FsInspectFs { fs: r.fs })
     })
 }
 

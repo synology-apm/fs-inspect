@@ -21,10 +21,11 @@ def named(c: fi.Catalog, name: str) -> fi.CatalogVolume:
     return v
 
 
-def readable(v: fi.CatalogVolume) -> fi.CatalogRoot:
+def readable(d: fi.DiskSet, v: fi.CatalogVolume) -> fi.CatalogRoot:
+    """``v``'s file system and root, browsed by its id."""
     assert isinstance(v.state, fi.CatalogState.Readable), v.state
     assert v.state.kind is fi.CatalogStateKind.READABLE
-    return v.state.root
+    return d.browse(v.id)
 
 
 def why(v: fi.CatalogVolume) -> fi.DiskProblem:
@@ -36,7 +37,7 @@ def why(v: fi.CatalogVolume) -> fi.DiskProblem:
 
 def readability(v: fi.CatalogVolume) -> fi.Readability:
     match v.state:
-        case fi.CatalogState.Readable(_, readability):
+        case fi.CatalogState.Readable(readability):
             return readability
     raise AssertionError(v.state)
 
@@ -116,10 +117,17 @@ def test_a_container_group_is_keyed_by_its_uuid_whatever_its_name() -> None:
         assert d.catalog().groups[1].key == vg.key, "the same however the disks are given"
 
 
-def test_a_volumes_file_system_comes_with_it_and_outlives_its_set() -> None:
+def test_a_volume_browses_by_its_id_and_its_file_system_outlives_its_set() -> None:
     with disks("guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs") as d:
-        state = readable(d.catalog().volumes[0])
-    assert state.fs.stat(state.node).kind is fi.NodeKind.DIR
+        v = d.catalog().volumes[0]
+        # Its size is what its file system spans.
+        assert v.size == d.open_volume(v.volume).info.fs.size > 0
+        root = readable(d, v)
+        with pytest.raises(fi.NotFoundError):
+            d.browse("no-such-volume")
+        with pytest.raises(fi.InvalidArgumentError):
+            d.browse("Not An Id")
+    assert root.fs.stat(root.node).kind is fi.NodeKind.DIR
 
 
 @pytest.mark.parametrize(
@@ -154,9 +162,13 @@ def test_a_volume_that_cannot_be_read_keeps_its_name_and_says_why() -> None:
         "EFI",
     ]
     assert (why(vault), vault.fs_kind) == (fi.DiskProblem.ENCRYPTED, fi.FsKind.APFS)
+    # An APFS volume's size is its container's, encrypted or not.
+    assert vault.size is not None and vault.size == named(c, "Macintosh HD").size
     with disks("zfs/linux/multi-a.fsbs") as d:
         [member] = d.catalog().volumes
-    assert why(member) is fi.DiskProblem.MEMBERS_MISSING
+        assert (why(member), member.size) == (fi.DiskProblem.MEMBERS_MISSING, None)
+        with pytest.raises(fi.UnavailableError):
+            d.browse(member.id)
     with disks("zfs/linux/mirror-a.fsbs") as d:
         [leg] = d.catalog().volumes
     assert readability(leg) is fi.Readability.DEGRADED

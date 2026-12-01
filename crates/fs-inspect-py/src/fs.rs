@@ -945,6 +945,11 @@ impl File {
     }
 
     #[getter]
+    fn queue_depth(&self) -> usize {
+        self.0.queue_depth()
+    }
+
+    #[getter]
     fn stat(&self) -> Stat {
         Stat(self.0.stat().clone())
     }

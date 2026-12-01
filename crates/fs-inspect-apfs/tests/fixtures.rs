@@ -6,6 +6,7 @@
 use fs_inspect_apfs::ApfsFs;
 use fs_inspect_core::ns::{self, Namespace, StreamId};
 use fs_inspect_core::{ByteRange, Confidence, CursorIter, DriverContext, Filesystem, FsKind, Sniff, VolumePath};
+use fs_inspect_io::test_util::{Gate, GateSource};
 use fs_inspect_io::{DynSource, OffsetSource};
 use fs_inspect_testkit::SparseSource;
 use fs_inspect_testkit::lookup::file;
@@ -174,6 +175,23 @@ fn macos_lookup_with_a_snapshot() {
     for path in ["/pre.bin", "/preclone.bin", "/gone.bin", "/post.bin", "/postclone.bin", "/moved-copy.bin"] {
         assert_eq!(own(path), 0, "{path}");
     }
+}
+
+/// A container's volumes are read at once (Reader::each): their snapshot lists, each a chain of
+/// reads of its own, are in flight together.
+#[test]
+fn the_volumes_of_a_container_read_at_once() {
+    let inner: DynSource = SparseSource::open(fixture_dir("macos").join("asr-mac.fsbs"));
+    // Once the volumes are looked up, the first read waits until another starts.
+    let gate = Gate::new(1);
+    let size = inner.size();
+    let src = Arc::new(GateSource::new(inner, gate.clone()).hold(0..size).count(0..size));
+    let ns = ns_of(Arc::new(ApfsFs::open(src, &DriverContext::default()).unwrap()));
+    ns::path_roots(&*ns).unwrap();
+    gate.arm();
+    let roots = ns.roots().unwrap();
+    assert!(roots.len() > 4, "{roots:?}");
+    assert!(gate.met(), "the volumes were read one at a time");
 }
 
 /// Volumes asr wrote (it leaves a snapshot in each): lookups read through the snapshots.

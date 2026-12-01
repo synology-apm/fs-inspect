@@ -436,7 +436,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "fs-inspect"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "fs-inspect-apfs",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-apfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "fs-inspect-change",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-btrfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-change",
  "fs-inspect-codec",
@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-change"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-core",
  "fs-inspect-io",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-codec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "fs-inspect-core",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-io",
  "proptest",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-disk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-core",
  "fs-inspect-io",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-ext"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-change",
  "fs-inspect-core",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-fat"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-change",
  "fs-inspect-core",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect",
  "fs-inspect-testkit",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-guest"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-core",
  "fs-inspect-disk",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-io"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "libc",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-ntfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-change",
  "fs-inspect-codec",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-py"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect",
  "fs-inspect-testkit",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-refs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-change",
  "fs-inspect-core",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-testkit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-apfs",
  "fs-inspect-btrfs",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-volmgr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-core",
  "fs-inspect-io",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-xfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs-inspect-change",
  "fs-inspect-core",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "fs-inspect-zfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "fs-inspect-change",
@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cbindgen",
  "fs-inspect",

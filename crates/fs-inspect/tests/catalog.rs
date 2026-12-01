@@ -11,7 +11,8 @@ use fs_inspect::BlockSource;
 use fs_inspect::{
     ContainerKind, DeviceRef, DiskIndex, DiskProblem, DiskSet, DiskSpec, ErrorKind, FsKind, OpenOptions, Readability,
     VolumeLocation, catalog::Catalog, catalog::CatalogProblem, catalog::CatalogRoot, catalog::CatalogState,
-    catalog::CatalogVolume, catalog::GroupOf, catalog::MountBy, guest::GuestOs,
+    catalog::CatalogVolume, catalog::CatalogVolumeId, catalog::GroupOf, catalog::MountBy, fs::BrowseOptions,
+    guest::GuestOs,
 };
 use fs_inspect_testkit::sparse::SparseSource;
 
@@ -43,11 +44,17 @@ fn named<'a>(c: &'a Catalog, name: &str) -> &'a CatalogVolume {
     c.volumes.iter().find(|v| v.name == name).unwrap_or_else(|| panic!("no {name:?} in {:?}", in_order(c)))
 }
 
-/// `v`'s file system and root, when it reads.
-fn opened(v: &CatalogVolume) -> Option<&CatalogRoot> {
-    match &v.state {
-        CatalogState::Readable { root, .. } => Some(root),
-        _ => None,
+/// `v`'s file system and root browsed through `set`, when it reads: browsing it fails, with
+/// the error its state says, exactly when the catalog says it cannot be read.
+fn opened(set: &DiskSet, v: &CatalogVolume) -> Option<CatalogRoot> {
+    let r = set.browse(&v.id, &BrowseOptions::default(), None);
+    match v.state {
+        CatalogState::Readable { .. } => Some(r.unwrap_or_else(|e| panic!("{}: {e}", v.name))),
+        CatalogState::Unreadable(why) => {
+            assert_eq!(r.map(|_| ()).unwrap_err().kind(), why.error_kind(), "{}", v.name);
+            None
+        }
+        _ => panic!("{v:?}"),
     }
 }
 
@@ -66,7 +73,8 @@ fn degraded(v: &CatalogVolume) -> bool {
 
 #[test]
 fn volumes_are_named_as_their_guest_systems_name_them() {
-    let linux = catalog(&["guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs"]);
+    let linux_set = open(&["guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs"]);
+    let linux = linux_set.catalog(None).unwrap();
     assert_eq!(
         names(&linux),
         owned(&[
@@ -101,9 +109,9 @@ fn volumes_are_named_as_their_guest_systems_name_them() {
     }
     // Every system's files read: no problem (its swap holds none to read).
     assert_eq!(linux.problems, []);
-    // Every readable volume comes with its file system, ready to list.
+    // Every volume browses as the catalog says, its root ready to list.
     for v in &linux.volumes {
-        let root = opened(v).unwrap();
+        let root = opened(&linux_set, v).unwrap();
         root.fs.stat(root.node, None).unwrap();
     }
 
@@ -130,6 +138,24 @@ fn volumes_are_named_as_their_guest_systems_name_them() {
     for v in &set.catalog(None).unwrap().volumes {
         assert_eq!(set.find_volume(&v.id, None).unwrap(), v.volume, "{}", v.id);
     }
+}
+
+/// A volume's size is what its file system spans, known from opening it; an APFS volume's is
+/// its container's, encrypted or not; a volume that does not open has none.
+#[test]
+fn a_volume_s_size_is_its_file_system_s() {
+    for fixtures in [&["guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs"][..], &["guest/apfs/macos.fsbs"]] {
+        let set = open(fixtures);
+        for v in &set.catalog(None).unwrap().volumes {
+            let fs = set.open_volume(v.volume, None).unwrap().info().fs.size;
+            assert!(fs > 0, "{}", v.name);
+            assert_eq!(v.size, Some(fs), "{}", v.name);
+        }
+    }
+    let mac = catalog(&["guest/apfs/macos.fsbs"]);
+    assert_eq!(named(&mac, "Vault").size, named(&mac, "Macintosh HD").size);
+    let member = catalog(&["zfs/linux/multi-a.fsbs"]);
+    assert_eq!((why(&member.volumes[0]), member.volumes[0].size), (Some(DiskProblem::MembersMissing), None));
 }
 
 /// The names of [`Catalog::volumes`], in its order.
@@ -160,13 +186,14 @@ fn volumes_come_in_the_order_a_guest_shows_them() {
 /// a stripe's member alone is listed, its members missing.
 #[test]
 fn a_container_is_one_group_or_says_it_cannot_be_read() {
-    let both = catalog(&["zfs/linux/mirror-a.fsbs", "zfs/linux/mirror-b.fsbs"]);
+    let both_set = open(&["zfs/linux/mirror-a.fsbs", "zfs/linux/mirror-b.fsbs"]);
+    let both = both_set.catalog(None).unwrap();
     let [pool] = both.groups.as_slice() else { panic!("{both:?}") };
     assert!(matches!(pool.of, GroupOf::Container { kind: ContainerKind::Zfs, .. }));
     assert!(pool.key.starts_with("zfs-"), "{}", pool.key);
     assert_eq!(pool.disks, [DiskIndex(0), DiskIndex(1)]);
     let [v] = both.volumes.as_slice() else { panic!("{both:?}") };
-    assert_eq!((v.fs_kind, degraded(v), opened(v).is_some()), (Some(FsKind::Zfs), false, true));
+    assert_eq!((v.fs_kind, degraded(v), opened(&both_set, v).is_some()), (Some(FsKind::Zfs), false, true));
     assert_eq!(v.disks, [DiskIndex(0), DiskIndex(1)]);
     assert!(v.id.as_str().starts_with("zfs-"), "{}", v.id.as_str());
     let m = v.mount.as_ref().unwrap();
@@ -175,9 +202,10 @@ fn a_container_is_one_group_or_says_it_cannot_be_read() {
         ("mpool (/tmp/mnt/mpool)", MountBy::Unclaimed, "/tmp/mnt/mpool")
     );
 
-    let leg = catalog(&["zfs/linux/mirror-a.fsbs"]);
+    let leg_set = open(&["zfs/linux/mirror-a.fsbs"]);
+    let leg = leg_set.catalog(None).unwrap();
     let v = &leg.volumes[0];
-    assert!(degraded(v) && opened(v).is_some());
+    assert!(degraded(v) && opened(&leg_set, v).is_some());
 
     let member = catalog(&["zfs/linux/multi-a.fsbs"]);
     let v = &member.volumes[0];
@@ -255,12 +283,8 @@ fn failing(fixture: &str, from: u64, to: u64) -> DiskSet {
 }
 
 fn with_source(fixture: &str, from: u64, to: u64, missing: bool) -> DiskSet {
-    failing_for(fixture, from, to, missing, u64::MAX)
-}
-
-fn failing_for(fixture: &str, from: u64, to: u64, missing: bool, reads: u64) -> DiskSet {
     let inner = SparseSource::open(fs_inspect_testkit::fixture(fixture));
-    let src = Failing { inner, from, to, missing, left: reads.into() };
+    let src = Failing { inner, from, to, missing, left: u64::MAX.into() };
     DiskSet::open(&[DiskSpec::source(Arc::new(src)).raw()], &OpenOptions::default(), None).unwrap()
 }
 
@@ -354,13 +378,16 @@ fn a_source_failure_is_not_kept() {
     const FEDORA: &str = "guest/btrfs/fedora.fsbs";
     let all = catalog(&[FEDORA]);
     let (offset, length) = last_volume(FEDORA);
-    let set = failing_for(FEDORA, 0, u64::MAX, false, 1);
-    assert_eq!(set.catalog(None).unwrap_err().kind(), ErrorKind::Io);
-    assert_eq!(in_order(&set.catalog(None).unwrap()), in_order(&all));
-    // A read inside the last partition failing once: the same.
-    let set = failing_for(FEDORA, offset + 1024 * 1024, offset + length, false, 1);
-    assert_eq!(set.catalog(None).unwrap_err().kind(), ErrorKind::Io);
-    assert_eq!(in_order(&set.catalog(None).unwrap()), in_order(&all));
+    // The whole disk, then only past what probing the last partition reads.
+    for (from, to) in [(0, u64::MAX), (offset + 1024 * 1024, offset + length)] {
+        let inner = SparseSource::open(fs_inspect_testkit::fixture(FEDORA));
+        let src = Arc::new(Failing { inner, from, to, missing: false, left: u64::MAX.into() });
+        let set = DiskSet::open(&[DiskSpec::source(src.clone()).raw()], &OpenOptions::default(), None).unwrap();
+        assert_eq!(set.catalog(None).unwrap_err().kind(), ErrorKind::Io);
+        // The device came back.
+        src.left.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(in_order(&set.catalog(None).unwrap()), in_order(&all));
+    }
 }
 
 /// Each volume's key, by its volume and root.
@@ -427,7 +454,8 @@ fn an_apfs_volume_whose_superblock_is_missing_is_listed() {
         }
     }
     assert!(!bad.is_empty());
-    let all = catalog(&[MAC]);
+    let all_set = open(&[MAC]);
+    let all = all_set.catalog(None).unwrap();
     let set = DiskSet::open(&[DiskSpec::source(Arc::new(Holes { inner, bad })).raw()], &OpenOptions::default(), None)
         .unwrap();
     let c = set.catalog(None).unwrap();
@@ -438,7 +466,139 @@ fn an_apfs_volume_whose_superblock_is_missing_is_listed() {
     assert_eq!(gone, [(Some(DiskProblem::DataMissing), None), (Some(DiskProblem::Encrypted), Some("Vault"))]);
     assert!(c.volumes.iter().all(|v| v.name != "VM"));
     let hd = named(&c, "Macintosh HD");
-    let root = opened(hd).unwrap();
+    let root = opened(&set, hd).unwrap();
     root.fs.stat(root.node, None).unwrap();
-    assert!(opened(vm).is_some());
+    assert!(opened(&all_set, vm).is_some());
+    // Every volume browses as the catalog says, the damaged and encrypted ones too.
+    for v in &c.volumes {
+        opened(&set, v);
+    }
+}
+
+/// The disk sets of the guest fixtures.
+const GUESTS: [&[&str]; 5] = [
+    &["guest/apfs/macos.fsbs"],
+    &["guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs"],
+    &["guest/btrfs/fedora.fsbs"],
+    &["guest/btrfs/opensuse.fsbs"],
+    &["guest/zfs/ubuntu-zfs.fsbs"],
+];
+
+/// A set opens each volume once: the catalog browses the volumes the guest search opened, and
+/// reads none of what their opening and browsing read again; opening a volume again is the same
+/// volume, read already.
+#[test]
+fn a_catalog_reads_no_volume_the_guest_search_opened_again() {
+    for fixtures in GUESTS {
+        let stats = fs_inspect::IoStats::traced();
+        let specs: Vec<DiskSpec> = fixtures
+            .iter()
+            .map(|f| DiskSpec::source(Arc::new(SparseSource::open(fs_inspect_testkit::fixture(f)))).raw())
+            .collect();
+        let set = DiskSet::open(&specs, &OpenOptions::default().with_io_stats(Some(stats.clone())), None).unwrap();
+        let listed = {
+            set.volumes(None).unwrap();
+            stats.reads_traced().len()
+        };
+        set.guest(None).unwrap();
+        let searched: std::collections::HashSet<(u64, u64)> =
+            stats.reads_traced()[listed..].iter().map(|e| (e.offset, e.length)).collect();
+        let before = stats.reads_traced().len();
+        let c = set.catalog(None).unwrap();
+        let again: Vec<_> = stats.reads_traced()[before..]
+            .iter()
+            .filter(|e| searched.contains(&(e.offset, e.length)))
+            .map(|e| (e.offset, e.length))
+            .collect();
+        assert_eq!(again, [], "{fixtures:?}");
+
+        // Browsing a volume of the catalog is the file system the catalog opened: nothing read.
+        for v in c.volumes.iter().filter(|v| matches!(v.state, CatalogState::Readable { .. })) {
+            // An id kept as text names the same volume.
+            let id: CatalogVolumeId = v.id.as_str().parse().unwrap();
+            let before = stats.counts().reads;
+            let root = set.browse(&id, &BrowseOptions::default(), None).unwrap();
+            assert_eq!(stats.counts().reads, before, "{fixtures:?} {}", v.name);
+            root.fs.stat(root.node, None).unwrap();
+        }
+        let none = set.browse(&"no-such-volume".parse().unwrap(), &BrowseOptions::default(), None);
+        assert_eq!(none.map(|_| ()).unwrap_err().kind(), ErrorKind::NotFound);
+        // Neither does a place an APFS container lacks.
+        if let Some(v) = c.volumes.iter().find(|v| v.fs_kind == Some(FsKind::Apfs)) {
+            let container = v.id.as_str().rsplit_once("-vol-").unwrap().0;
+            let missing = format!("{container}-vol-99").parse().unwrap();
+            let e = set.browse(&missing, &BrowseOptions::default(), None).map(|_| ()).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+        }
+        for bad in ["", "Part-1", "part 1", "part/1"] {
+            let e = bad.parse::<CatalogVolumeId>().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidArgument, "{bad:?}");
+        }
+    }
+}
+
+/// The reads of the disks of a set: disk, offset, length.
+type Reads = Arc<std::sync::Mutex<Vec<(usize, u64, u64)>>>;
+
+/// A disk whose reads go to `reads`.
+#[derive(Debug)]
+struct Logged {
+    inner: fs_inspect::DynSource,
+    disk: usize,
+    reads: Reads,
+}
+
+impl BlockSource for Logged {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        self.reads.lock().unwrap().push((self.disk, offset, buf.len() as u64));
+        self.inner.read_exact_at(offset, buf)
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+}
+
+/// What opening a set, its guest search and its catalog read, of the guest fixtures and of a
+/// volume of each file system: the reads, the distinct blocks among them, the bytes. A change
+/// of what a catalog costs shows here.
+#[test]
+fn what_a_catalog_reads() {
+    let sets: Vec<&[&str]> = GUESTS
+        .into_iter()
+        .chain([
+            &["apfs/macos/gpt-mac.fsbs"][..],
+            &["btrfs/linux/btrfs.fsbs"],
+            &["ext/linux/ext4.fsbs"],
+            &["ntfs/windows/ntfs-4k.fsbs"],
+            &["refs/windows/ws2025.fsbs"],
+            &["xfs/linux/xfs.fsbs"],
+            &["zfs/linux/basic.fsbs"],
+        ])
+        .collect();
+    let mut out = String::new();
+    for fixtures in sets {
+        let reads = Reads::default();
+        let specs: Vec<DiskSpec> = fixtures
+            .iter()
+            .enumerate()
+            .map(|(disk, f)| {
+                let inner = Arc::new(SparseSource::open(fs_inspect_testkit::fixture(f)));
+                DiskSpec::source(Arc::new(Logged { inner, disk, reads: reads.clone() })).raw()
+            })
+            .collect();
+        let set = DiskSet::open(&specs, &OpenOptions::default(), None).unwrap();
+        set.guest(None).unwrap();
+        set.catalog(None).unwrap();
+        let reads = reads.lock().unwrap();
+        let distinct: std::collections::HashSet<_> = reads.iter().collect();
+        let bytes: u64 = reads.iter().map(|r| r.2).sum();
+        out.push_str(&format!(
+            "{}: reads {} distinct {} bytes {bytes}\n",
+            fixtures.join(" + "),
+            reads.len(),
+            distinct.len()
+        ));
+    }
+    fs_inspect_testkit::golden::check(env!("CARGO_MANIFEST_DIR"), "catalog-reads", &out);
 }

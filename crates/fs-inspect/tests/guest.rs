@@ -4,12 +4,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use fs_inspect::BlockSource;
+use fs_inspect::ByteRange;
 use fs_inspect::Named;
 use fs_inspect::io::MemSource;
 use fs_inspect::{
     DiagCode, DiskId, DiskSet, DiskSpec, OpenOptions, PartitionEntry, VolumeIndex, guest::GuestMount, guest::GuestOs,
     guest::MountPoint,
 };
+use fs_inspect_io::test_util::{Gate, GateSource};
 use fs_inspect_testkit::disk::{self, DiskPart, TableKind};
 use fs_inspect_testkit::regf::{HiveBuilder, gpt_value, mbr_value};
 use fs_inspect_testkit::{Placement, ROOT, SyntheticVolume, VolumeSpec};
@@ -22,17 +24,33 @@ fn bytes(v: &SyntheticVolume) -> Vec<u8> {
 
 /// An NTFS volume; with `hive`, a Windows system holding it as its SYSTEM hive.
 fn ntfs(hive: Option<&[u8]>) -> Vec<u8> {
+    ntfs_in(hive, Placement::FirstFit)
+}
+
+/// [`ntfs`], its hive stored as `placement` says.
+fn ntfs_in(hive: Option<&[u8]>, placement: Placement) -> Vec<u8> {
+    ntfs_with_hive(hive, placement).0
+}
+
+/// [`ntfs_in`], and where the hive's runs are on the volume.
+fn ntfs_with_hive(hive: Option<&[u8]>, placement: Placement) -> (Vec<u8>, Vec<ByteRange>) {
     let mut v = SyntheticVolume::format(VolumeSpec { clusters: 4096, ..Default::default() });
+    let mut at = Vec::new();
     v.create_file(ROOT, "data.bin", 100_000, 1, Placement::FirstFit);
     if let Some(hive) = hive {
         let w = v.create_dir(ROOT, "Windows");
         let s = v.create_dir(w, "System32");
         let c = v.create_dir(s, "config");
-        let f = v.create_file(c, "SYSTEM", hive.len() as u64, 2, Placement::FirstFit);
+        let f = v.create_file(c, "SYSTEM", hive.len() as u64, 2, placement);
         let runs = v.file(f).data().expect("data").runs().to_vec();
+        if placement == Placement::Scattered {
+            assert!(runs.len() > 1, "{runs:?}");
+        }
         v.write_stream(&runs, 0, hive);
+        let cs = v.cs();
+        at = runs.iter().map(|r| ByteRange::new(r.lcn().expect("mapped") * cs, r.len() * cs)).collect();
     }
-    bytes(&v)
+    (bytes(&v), at)
 }
 
 fn open(image: Vec<u8>) -> DiskSet {
@@ -48,13 +66,13 @@ fn hive(letters: &[(char, Vec<u8>)]) -> Vec<u8> {
     b.build()
 }
 
-/// Two NTFS partitions on a disk of `kind`, the first a Windows system whose hive gives C: to
-/// it, D: to the second and E: to a partition not on the disk.
-fn windows_disk(kind: TableKind) -> DiskSet {
+/// Two NTFS partitions on a disk of `kind`, the first a Windows system whose hive (stored as
+/// `placement` says) gives C: to it, D: to the second and E: to a partition not on the disk.
+fn windows_disk(kind: TableKind, placement: Placement) -> DiskSet {
     // The partitions' identities do not depend on their content: lay the disk out once with a
     // placeholder hive of the final size, then write the real one in place.
     let placeholder = hive(&[('C', vec![0; 24]), ('D', vec![0; 24]), ('E', vec![0; 24])]);
-    let (sys, data) = (ntfs(Some(&placeholder)), ntfs(None));
+    let (sys, data) = (ntfs_in(Some(&placeholder), placement), ntfs(None));
     let d = disk::disk_image(kind, 512, &[DiskPart::primary(&sys), DiskPart::primary(&data)]);
     let set = open(d.image.clone());
     let vols = set.volumes(None).unwrap();
@@ -73,7 +91,7 @@ fn windows_disk(kind: TableKind) -> DiskSet {
     let real = hive(&[('C', value(0)), ('D', value(1)), ('E', gone)]);
     // Same length: the values are 24 bytes (DMIO:ID: and a GUID) or padded to it.
     assert_eq!(real.len(), placeholder.len());
-    let sys = ntfs(Some(&real));
+    let sys = ntfs_in(Some(&real), placement);
     let mut image = d.image;
     image[d.starts[0] as usize..d.starts[0] as usize + sys.len()].copy_from_slice(&sys);
     open(image)
@@ -95,12 +113,62 @@ fn check(set: &DiskSet) {
 
 #[test]
 fn windows_drive_letters_on_gpt() {
-    check(&windows_disk(TableKind::Gpt));
+    check(&windows_disk(TableKind::Gpt, Placement::FirstFit));
 }
 
 #[test]
 fn windows_drive_letters_on_mbr() {
-    check(&windows_disk(TableKind::Mbr));
+    check(&windows_disk(TableKind::Mbr, Placement::FirstFit));
+}
+
+/// A hive in pieces apart on the volume reads whole.
+#[test]
+fn windows_drive_letters_from_a_hive_in_pieces() {
+    check(&windows_disk(TableKind::Gpt, Placement::Scattered));
+}
+
+/// The search opens the volumes it looks on at once: reads of different volumes are in flight
+/// together.
+#[test]
+fn the_volumes_searched_open_at_once() {
+    let hive = hive(&[('C', vec![0; 24])]);
+    let parts = [ntfs(Some(&hive)), ntfs(None), ntfs(None)];
+    let d = disk::disk_image(TableKind::Gpt, 512, &parts.iter().map(|p| DiskPart::primary(p)).collect::<Vec<_>>());
+    let at = |i: usize| d.starts[i]..d.starts[i] + parts[i].len() as u64;
+    // The first volume's reads wait until one of another volume starts.
+    let gate = Gate::new(1);
+    let src =
+        GateSource::new(Arc::new(MemSource::new(d.image.clone())), gate.clone()).hold(at(0)).count(at(1)).count(at(2));
+    let set = DiskSet::open(&[DiskSpec::source(Arc::new(src)).raw()], &OpenOptions::default(), None).unwrap();
+    assert_eq!(set.volumes(None).unwrap().len(), 3);
+    gate.arm();
+    assert_eq!(set.guest(None).unwrap().systems.len(), 1);
+    assert!(gate.met(), "the volumes were opened one at a time");
+}
+
+/// A hive's runs are read up to the queue depth at once, the next started as soon as one is
+/// read: a run not read yet does not hold back the others.
+#[test]
+fn a_slow_run_of_the_hive_does_not_hold_back_the_others() {
+    let mut b = HiveBuilder::new().key("MountedDevices").value_binary("\\DosDevices\\C:", &[0; 24]).key("Padding");
+    for i in 0..6u8 {
+        b = b.value_binary(&format!("p{i}"), &[i; 10_000]);
+    }
+    let (sys, runs) = ntfs_with_hive(Some(&b.build()), Placement::Scattered);
+    assert!(runs.len() >= 8, "{runs:?}");
+    let d = disk::disk_image(TableKind::Gpt, 512, &[DiskPart::primary(&sys)]);
+    let runs: Vec<ByteRange> = runs.iter().map(|r| ByteRange::new(d.starts[0] + r.offset, r.length)).collect();
+    // The first run's read waits until 4 other runs started: at a queue depth of 4, only 3 can
+    // start beside it unless the next one starts as soon as one of them is read.
+    let gate = Gate::new(4);
+    let src = runs[1..].iter().fold(
+        GateSource::new(Arc::new(MemSource::new(d.image)), gate.clone()).hold(runs[0].offset..runs[0].end()),
+        |s, r| s.count(r.offset..r.end()),
+    );
+    let set = DiskSet::open(&[DiskSpec::source(Arc::new(src)).raw()], &OpenOptions::default(), None).unwrap();
+    gate.arm();
+    assert_eq!(set.guest(None).unwrap().systems.len(), 1);
+    assert!(gate.met(), "the runs after the first waited for it");
 }
 
 /// A disk without a system: nothing found, nothing reported.

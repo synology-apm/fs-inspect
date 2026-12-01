@@ -7,10 +7,13 @@
 //!   collates them; a lookup also finds a file by its DOS 8.3 name. Listings give each file
 //!   its long name: the 8.3-only entries of the index are left out. [`names`] gives every
 //!   hard link's parent and name (DOS names left out).
-//! - Nodes the file system needs are [`NodeFlags::SYSTEM`]: those of the reserved records
-//!   (below the first user record: `$MFT`, `$LogFile`, `$Bitmap`, `$Extend`, ...; not the
-//!   root) and those of the `$Extend` tree (`$UsnJrnl`, `$RmMetadata` and its logs, ...). They
-//!   are listed and statable, never excluded.
+//! - The files the file system needs are those of the reserved records (below the first user
+//!   record: `$MFT`, `$LogFile`, `$Bitmap`, `$Extend`, ...; not the root) and those of the
+//!   `$Extend` tree (`$UsnJrnl`, `$RmMetadata` and its logs, ...). They are listed and
+//!   statable, never excluded. [`NodeFlags::SYSTEM`] marks the reserved records only: telling
+//!   a file of the `$Extend` tree reads the directories above each of its names, as many as
+//!   its hard links lead to (System32's files: one in `WinSxS` each), which a stat does not
+//!   pay. An export leaves out `$Extend`, which is marked, by default.
 //! - A file whose MFT entry is damaged (a torn record, a runlist that does not decode, a gap
 //!   in its attribute list) is statable, but neither read nor excluded: its runs cannot be
 //!   trusted to name only its own clusters.
@@ -36,7 +39,7 @@ use crate::format::content::{Wof, stream_reader};
 use crate::format::ea;
 use crate::format::entry::{FileEntry, Stream};
 use crate::format::exclude::{clusters_to_ranges, data_clusters};
-use crate::format::files::{NAME_OF_DIRECTORY, extend_dirs};
+use crate::format::files::{ExtendMemo, NAME_OF_DIRECTORY, chain_under_extend, read_parent};
 use crate::format::fs::NtfsFs;
 use crate::format::index::IndexEntry;
 use crate::format::name::Namespace as NameSpace;
@@ -58,7 +61,7 @@ use fs_inspect_core::{
 use fs_inspect_core::{TimesExt, WinAttrsExt};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 /// `FILE_ATTRIBUTE_*` of `$STANDARD_INFORMATION` that are [`NodeFlags`] or cloud state.
 const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
@@ -106,19 +109,18 @@ impl NtfsFs {
         Ok(Some(self.node(dir)?).filter(FileEntry::is_dir))
     }
 
+    /// Whether `e` is a reserved record ([`NodeFlags::SYSTEM`]): one the file system needs,
+    /// told by its number alone. Not the root.
+    fn reserved(e: &FileEntry) -> bool {
+        e.frn.record != system_records::ROOT && e.frn.record < system_records::FIRST_USER
+    }
+
     /// Whether file `e` is one the file system needs: a reserved record, or a name in the
-    /// `$Extend` tree. Never a directory.
-    fn system(&self, e: &FileEntry) -> Result<bool> {
-        if e.frn.record == system_records::ROOT {
-            return Ok(false);
-        }
-        if e.frn.record < system_records::FIRST_USER {
+    /// `$Extend` tree.
+    fn needed(&self, e: &FileEntry) -> Result<bool> {
+        if Self::reserved(e) {
             return Ok(true);
         }
-        if let Some(dirs) = self.extend_tree()? {
-            return Ok(e.names.iter().any(|n| dirs.contains(&n.parent)));
-        }
-        // The tree cannot be listed: follow each name's parents up to the root.
         for n in &e.names {
             if self.under_extend(n.parent)? {
                 return Ok(true);
@@ -127,30 +129,29 @@ impl NtfsFs {
         Ok(false)
     }
 
-    /// The directories of the `$Extend` tree, listed once (`None`: it cannot be listed).
-    fn extend_tree(&self) -> Result<Option<&HashSet<Frn>>> {
-        if let Some(d) = self.extend.get() {
-            return Ok(d.as_ref());
-        }
-        let d = extend_dirs(self.volume())?;
-        Ok(self.extend.get_or_init(|| d).as_ref())
-    }
-
-    /// Whether directory `dir` is `$Extend` or below it, by the parents of its preferred
-    /// names; `false` when the chain breaks or does not end.
-    fn under_extend(&self, mut dir: Frn) -> Result<bool> {
-        for _ in 0..self.volume().limits().max_path_depth {
-            match dir.record {
-                system_records::EXTEND => return Ok(true),
-                system_records::ROOT => return Ok(false),
-                _ => {}
+    /// Whether directory `dir` is `$Extend` or below it ([`chain_under_extend`], each parent
+    /// read from its record): `true` only when the chain reaches `$Extend`; `false` when it
+    /// reaches the root, breaks or does not end. Each directory's answer is kept, so a
+    /// directory's record is read for it once: what it costs grows with the directories met,
+    /// not with the `$Extend` tree.
+    fn under_extend(&self, dir: Frn) -> Result<bool> {
+        struct Kept<'a>(&'a std::sync::Mutex<fs_inspect_core::memo::Lru<Frn, Option<bool>>>);
+        impl ExtendMemo for Kept<'_> {
+            fn get(&mut self, d: Frn) -> Option<Option<bool>> {
+                self.0.lock().unwrap_or_else(PoisonError::into_inner).get(&d)
             }
-            let Some(parent) = self.volume().entry_frn(dir)?.and_then(|d| d.primary_name().map(|n| n.parent)) else {
-                return Ok(false);
-            };
-            dir = parent;
+            fn put(&mut self, d: Frn, under: Option<bool>) {
+                self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(
+                    d,
+                    under,
+                    size_of::<(Frn, Option<bool>)>(),
+                );
+            }
         }
-        Ok(false)
+        let vol = self.volume();
+        let max = vol.limits().max_path_depth;
+        let answer = chain_under_extend(dir, max, &mut Kept(&self.extend), &mut |d| read_parent(vol, d))?;
+        Ok(answer == Some(Some(true)))
     }
 
     /// The reparse point of `e`.
@@ -299,7 +300,7 @@ impl NtfsFs {
         if wof {
             st.flags |= NodeFlags::COMPRESSED;
         }
-        if self.system(e)? {
+        if Self::reserved(e) {
             st.flags |= NodeFlags::SYSTEM;
         }
         if let Some(r) = r {
@@ -561,7 +562,7 @@ impl Namespace for NtfsFs {
 
     fn exclusion_ranges(&self, node: NodeId) -> Result<Vec<ByteRange>> {
         let e = self.node(node)?;
-        if e.is_dir() || self.system(&e)? {
+        if e.is_dir() || self.needed(&e)? {
             return Ok(Vec::new());
         }
         if e.has_problem() {
@@ -764,11 +765,12 @@ mod tests {
         let segs = fs.clone().open(fgrown, StreamId::MAIN).unwrap().segments().unwrap();
         assert!(matches!(segs.last().unwrap().kind, SegmentKind::Zero { physical: Some(_) }), "{segs:?}");
 
-        // Metafiles and the `$Extend` tree (its directories too): statable, SYSTEM, never
-        // excluded; a directory is not opened.
+        // Metafiles and the `$Extend` tree (its directories too): statable, never excluded;
+        // the reserved records SYSTEM; a directory is not opened.
         for p in ["/$MFT", "/$Bitmap", "/$Extend/$RmMetadata/$Repair", "/$Extend", "/$Extend/$RmMetadata"] {
             let n = at(&fs, p).unwrap().node;
-            assert!(ns::stat(&*fs, n).unwrap().flags.contains(NodeFlags::SYSTEM), "{p}");
+            let reserved = matches!(p, "/$MFT" | "/$Bitmap" | "/$Extend");
+            assert_eq!(ns::stat(&*fs, n).unwrap().flags.contains(NodeFlags::SYSTEM), reserved, "{p}");
             assert!(fs.exclusion_ranges(n).unwrap().is_empty(), "{p}");
         }
         for p in ["/$Extend", "/$Extend/$RmMetadata", "/dir"] {
@@ -791,6 +793,49 @@ mod tests {
         img[at as usize..at as usize + 4].copy_from_slice(b"BAAD");
         let bad = NtfsFs::open(Arc::new(fs_inspect_io::MemSource::new(img)), &DriverContext::default()).unwrap();
         assert_eq!(ns::stat(&bad, fsmall).unwrap_err().kind(), ErrorKind::Corrupt);
+    }
+
+    /// A stat reads no directory above the file: whether it is in the `$Extend` tree is told
+    /// where it is needed, excluding it, at a read of each directory above it met for the
+    /// first time, however large the tree: `$Extend\$Deleted` holds a directory for each
+    /// directory deleted while open, as many as were.
+    #[test]
+    fn files_the_extend_tree_holds_are_told_by_their_parents_when_excluded() {
+        use crate::synth::EXTEND;
+        use fs_inspect_io::test_util::CountingSource;
+        let mut v = SyntheticVolume::format(VolumeSpec { clusters: 32768, ..Default::default() });
+        let docs = v.create_dir(ROOT, "docs");
+        v.create_file(docs, "a.txt", 10_000, 1, Placement::FirstFit);
+        v.create_file(docs, "b.txt", 10_000, 2, Placement::FirstFit);
+        let deleted = v.create_dir(EXTEND, "$Deleted");
+        v.batch(|v| {
+            for i in 0..300 {
+                let d = v.create_dir(deleted, &format!("{i:016X}"));
+                if i == 299 {
+                    v.create_file(d, "open.bin", 10_000, 3, Placement::FirstFit);
+                }
+            }
+        });
+        let src = CountingSource::new(Arc::new(v.source()));
+        let fs = Arc::new(NtfsFs::open(src.clone(), &DriverContext::default()).unwrap());
+        let (a, b) = (at(&fs, "/docs/a.txt").unwrap().node, at(&fs, "/docs/b.txt").unwrap().node);
+        let held = at(&fs, "/$Extend/$Deleted/000000000000012B/open.bin").unwrap().node;
+
+        let before = src.stats();
+        assert!(!ns::stat(&*fs, a).unwrap().flags.contains(NodeFlags::SYSTEM));
+        let stat = src.stats().since(&before).reads;
+        // The file's record alone.
+        assert!(stat <= 1, "{stat}");
+        let before = src.stats();
+        assert!(!fs.exclusion_ranges(a).unwrap().is_empty());
+        let first = src.stats().since(&before).reads;
+        let before = src.stats();
+        assert!(!fs.exclusion_ranges(b).unwrap().is_empty());
+        let again = src.stats().since(&before).reads;
+        // The file's record, its directory's; then the other file's record alone.
+        assert!(first <= 2 && again <= 1, "{first} {again}");
+        assert!(!ns::stat(&*fs, held).unwrap().flags.contains(NodeFlags::SYSTEM));
+        assert!(fs.exclusion_ranges(held).unwrap().is_empty());
     }
 
     /// A lookup reads the index blocks down to the name and the found record's header, no

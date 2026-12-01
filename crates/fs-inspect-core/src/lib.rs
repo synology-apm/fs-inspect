@@ -78,8 +78,8 @@ pub use fs::{
 };
 pub use fs_inspect_io as io;
 pub use integrity::{
-    Checksums, Finding, FindingExt, FindingKind, FindingSink, FindingSite, FindingSiteKind, Integrity, Outcome, Role,
-    Site, StructureKind, VerifyScope,
+    ChecksumPolicy, Checksums, Finding, FindingExt, FindingKind, FindingSink, FindingSite, FindingSiteKind, Integrity,
+    Outcome, Relaxer, Role, Site, StructureKind, VerifyScope,
 };
 pub use limits::Limits;
 pub use map::{VolumeMap, VolumeMapExt};

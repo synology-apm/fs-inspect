@@ -88,7 +88,7 @@ fn files(img: &[u8]) -> Vec<FileState> {
     let (fs, sc) = open(&s).unwrap();
     let o = opts();
     let allocated = testing::allocation(&fs).unwrap();
-    let cx = ScanContext { source: &s, fs: &fs, hints: &o, allocated: &allocated, prev: None, offline: false };
+    let cx = ScanContext::new(&s, &fs, &o, &allocated);
     let mut v = Vec::new();
     sc.scan_files(&cx, &mut |f| {
         v.push(f);
@@ -156,7 +156,7 @@ fn leaves_of_an_index_node_are_read_together() {
         let (fs, sc) = open(&src)?;
         let o = opts();
         let allocated = testing::allocation(&fs)?;
-        let cx = ScanContext { source: &src, fs: &fs, hints: &o, allocated: &allocated, prev: None, offline: false };
+        let cx = ScanContext::new(&src, &fs, &o, &allocated);
         let mut v = Vec::new();
         sc.scan_files(&cx, &mut |f| {
             v.push(f);
@@ -405,7 +405,7 @@ proptest! {
         if let Ok((fs, sc)) = open(&s) {
             let o = opts();
             let allocated = testing::allocation(&fs).unwrap();
-            let cx = ScanContext { source: &s, fs: &fs, hints: &o, allocated: &allocated, prev: None, offline: false };
+            let cx = ScanContext::new(&s, &fs, &o, &allocated);
             let _ = sc.scan_files(&cx, &mut |_| {});
             let _ = sc.state();
         }

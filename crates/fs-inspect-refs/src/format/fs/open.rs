@@ -4,7 +4,7 @@
 use super::RefsFs;
 use super::tables::{Tables, load_tables};
 use crate::format::layout::{BootSector, CONTAINER_BYTES, Checkpoint, MIN_NODE_BYTES, SUPERBLOCK_LCN, Superblock};
-use crate::format::tree::PageReader;
+use crate::format::tree::{PageCache, PageReader};
 use fs_inspect_core::FsInfoExt;
 use fs_inspect_core::Scope;
 use fs_inspect_core::StructureKind;
@@ -13,6 +13,7 @@ use fs_inspect_core::{
     ByteRange, DiagCode, Diagnostics, DriverContext, Error, FsInfo, FsKind, Limits, Result, Role, Site,
 };
 use fs_inspect_io::DynSource;
+use std::sync::Arc;
 
 /// Cluster size, cluster count and volume bytes from the boot sector; versions other than
 /// 3.x, clusters other than 4 KiB or 64 KiB and containers other than 64 MiB are unsupported.
@@ -129,6 +130,7 @@ impl RefsFs {
             limits,
             diag,
             objects: std::sync::OnceLock::new(),
+            object_pages: Arc::new(PageCache::holding(RefsFs::OBJECT_PAGES_BYTES)),
             security: std::sync::OnceLock::new(),
             log: std::sync::OnceLock::new(),
             listed: Default::default(),

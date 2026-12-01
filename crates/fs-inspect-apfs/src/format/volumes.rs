@@ -2,9 +2,9 @@
 //! volume list): the container object map and every volume superblock.
 
 use crate::ApfsFs;
-use crate::format::btree::{Reader, Resolve};
+use crate::format::btree::{ObjectLog, Reader, Resolve};
 use crate::format::layout::NX_MAX_FILE_SYSTEMS;
-use crate::format::omap::{Omap, Virtual};
+use crate::format::omap::{ObjectMap, Virtual};
 use crate::format::records::{ApfsSuperblock, OBJECT_TYPE_FS};
 use fs_inspect_core::Scope;
 use fs_inspect_core::StructureKind;
@@ -41,25 +41,21 @@ pub enum Slot {
 #[cfg_attr(not(any(test, feature = "change")), allow(dead_code, reason = "read by change tracking (`track`)"))]
 pub struct Container {
     pub reader: Reader,
+    /// The container object map, as of the checkpoint.
+    pub omap: ObjectMap,
     pub uuid: [u8; 16],
     /// Transaction of the checkpoint in use.
     pub xid: u64,
     /// `nx_next_xid` of that checkpoint.
     pub next_xid: u64,
-    pub omap: std::sync::Arc<Omap>,
     pub slots: Vec<Slot>,
 }
 
 impl Container {
-    /// The object map and volume superblocks of the checkpoint `fs` uses, read with `fs`'s
-    /// source and limits.
-    pub fn open(fs: &ApfsFs) -> Result<Self> {
-        Self::open_logged(fs, crate::format::btree::ObjectLog::default())
-    }
-
-    /// [`Container::open`], logging the objects read (now and by later walks) to `log` while it
-    /// records.
-    pub fn open_logged(fs: &ApfsFs, log: crate::format::btree::ObjectLog) -> Result<Self> {
+    /// The volume superblocks of the checkpoint `fs` uses, read with `fs`'s source and limits,
+    /// found through the container object map searched for each; the reader logs the objects
+    /// read (now and later) to `log` while it records.
+    pub fn open(fs: &ApfsFs, log: ObjectLog) -> Result<Self> {
         let geo = fs.geometry();
         let reader = Reader {
             blocks: geo.reader(fs.source())?,
@@ -72,23 +68,30 @@ impl Container {
         };
         let sb = fs.superblock();
         let xid = sb.hdr.xid;
-        let omap = reader.omap(sb.omap_oid, xid, StructureKind::ApfsContainerObjectMap)?;
+        let omap = ObjectMap::open(&reader, sb.omap_oid, xid, StructureKind::ApfsContainerObjectMap)?;
         let res = Virtual { omap: &omap, block_size: reader.geo.block_size, seal: None };
         let n = (sb.max_file_systems as usize).clamp(1, NX_MAX_FILE_SYSTEMS);
-        let mut slots = Vec::new();
-        for (index, &oid) in sb.fs_oids.iter().enumerate().take(n) {
-            if oid == 0 {
-                continue;
+        // Resolved one at a time (the oids share the map's nodes), then each superblock read at
+        // once.
+        let placed: Vec<(usize, u64, Result<u64>)> = sb
+            .fs_oids
+            .iter()
+            .enumerate()
+            .take(n)
+            .filter(|&(_, &oid)| oid != 0)
+            .map(|(index, &oid)| (index, oid, res.resolve(oid)))
+            .collect();
+        let read = reader.each(&placed, |(index, oid, paddr)| -> Result<Volume> {
+            let (index, oid) = (*index, *oid);
+            let (h, b) = reader.read_obj(paddr.clone()?, oid, OBJECT_TYPE_FS, StructureKind::ApfsVolumeSuperblock)?;
+            let sb = ApfsSuperblock::parse(&b)?;
+            if h.xid > xid {
+                return Err(Error::corrupt(format!("volume superblock xid {} after checkpoint {xid}", h.xid)));
             }
-            let r = (|| -> Result<Volume> {
-                let paddr = res.resolve(oid)?;
-                let (h, b) = reader.read_obj(paddr, oid, OBJECT_TYPE_FS, StructureKind::ApfsVolumeSuperblock)?;
-                let sb = ApfsSuperblock::parse(&b)?;
-                if h.xid > xid {
-                    return Err(Error::corrupt(format!("volume superblock xid {} after checkpoint {xid}", h.xid)));
-                }
-                Ok(Volume { index, oid, xid: h.xid, sb })
-            })();
+            Ok(Volume { index, oid, xid: h.xid, sb })
+        });
+        let mut slots = Vec::new();
+        for (&(index, oid, _), r) in placed.iter().zip(read) {
             match r {
                 Ok(v) => slots.push(Slot::Ok(Box::new(v))),
                 Err(e) => {
@@ -100,6 +103,6 @@ impl Container {
             }
         }
         let (uuid, next_xid) = (sb.uuid, sb.next_xid);
-        Ok(Container { reader, uuid, xid, next_xid, omap, slots })
+        Ok(Container { reader, omap, uuid, xid, next_xid, slots })
     }
 }

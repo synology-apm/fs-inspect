@@ -12,6 +12,7 @@ use fs_inspect::{
     DiskSet, DiskSpec, ErrorKind, FsKind, LogicalIndex, MemberRole, OpenOptions, PartitionRole, Readability,
     VolumeIndex, VolumeLocation, VolumeMapOptions, VolumeTail,
 };
+use fs_inspect_io::test_util::{Gate, GateSource};
 use fs_inspect_testkit::disk::{self, DiskPart, GPT_LINUX_LVM};
 use fs_inspect_testkit::volmgr::{LvmLv, LvmPvDef, LvmSeg, LvmVg, write_lvm_pv};
 use fs_inspect_testkit::{Placement, ROOT, SyntheticVolume, VolumeSpec};
@@ -1609,4 +1610,48 @@ fn a_set_of_more_disks_than_it_holds_is_refused() {
     // As many as it holds: the set opens, every place without its disk.
     let s = DiskSet::open(&specs[1..], &OpenOptions::default(), None).unwrap();
     assert_eq!(s.disks().len(), fs_inspect::MAX_SET_DISKS);
+}
+
+/// The bytes of [`ntfs`]'s volume.
+fn ntfs_bytes() -> Vec<u8> {
+    let s = ntfs().source();
+    s.read_vec(0, s.size() as usize).unwrap()
+}
+
+/// A GPT disk of `parts`, and where they start.
+fn gpt_disk(parts: &[DiskPart<'_>]) -> (fs_inspect::DynSource, Vec<u64>) {
+    let d = disk::disk_image(disk::TableKind::Gpt, 512, parts);
+    (Arc::new(MemSource::new(d.image)), d.starts)
+}
+
+/// The disks of a set are listed at once: each one's table and partitions are a chain of reads
+/// of its own.
+#[test]
+fn the_disks_are_listed_at_once() {
+    let part = ntfs_bytes();
+    let gate = Gate::new(1);
+    let (a, b) = (gpt_disk(&[DiskPart::primary(&part)]).0, gpt_disk(&[DiskPart::primary(&part)]).0);
+    // The first disk's reads wait until one of the second's starts.
+    let a = GateSource::new(a.clone(), gate.clone()).hold(0..a.size());
+    let b = GateSource::new(b.clone(), gate.clone()).count(0..b.size());
+    let s = open_set(vec![DiskSpec::source(Arc::new(a)).raw(), DiskSpec::source(Arc::new(b)).raw()]);
+    gate.arm();
+    assert_eq!(s.volumes(None).unwrap().len(), 2);
+    assert!(gate.met(), "the disks were listed one at a time");
+}
+
+/// The partitions of a disk are probed at once: each probe reads the start of its own partition.
+#[test]
+fn the_partitions_of_a_disk_are_probed_at_once() {
+    let part = ntfs_bytes();
+    let (src, starts) = gpt_disk(&[DiskPart::primary(&part), DiskPart::primary(&part), DiskPart::primary(&part)]);
+    let at = |i: usize| starts[i]..starts[i] + part.len() as u64;
+    // The first partition's reads wait until one of the second's starts.
+    let gate = Gate::new(1);
+    let src = GateSource::new(src, gate.clone()).hold(at(0)).count(at(1));
+    let s = open_set(vec![DiskSpec::source(Arc::new(src)).raw()]);
+    gate.arm();
+    let vols = s.volumes(None).unwrap();
+    assert!(vols.iter().all(|v| v.fs_kind == Some(FsKind::Ntfs)), "{vols:?}");
+    assert!(gate.met(), "the partitions were probed one at a time");
 }

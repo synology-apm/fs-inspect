@@ -1008,6 +1008,8 @@ class _File:
     @property
     def size(self) -> int: ...
     @property
+    def queue_depth(self) -> int: ...
+    @property
     def stat(self) -> Stat: ...
     def read_at(self, offset: int, buf: Buffer, /, *, cancel: CancelToken | None = None) -> int: ...
     def extents(self, *, cancel: CancelToken | None = None) -> list[FileExtent]: ...
@@ -1412,6 +1414,7 @@ class OpenOptions:
         *,
         queue_depth: int | None = None,
         replay: bool | None = None,
+        checksums: Checksums | None = None,
         scratch_dir: str | os.PathLike[str] | None = None,
         max_replay_memory: int | None = None,
         io_stats: IoStats | None = None,
@@ -1423,6 +1426,11 @@ class OpenOptions:
         """The reads in flight at once per disk; ``None``: the default, 4 (0 is refused)."""
     @property
     def replay(self) -> bool: ...
+    @property
+    def checksums(self) -> Checksums:
+        """The checksums the readers sharing each volume's opened file system compute:
+        ``Checksums.TRUST`` (the default) for browsing and cataloguing; a read with the other
+        policy opens the volume's file system again for itself."""
     @property
     def scratch_dir(self) -> os.PathLike[str] | None: ...
     @property
@@ -1439,6 +1447,7 @@ class OpenOptions:
         *,
         queue_depth: int | None = ...,
         replay: bool = ...,
+        checksums: Checksums = ...,
         scratch_dir: str | os.PathLike[str] | None = ...,
         max_replay_memory: int = ...,
         io_stats: IoStats | None = ...,
@@ -2246,27 +2255,24 @@ class Guest:
 
 @final
 class CatalogRoot:
-    """A readable catalog volume's file system, opened with the catalog and outliving the set,
-    and the root it shows."""
+    """A catalog volume's file system opened to browse (``DiskSet.browse``), outliving the set,
+    and the root the catalog shows of it."""
     @property
     def fs(self) -> Fs: ...
     @property
-    def root(self) -> int: ...
-    @property
-    def node(self) -> NodeId: ...
+    def node(self) -> NodeId:
+        """The root's directory (its root: ``NodeId.root``)."""
 
 @disjoint_base
 class CatalogState:
-    """Whether a catalog volume reads: readable (its root), or why not."""
+    """Whether a catalog volume reads (``DiskSet.browse`` opens it), or why not."""
     @property
     def kind(self) -> CatalogStateKind: ...
     def __eq__(self, value: object, /) -> bool: ...
     def __hash__(self) -> int: ...
     @final
     class Readable(CatalogState):
-        __match_args__ = ("root", "readability")
-        @property
-        def root(self) -> CatalogRoot: ...
+        __match_args__ = ("readability",)
         @property
         def readability(self) -> Readability: ...
 
@@ -2312,13 +2318,16 @@ class CatalogVolume:
     def name(self) -> str: ...
     @property
     def id(self) -> str:
-        """Its identity, the same however the disks are given; ``DiskSet.find_volume`` takes
-        it. Not always a set volume's key: an APFS volume's is its container's with
-        ``-vol-{index}``."""
+        """Its identity, the same however the disks are given; ``DiskSet.browse`` opens the volume
+        it names, ``DiskSet.find_volume`` takes it too. Not always a set volume's key: an APFS
+        volume's is its container's with ``-vol-{index}``."""
     @property
     def fs_kind(self) -> FsKind | None: ...
     @property
     def label(self) -> str | None: ...
+    @property
+    def size(self) -> int | None:
+        """Bytes its file system spans (an APFS volume's: its container's), when it opened."""
     @property
     def mount(self) -> CatalogMount | None: ...
     @property
@@ -2527,8 +2536,20 @@ class DiskSet:
     ) -> DiskLayout: ...
     def guest(self, *, cancel: CancelToken | None = None) -> Guest: ...
     def catalog(self, *, cancel: CancelToken | None = None) -> Catalog:
-        """The volumes in groups, named as the guest systems know them, each readable one's file
-        system open. A source that fails raises; calling again reads again."""
+        """The volumes in groups, named as the guest systems know them. A source that fails
+        raises; calling again reads again."""
+    def browse(
+        self,
+        id: str,
+        options: BrowseOptions | None = None,
+        /,
+        *,
+        cancel: CancelToken | None = None,
+    ) -> CatalogRoot:
+        """The file system of the catalog volume ``id`` names, opened to browse (the one the
+        catalog opened), and the root the catalog shows. ``InvalidArgumentError`` for an id that
+        is not ``[a-z0-9-]``, ``NotFoundError`` for one no volume of the set has; a volume that
+        cannot be read raises the error of why."""
     @property
     def diagnostics(self) -> list[Diagnostic]: ...
     @property

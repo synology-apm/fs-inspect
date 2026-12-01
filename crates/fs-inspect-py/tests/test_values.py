@@ -42,6 +42,9 @@ def test_options_compare_hash_and_replace() -> None:
 
 def test_configs_compare_hash_and_replace() -> None:
     assert fi.OpenOptions(replay=False).replace(replay=True).replay
+    assert fi.OpenOptions().checksums is fi.Checksums.TRUST
+    verifying = fi.OpenOptions(checksums=fi.Checksums.VERIFY)
+    assert verifying.checksums is fi.Checksums.VERIFY and verifying != fi.OpenOptions()
 
 
 def test_values_with_variants_match_by_their_fields() -> None:

@@ -17,9 +17,16 @@ use crate::format::layout::{MSB_PLUS, PAGE_HEADER_LEN, PageHeader, PageRef};
 use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::{slice, u8_at, u16_at, u32_at};
 use fs_inspect_core::checksum::Verdict;
-use fs_inspect_core::memo::ReadLog;
+use fs_inspect_core::memo::{Lru, ReadLog};
 use fs_inspect_core::{Error, Integrity, Limits, Result, Role, Site};
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
+
+/// The order of two keys of a table; `None` when it cannot be told.
+pub type KeyOrder<'a> = dyn Fn(&[u8], &[u8]) -> Result<Option<Ordering>> + 'a;
+
+/// A page the walk reads ahead ([`TreeWalk::pages_after`]): its clusters, and its bytes when
+/// they were read already.
+type AheadPage = (Vec<u64>, Option<Vec<u8>>);
 
 /// Most bytes of pages read together, in reads of up to [`BATCH_BYTES`] in flight at once (the
 /// source's queue depth). Pages lie a page or two per read, so a 1 MiB call would leave a
@@ -27,7 +34,7 @@ use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
 /// reads, 49 s at 20 ms a read).
 const AHEAD_BYTES: u64 = 8 << 20;
 use fs_inspect_io::{BlockSource, DynSource};
-use std::collections::HashMap;
+use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// How a page reference's LCNs are addressed.
@@ -65,45 +72,76 @@ pub struct PageReader {
     role: Role,
     /// Where the pages read go while [`PageReader::record`] runs.
     seen: ReadLog<SeenPage>,
-    /// Pages kept while a [`batch`](PageReader::batch) runs (shared by the clones).
-    pages: Arc<Mutex<PageCache>>,
+    /// The batches running and the pages they keep (shared by the clones).
+    batches: Arc<Mutex<Batches>>,
+    /// Pages kept for as long as this reader and its clones are ([`with_pages`]).
+    ///
+    /// [`with_pages`]: PageReader::with_pages
+    pages: Option<Arc<PageCache>>,
 }
 
-/// Node pages that read and checked, by their physical LCNs, while a batch of lookups runs: at
-/// most [`PageCache::MAX`], those past it are read each time. Each use checks a page as a read
-/// does, but for its checksum when the reference gives the one it matched. Dropped when the
-/// last batch ends.
-#[derive(Debug, Default)]
-struct PageCache {
-    batches: usize,
-    /// Each with the checksum it matched (`None`: none checked).
-    pages: HashMap<Vec<u64>, Kept>,
-}
+/// Node pages that read and checked, by their physical LCNs: at most the bytes it was made to
+/// hold, least recently used out first, within the process's cache budget. Each use checks a
+/// page as a read does, but for its checksum when the reference gives the one it matched.
+#[derive(Debug)]
+pub struct PageCache(Mutex<Lru<Vec<u64>, Kept>>);
 
 /// A page kept: the checksum it matched (`None`: none checked) and its bytes.
 type Kept = (Option<u64>, Arc<[u8]>);
 
 impl PageCache {
-    /// Most pages held.
-    const MAX: usize = 512;
+    /// A cache of at most `bytes` of pages.
+    pub fn holding(bytes: usize) -> PageCache {
+        PageCache(Mutex::new(Lru::new(bytes)))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Lru<Vec<u64>, Kept>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self, physical: &[u64]) -> Option<Kept> {
+        self.lock().get(&physical.to_vec())
+    }
+
+    /// Keep the page read from `physical`, unless it is kept already.
+    fn put(&self, physical: &[u64], matched: Option<u64>, data: &[u8]) {
+        let key = physical.to_vec();
+        let mut c = self.lock();
+        if !c.contains(&key) {
+            c.insert(key, (matched, data.into()), data.len());
+        }
+    }
+}
+
+/// The batches of lookups running ([`PageReader::batch`]) and the pages they read, kept
+/// until the last one ends: at most [`Batches::PAGES`] pages.
+#[derive(Debug, Default)]
+struct Batches {
+    running: usize,
+    pages: Option<Arc<PageCache>>,
+}
+
+impl Batches {
+    /// Most pages kept while batches run.
+    const PAGES: usize = 512;
 }
 
 /// A batch of lookups running ([`PageReader::batch`]): the pages they read are kept until
 /// the last one is dropped.
 #[derive(Debug)]
-pub struct Batch(Arc<Mutex<PageCache>>);
+pub struct Batch(Arc<Mutex<Batches>>);
 
 impl Drop for Batch {
     fn drop(&mut self) {
-        let mut c = lock(&self.0);
-        c.batches -= 1;
-        if c.batches == 0 {
-            c.pages = HashMap::new();
+        let mut b = lock(&self.0);
+        b.running -= 1;
+        if b.running == 0 {
+            b.pages = None;
         }
     }
 }
 
-fn lock(c: &Mutex<PageCache>) -> MutexGuard<'_, PageCache> {
+fn lock(c: &Mutex<Batches>) -> MutexGuard<'_, Batches> {
     c.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -119,6 +157,7 @@ impl Clone for PageReader {
             integrity: self.integrity.clone(),
             role: self.role,
             seen: self.seen.clone(),
+            batches: self.batches.clone(),
             pages: self.pages.clone(),
         }
     }
@@ -150,7 +189,8 @@ impl PageReader {
             integrity,
             role: Role::Validate,
             seen: ReadLog::default(),
-            pages: Arc::default(),
+            batches: Arc::default(),
+            pages: None,
         }
     }
 
@@ -167,8 +207,23 @@ impl PageReader {
     /// Keep the node pages read (by this reader and its clones) until the batch returned is
     /// dropped: lookups of neighboring records share their path and leaves.
     pub fn batch(&self) -> Batch {
-        lock(&self.pages).batches += 1;
-        Batch(self.pages.clone())
+        let page_bytes = self.page_clusters * self.cluster as usize;
+        let mut b = lock(&self.batches);
+        b.running += 1;
+        b.pages.get_or_insert_with(|| Arc::new(PageCache::holding(Batches::PAGES * page_bytes)));
+        drop(b);
+        Batch(self.batches.clone())
+    }
+
+    /// The same reader, keeping the node pages it and its clones read in `pages`, batches
+    /// running or not.
+    pub fn with_pages(&self, pages: Arc<PageCache>) -> Self {
+        PageReader { pages: Some(pages), ..self.clone() }
+    }
+
+    /// Where the pages read are kept: the reader's own cache, else the running batches'.
+    fn cache(&self) -> Option<Arc<PageCache>> {
+        self.pages.clone().or_else(|| lock(&self.batches).pages.clone())
     }
 
     /// Run `f`, collecting every node page read meanwhile (by this reader and its clones) whose
@@ -257,13 +312,7 @@ impl PageReader {
     /// The page `r` points to (at `physical`) as a batch keeps it, checked: `None` when none is
     /// kept.
     fn kept(&self, r: &PageRef, physical: &[u64], table: u64, accept: &dyn Fn(u64) -> bool) -> Option<Result<Page>> {
-        let (crc, data) = {
-            let p = lock(&self.pages);
-            if p.batches == 0 {
-                return None;
-            }
-            p.pages.get(physical).cloned()?
-        };
+        let (crc, data) = self.cache()?.get(physical)?;
         Some(self.check_as(r, physical.to_vec(), data.to_vec(), crc, table, accept))
     }
 
@@ -381,11 +430,9 @@ impl PageReader {
         if let Some(crc) = r.crc() {
             self.seen.push_with(|| SeenPage { physical: physical.clone(), crc });
         }
-        let mut p = lock(&self.pages);
-        if p.batches > 0 && p.pages.len() < PageCache::MAX && !p.pages.contains_key(&physical) {
-            p.pages.insert(physical.clone(), (matched, data.as_slice().into()));
+        if let Some(c) = self.cache() {
+            c.put(&physical, matched, &data);
         }
-        drop(p);
         Ok(Page { data, physical })
     }
 }
@@ -571,9 +618,14 @@ impl TreeWalk {
         let budget = self.ramp.min(most);
         self.ramp = self.ramp.saturating_mul(2);
         let (pages, mut data): (Vec<Vec<u64>>, Vec<Option<Vec<u8>>>) =
-            self.pages_after(&first, idx, budget).into_iter().unzip();
+            self.pages_after(&first, idx, budget)?.into_iter().unzip();
         if pages.len() > 1 {
-            // The level-1 nodes among them were read already.
+            // The level-1 nodes among them were read already, the pages kept are not read again.
+            if let Some(c) = self.reader.cache() {
+                for (p, d) in pages.iter().zip(data.iter_mut()).filter(|(_, d)| d.is_none()) {
+                    *d = c.get(p).map(|(_, b)| b.to_vec());
+                }
+            }
             let items =
                 (0..pages.len()).filter(|&i| data[i].is_none()).map(|i| (pages[i][0] * c, page_bytes, i)).collect();
             read_runs::<_, Error>(&*self.reader.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
@@ -595,8 +647,8 @@ impl TreeWalk {
     /// the stack) on, up to `budget`, in walk order: `first`, the children after it, then each
     /// level-1 node after their parent (with its bytes: read here, together, to find its
     /// children) and its children. Each page in one run of clusters, and only as far as all
-    /// before it are known.
-    fn pages_after(&self, first: &[u64], idx: usize, budget: usize) -> Vec<(Vec<u64>, Option<Vec<u8>>)> {
+    /// before it are known. Fails only when cancelled.
+    fn pages_after(&self, first: &[u64], idx: usize, budget: usize) -> Result<Vec<AheadPage>> {
         let reader = &self.reader;
         let contiguous = |p: &[u64]| p.windows(2).all(|w| w[1] == w[0] + 1);
         let child = |node: &Node, j: usize| {
@@ -609,35 +661,32 @@ impl TreeWalk {
         // `read_leaf` runs with the parent on the stack.
         let parent = &self.stack[self.stack.len() - 1].0;
         if !contiguous(first) {
-            return pages;
+            return Ok(pages);
         }
         for j in idx + 1..parent.len() {
             if pages.len() >= budget {
-                return pages;
+                return Ok(pages);
             }
-            let Some((_, p)) = child(parent, j) else { return pages };
+            let Some((_, p)) = child(parent, j) else { return Ok(pages) };
             pages.push((p, None));
         }
         // The level-1 nodes after the parent, as many as their children (about as many as
         // the parent's each) fill the budget.
         let Some((grand, next)) = self.stack.len().checked_sub(2).and_then(|g| self.stack.get(g)) else {
-            return pages;
+            return Ok(pages);
         };
         let want = budget.saturating_sub(pages.len()).div_ceil(parent.len() + 1);
         let nodes: Vec<(PageRef, Vec<u64>)> = (*next..grand.len()).take(want).map_while(|j| child(grand, j)).collect();
         if nodes.is_empty() {
-            return pages;
+            return Ok(pages);
         }
         let c = u64::from(reader.cluster);
         let items = nodes.iter().enumerate().map(|(i, (_, p))| (p[0] * c, p.len() as u64 * c, i)).collect();
         let mut read: Vec<Option<Vec<u8>>> = vec![None; nodes.len()];
-        let done = read_runs::<_, Error>(&*reader.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
+        read_runs::<_, Error>(&*reader.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
             read[i] = b.map(<[u8]>::to_vec);
             Ok(())
-        });
-        if done.is_err() {
-            return pages;
-        }
+        })?;
         for ((r, p), data) in nodes.into_iter().zip(read) {
             // A node that does not read or check is read again (and its error given) when the
             // walk reaches it.
@@ -645,17 +694,17 @@ impl TreeWalk {
                 let page = reader.check(&r, p.clone(), d.clone(), self.table, &|t| t == self.table).ok()?;
                 Node::parse(page).ok().filter(|n| n.level == 1)
             });
-            let (Some(node), Some(data)) = (node, data) else { return pages };
+            let (Some(node), Some(data)) = (node, data) else { return Ok(pages) };
             pages.push((p, Some(data)));
             for j in 0..node.len() {
                 if pages.len() >= budget {
-                    return pages;
+                    return Ok(pages);
                 }
-                let Some((_, p)) = child(&node, j) else { return pages };
+                let Some((_, p)) = child(&node, j) else { return Ok(pages) };
                 pages.push((p, None));
             }
         }
-        pages
+        Ok(pages)
     }
 
     fn push(&mut self, r: &PageRef, parent_level: Option<u8>) -> Result<()> {
@@ -718,6 +767,79 @@ impl TreeWalk {
             let (child, level) = (PageRef::parse(node.value(at))?, node.level);
             self.push(&child, Some(level))?;
         }
+    }
+
+    /// Start the walk (not begun yet) at the first entry not below the key sought, found by a
+    /// descent: `order(a, b)` orders two keys of the table, `sought(k)` a key against the one
+    /// sought (`None`, either: it cannot be told). An inner node's empty key orders after
+    /// every key: its child goes on to the bound its parent gives. Keys out of order within a
+    /// node of the path, or outside the range its parent gives it, are damage (an error, where
+    /// `order` tells). `Ok(false)`: the order of the key sought against a key on the path
+    /// cannot be told; the walk is not to be used.
+    pub fn seek_key(
+        &mut self,
+        order: &KeyOrder<'_>,
+        sought: &dyn Fn(&[u8]) -> Result<Option<Ordering>>,
+    ) -> Result<bool> {
+        let table = self.table;
+        let bad = || Error::corrupt(format!("table {table:#x}: keys out of order"));
+        // The empty key, after every other.
+        let order = |a: &[u8], b: &[u8]| -> Result<Option<Ordering>> {
+            Ok(match (a.is_empty(), b.is_empty()) {
+                (true, true) => Some(Ordering::Equal),
+                (true, false) => Some(Ordering::Greater),
+                (false, true) => Some(Ordering::Less),
+                (false, false) => order(a, b)?,
+            })
+        };
+        let mut told = true;
+        // The keys the node descended into lies between (its parent's): low, high.
+        let (mut low, mut high): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+        self.seek(&mut |node| {
+            let keys: Vec<&[u8]> = (0..node.len()).map(|i| node.key(i)).collect();
+            for w in keys.windows(2) {
+                if order(w[0], w[1])? == Some(Ordering::Greater) {
+                    return Err(bad());
+                }
+            }
+            if let (Some(l), Some(first)) = (&low, keys.first())
+                && order(first, l)? == Some(Ordering::Less)
+            {
+                return Err(bad());
+            }
+            if let (Some(h), Some(last)) = (&high, keys.iter().rfind(|k| !k.is_empty()))
+                && order(last, h)? == Some(Ordering::Greater)
+            {
+                return Err(bad());
+            }
+            // A leaf: its first entry not below the key sought. An inner node (each child keyed
+            // by its last key): the first child whose key is not below it.
+            let mut at = keys.len();
+            for (i, k) in keys.iter().enumerate() {
+                let o = if k.is_empty() { Some(Ordering::Greater) } else { sought(k)? };
+                match o {
+                    Some(Ordering::Less) => {}
+                    Some(_) => {
+                        at = i;
+                        break;
+                    }
+                    None => {
+                        told = false;
+                        return Ok(keys.len());
+                    }
+                }
+            }
+            if node.level > 0 && at < keys.len() {
+                if at > 0 {
+                    low = Some(keys[at - 1].to_vec());
+                }
+                if !keys[at].is_empty() {
+                    high = Some(keys[at].to_vec());
+                }
+            }
+            Ok(at)
+        })?;
+        Ok(told)
     }
 
     /// The node the next entry comes from and its index, or `None` at the end. Physical LCNs

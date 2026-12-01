@@ -3,7 +3,7 @@
 What fs-inspect promises to keep across versions, for callers of the Rust crate, the C API and
 the Python package, and the rules a contributor follows when changing them: which items are
 stable, how each interface may change, and how the generated files (`fs_inspect.h`, `api/`,
-the Python binding's modules) are kept current.
+the Python binding's modules, the [license files](#license-files)) are kept current.
 
 ## Versions
 
@@ -69,7 +69,7 @@ used more precise (smaller), never turn a block that must be used into unused.
   names by node alone, comes from `DirEntry::unnamed`. The structs a caller builds keep their
   fields open: the identities (`NodeId`, `EntryId`, `RootId`), the index newtypes,
   `Timestamp`, the trackers' contract (`FileState`, `Identity`,
-  `DriverExtra`, `PrevFile`, `PrevState`, `ScanContext`) and `SnapshotHints` with its
+  `DriverExtra`, `PrevFile`, `PrevState`) and `SnapshotHints` with its
   `UsnPosition`. `lint` checks the rule on `api/fs-inspect.txt`: a struct with a public field
   is `#[non_exhaustive]` or on the list of these in `crates/xtask/src/api_rules.rs`, an enum is
   `#[non_exhaustive]` or one of the exhaustive ones above.
@@ -197,3 +197,21 @@ pending. That checks names; `cargo xtask parity-run` (part of `test`) checks res
 (a set's volumes and layout, a map, a walk, a file read, a verification, a tar export) run on
 the same image through the Rust API, the C API and the Python binding must print byte-identical
 text.
+
+## License files
+
+What the releases ship besides fs-inspect's own `LICENSE`:
+
+- `THIRD-PARTY-NOTICES.txt` names every third-party crate the CLI, the C library and the Python
+  binding link on any release target, with its license expression, followed by the text of each
+  license as the crates ship it. cargo-about makes it (`about.toml`, which accepts the licenses
+  `deny.toml` allows); it names crates without versions, so only a new crate or a changed
+  license text makes it stale.
+- `crates/fs-inspect-py/LICENSE` and `crates/fs-inspect-py/THIRD-PARTY-NOTICES.txt` are copies
+  of the root's files: the Python package's `license-files` takes only paths inside its
+  directory, and its wheel and sdist ship both.
+
+`cargo xtask gen notices` writes all three. The release commit, which sets the version,
+regenerates them, so the release archives and the Python package ship current notices; between
+releases, `main`'s copy may lag a new dependency. `lint` and `test-fast` fail when a copy differs
+from its original. `cargo xtask dist` puts `LICENSE` and the notices in each release archive.

@@ -20,8 +20,13 @@ catalog, a caller's source and async callers. The map of one volume is in [map.m
   `zfs-<pool GUID>`, else made from the disk and offset), unique in the set. On a cloned disk the
   later copy's key gets `-dup<k>`, `k` from 2. The full form is in the docs of
   `VolumeEntry::key`.
-- **Opening a volume**: `open_volume(index)` opens a listed volume; `open_volume_at(disk,
-  offset, length)` opens any range of a device.
+- **Opening a volume**: `open_volume(index)` opens a listed volume once per set and keeps it
+  for the set's life, like the layout and the guest systems: the guest search, the catalog,
+  `browse` and the maps share that `Volume`, and the readers of the set's checksum policy its
+  file system ([verify.md](verify.md)). A volume's damage (a `Scope::Unit` error) is kept
+  too; a failing source or a cancel is tried again. A set reads its disks as they are when it
+  first reads them: to read them as they are later (after a freeze), open the disks again.
+  `open_volume_at(disk, offset, length)` opens any range of a device, not kept.
 - **Probing**: each driver's probe looks at the first 128 KiB of the volume and reports its
   confidence. The highest wins; on a tie, the driver earlier in the registry
   (`fs_inspect::unstable::driver::drivers`) wins.
@@ -160,7 +165,10 @@ and UUID formats. The rules are in the module docs of `crates/fs-inspect/src/gue
 
 `DiskSet::catalog()` (module `catalog`) builds on it: every volume named as its guest shows
 it (`Local Disk (C:)`, `fedora (/)`, `Macintosh HD`) and grouped by disk and container. The
-naming rules are in the module docs of `crates/fs-inspect/src/catalog/mod.rs`.
+naming rules are in the module docs of `crates/fs-inspect/src/catalog/mod.rs`. A catalog is
+data: it opens each file system to say what it is and whether it reads, and
+`DiskSet::browse(id)` hands out the one a volume's id names, the one the catalog opened
+([Opening a volume](#disks-volumes-and-probing)).
 
 ## A caller's source
 

@@ -275,16 +275,24 @@ fn a_bad_leaf_is_a_warning() {
     assert!(m.warnings.iter().any(|w| w.contains("apfs_fs_tree")), "{:?}", m.warnings);
 }
 
-/// An object map asked for again comes from the cache, and its objects are logged again.
+/// An object map read again comes from the container's cache, and its objects are logged
+/// again.
 #[test]
 fn object_map_from_the_cache_is_logged() {
     let fs = open_fs(full());
     let log = ObjectLog::default();
-    let c = Container::open_logged(&fs, log.clone()).unwrap();
-    let read =
-        |c: &Container| log.record(|| c.reader.omap(VOL_OMAP, c.xid, StructureKind::ApfsVolumeObjectMap).unwrap()).1;
+    let c = Container::open(&fs, log.clone()).unwrap();
+    let read = |c: &Container| {
+        log.record(|| {
+            let omap = ObjectMap::open(&c.reader, VOL_OMAP, c.xid, StructureKind::ApfsVolumeObjectMap).unwrap();
+            omap.for_each_mapping(&mut |_, _, _| Ok(())).unwrap();
+        })
+        .1
+    };
     let first = read(&c);
-    assert_eq!(first.len(), 2, "{first:?}");
+    let mut blocks: Vec<u64> = first.iter().map(|o| o.paddr).collect();
+    blocks.dedup();
+    assert_eq!(blocks.len(), 2, "the map and its one node: {first:?}");
     assert_eq!(read(&c), first);
 }
 

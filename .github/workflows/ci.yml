@@ -4,8 +4,10 @@
 # they match):
 # - `lint` (`cargo xtask test --job lint`): rustfmt, clippy (all features), rustdoc, the
 #   generated files (the C header and its conventions, the Python binding's generated modules,
-#   the public API listing, the parity manifest), the Rust API's rules, the dependency rule and
-#   the parity of the bindings, then clippy with the other feature sets and the nightly lint.
+#   the public API listing, the parity manifest, the Python package's copies of the license
+#   files), the Rust API's rules, the dependency rule and the parity of the bindings, then clippy
+#   with the other feature sets and the nightly lint. The third-party notices are not checked:
+#   the release commit regenerates them (docs/api-stability.md).
 # - `tests` (`cargo xtask test --job tests`): on Linux, macOS and Windows: clippy for that
 #   platform, every test (nextest profile `ci`) under branch coverage with the gate (each OS
 #   measures and gates the code it compiles), the doc tests, the C header and the C programs,

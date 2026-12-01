@@ -123,7 +123,7 @@ pub mod csum {
 }
 
 /// A page reference: where a page is and its checksum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageRef {
     pub lcns: [u64; 4],
     pub csum_type: u8,

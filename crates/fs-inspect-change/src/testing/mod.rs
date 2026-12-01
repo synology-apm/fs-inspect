@@ -91,14 +91,7 @@ pub fn scan(
         None => Continuity::Ok,
     };
     let usable = prev.filter(|_| continuity == Continuity::Ok);
-    let cx = ScanContext {
-        source,
-        fs,
-        hints,
-        allocated: &allocated,
-        prev: usable.map(|p| p as &dyn Baseline),
-        offline: offline && usable.is_some(),
-    };
+    let cx = ScanContext::new(source, fs, hints, &allocated).with_prev(usable.map(|p| p as &dyn Baseline), offline);
     let mut files = Vec::new();
     let extra = session.scan_files(&cx, &mut |f| files.push(f))?;
     let state = session.state()?;

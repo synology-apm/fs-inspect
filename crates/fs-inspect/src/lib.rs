@@ -175,7 +175,8 @@ pub mod unstable {
         /// relative to the container, `container_offset` set to the volume's offset.
         /// [`ErrorKind::InvalidArgument`](crate::ErrorKind) when `v` is not APFS.
         pub fn metadata(v: &Volume, opts: &MetaOptions, cancel: Option<&crate::CancelToken>) -> Result<MetaList> {
-            let any: &dyn std::any::Any = &**v.on_disk();
+            let on_disk = v.on_disk()?;
+            let any: &dyn std::any::Any = &*on_disk;
             let fs = any
                 .downcast_ref::<fs_inspect_apfs::ApfsFs>()
                 .ok_or_else(|| Error::invalid_argument(format!("not an APFS container: {:?}", v.info().fs.kind)))?;
@@ -202,6 +203,17 @@ pub mod unstable {
             fs: std::sync::Arc<dyn Filesystem>,
         ) -> Option<fs_inspect_change::Result<Box<dyn crate::change::FsScanner>>> {
             crate::change::driver_tracker(fs)
+        }
+
+        /// What a scan of a file system opened through this layer reads: `fs` over its
+        /// volume's bytes `source`. A [`Volume`](crate::Volume)'s is
+        /// [`change::scan_volume`](crate::change::scan_volume).
+        #[cfg(feature = "change")]
+        pub fn scan_volume(
+            source: fs_inspect_io::DynSource,
+            fs: std::sync::Arc<dyn Filesystem>,
+        ) -> crate::change::ScanVolume {
+            crate::change::ScanVolume::of(source, fs)
         }
     }
 

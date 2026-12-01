@@ -442,11 +442,48 @@ crate::with_setters! { VerifyScope {
     data / with_data: bool,
 } }
 
+/// The checksum policy an opened volume reads with, shared by everything that reads it (each
+/// clone of its [`Integrity`]). Drivers only read it. Cheap to clone; clones share it.
+#[derive(Debug, Clone, Default)]
+pub struct ChecksumPolicy(Arc<std::sync::atomic::AtomicBool>);
+
+impl ChecksumPolicy {
+    /// `policy`, for good.
+    pub fn new(policy: Checksums) -> ChecksumPolicy {
+        ChecksumPolicy(Arc::new(std::sync::atomic::AtomicBool::new(policy == Checksums::Trust)))
+    }
+
+    /// [`Checksums::Verify`] until the [`Relaxer`] relaxes it, then [`Checksums::Trust`]: for a
+    /// volume whose open, state and replay are read verifying and whose readers then trust.
+    pub fn relaxable() -> (ChecksumPolicy, Relaxer) {
+        let policy = ChecksumPolicy::new(Checksums::Verify);
+        let relaxer = Relaxer(policy.0.clone());
+        (policy, relaxer)
+    }
+
+    /// The policy now.
+    pub fn get(&self) -> Checksums {
+        if self.0.load(Ordering::Acquire) { Checksums::Trust } else { Checksums::Verify }
+    }
+}
+
+/// What relaxes a [`ChecksumPolicy::relaxable`] policy: kept by whoever opened the volume,
+/// never given to its driver.
+#[derive(Debug)]
+pub struct Relaxer(Arc<std::sync::atomic::AtomicBool>);
+
+impl Relaxer {
+    /// From now on, [`Checksums::Trust`]; it never tightens again.
+    pub fn relax(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// The checks of an opened volume: its policy, where it reports, and (verifying) where its
-/// findings go. Cheap to clone.
+/// findings go. Cheap to clone; clones share the policy.
 #[derive(Clone, Default)]
 pub struct Integrity {
-    policy: Checksums,
+    policy: ChecksumPolicy,
     diag: Diagnostics,
     /// The checksum types already reported unverified: one bit per algorithm number. Numbers
     /// 63 and up share the last bit.
@@ -459,25 +496,31 @@ pub struct Integrity {
 
 impl fmt::Debug for Integrity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Integrity").field("policy", &self.policy).field("verifying", &self.sink.is_some()).finish()
+        f.debug_struct("Integrity").field("policy", &self.policy()).field("verifying", &self.sink.is_some()).finish()
     }
 }
 
 impl Integrity {
     pub fn new(policy: Checksums, diag: Diagnostics) -> Integrity {
-        Integrity { policy, diag, unchecked: Arc::default(), sink: None, damaged: Arc::default() }
+        Self::sharing(&ChecksumPolicy::new(policy), diag)
+    }
+
+    /// Checks reading with `policy`, which its opener may relax later
+    /// ([`ChecksumPolicy::relaxable`]).
+    pub fn sharing(policy: &ChecksumPolicy, diag: Diagnostics) -> Integrity {
+        Integrity { policy: policy.clone(), diag, unchecked: Arc::default(), sink: None, damaged: Arc::default() }
     }
 
     /// The same, verifying: every checksum computed, every copy checked, mismatches handed to
-    /// `sink`.
+    /// `sink`. Its policy is its own, never relaxed.
     pub fn verifying(mut self, sink: Arc<dyn FindingSink>) -> Integrity {
-        self.policy = Checksums::Verify;
+        self.policy = ChecksumPolicy::new(Checksums::Verify);
         self.sink = Some(sink);
         self
     }
 
     pub fn policy(&self) -> Checksums {
-        self.policy
+        self.policy.get()
     }
 
     /// Where the volume's diagnostics go (a copy used instead of a damaged one, say).
@@ -493,7 +536,7 @@ impl Integrity {
 
     /// Whether checks of `role` are skipped.
     pub fn skips(&self, role: Role) -> bool {
-        role == Role::Validate && self.policy == Checksums::Trust && self.sink.is_none()
+        role == Role::Validate && self.sink.is_none() && self.policy() == Checksums::Trust
     }
 
     /// Check the structure at `site`: `f` computes its checksum and gives the verdict.

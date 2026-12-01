@@ -164,14 +164,47 @@ impl NtfsVolume {
         }
     }
 
-    /// Merged entry for base record `n`. `None` for free, empty, bad or extension records.
+    /// Merged entry for base record `n`, the extension records its attribute list names read
+    /// together in disk order. `None` for free, empty, bad or extension records.
     pub fn entry(&self, n: u64) -> Result<Option<FileEntry>> {
         let RecordParse::Ok(rec) = self.read_parsed(n)? else { return Ok(None) };
         if !rec.header.in_use() || rec.header.is_extension() {
             return Ok(None);
         }
         let al = self.attr_list_data(&rec)?;
-        self.merge(&rec, al, &mut |x| self.fetch_extension(x))
+        let exts = self.read_extensions(self.attr_list_targets(&rec, al.as_ref()))?;
+        self.merge(&rec, al, &mut |x| self.read_extension(&exts, x))
+    }
+
+    /// Extension record `x`: as [`Self::read_extensions`] read it into `exts`, or else alone.
+    fn read_extension(&self, exts: &HashMap<u64, Option<ParsedRecord>>, x: u64) -> Result<Option<ParsedRecord>> {
+        match exts.get(&x) {
+            Some(r) => Ok(r.clone()),
+            None => self.fetch_extension(x),
+        }
+    }
+
+    /// Extension records `wanted` (sorted or not, repeats allowed), read together in disk
+    /// order ([`batch::read_runs`]), each parsed: `None` for one that does not parse. A record
+    /// not read so is left out, for [`Self::read_extension`] to read alone.
+    fn read_extensions(&self, mut wanted: Vec<u64>) -> Result<HashMap<u64, Option<ParsedRecord>>> {
+        let rs = u64::from(self.mft.record_size);
+        wanted.sort_unstable();
+        wanted.dedup();
+        let items = wanted.into_iter().filter_map(|n| Some((self.record_at(n)?, rs, n))).collect();
+        let mut exts = HashMap::new();
+        batch::read_runs::<_, Error>(&*self.source, batch::plan(items, BATCH_BYTES, GAP_BYTES), &mut |n, b| {
+            if let Some(b) = b {
+                let mut buf = self.cleared(n, b);
+                let rec = match parse_record(n, &mut buf, self.geometry.cluster_count, &self.limits) {
+                    RecordParse::Ok(r) => Some(r),
+                    _ => None,
+                };
+                exts.insert(n, rec);
+            }
+            Ok(())
+        })?;
+        Ok(exts)
     }
 
     /// The entries of records `records`, as [`Self::entry`] builds each: the records read
@@ -211,28 +244,9 @@ impl NtfsVolume {
             }
             Ok(())
         })?;
-        let mut wanted: Vec<u64> = pending.iter().flat_map(|p| p.3.iter().copied()).collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-        let items = wanted.into_iter().filter_map(|n| Some((self.record_at(n)?, rs, n))).collect();
-        let mut exts: HashMap<u64, Option<ParsedRecord>> = HashMap::new();
-        batch::read_runs::<_, Error>(&*self.source, batch::plan(items, BATCH_BYTES, GAP_BYTES), &mut |n, b| {
-            if let Some(b) = b {
-                let mut buf = self.cleared(n, b);
-                let rec = match parse_record(n, &mut buf, self.geometry.cluster_count, &self.limits) {
-                    RecordParse::Ok(r) => Some(r),
-                    _ => None,
-                };
-                exts.insert(n, rec);
-            }
-            Ok(())
-        })?;
+        let exts = self.read_extensions(pending.iter().flat_map(|p| p.3.iter().copied()).collect())?;
         for (i, rec, al, _) in pending {
-            let e = self.merge(&rec, al, &mut |x| match exts.get(&x) {
-                Some(r) => Ok(r.clone()),
-                None => self.fetch_extension(x),
-            });
-            out[i] = Some(kept(e)?);
+            out[i] = Some(kept(self.merge(&rec, al, &mut |x| self.read_extension(&exts, x)))?);
         }
         records
             .iter()
@@ -608,6 +622,51 @@ mod tests {
                 _ => assert_eq!(reads, 0),
             }
         }
+    }
+
+    /// A file's extension records apart in `$MFT` are read at once: the read of the first one
+    /// waits until a read of another has started. The entry is the same as read record by
+    /// record.
+    #[test]
+    fn an_entry_reads_its_extension_records_at_once() {
+        use crate::synth::{Placement, SyntheticVolume, VolumeSpec};
+        use fs_inspect_io::test_util::{Gate, GateSource};
+        let mut synth = SyntheticVolume::format(VolumeSpec { clusters: 16384, ..Default::default() });
+        let files: Vec<u64> = synth.batch(|synth| {
+            (0..1000)
+                .map(|i| synth.create_file(system_records::ROOT, &format!("f{i}"), 0, i, Placement::FirstFit))
+                .collect()
+        });
+        // Freed records far apart take the file's first extension records, the end of $MFT
+        // the rest.
+        synth.batch(|synth| {
+            for &f in [files[200], files[600]].iter() {
+                synth.delete(f);
+            }
+        });
+        let f = files[0];
+        for j in 0..24 {
+            synth.add_ads(f, &format!("s{j}"), 300, j);
+        }
+        let clean = NtfsVolume::open(std::sync::Arc::new(synth.source())).unwrap();
+        let rs = u64::from(clean.mft.record_size);
+        let at = |n: u64| clean.mft.map_bytes(n * rs, rs).unwrap()[0].offset;
+        let exts: Vec<u64> = (system_records::FIRST_USER..clean.record_count())
+            .filter(|&n| {
+                matches!(clean.read_parsed(n), Ok(RecordParse::Ok(r))
+                    if r.header.in_use() && r.header.is_extension() && r.header.base_record.record == f)
+            })
+            .collect();
+        let (first, last) = (at(exts[0]), at(*exts.last().unwrap()));
+        assert!(last - first > GAP_BYTES, "extension records {exts:?} lie apart");
+        let gate = Gate::new(1);
+        let src = GateSource::new(std::sync::Arc::new(synth.source()), gate.clone())
+            .hold(first..first + rs)
+            .count(first + rs..last + rs);
+        let vol = NtfsVolume::open(std::sync::Arc::new(src)).unwrap();
+        gate.arm();
+        assert_eq!(vol.entry(f).unwrap(), clean.entry(f).unwrap());
+        assert!(gate.met(), "the extension records were read one after another");
     }
 
     /// An extension record that cannot be read (damage) is left out of its file's entry, which

@@ -16,6 +16,7 @@ use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::{bytes_at, u32_at, u64_at};
 use fs_inspect_core::checksum::{crc32, field_crc_ok};
 use fs_inspect_core::{Confidence, DiagCode, Diagnostic, FsKind, Integrity, Result, guid};
+use fs_inspect_io::batch::Prefetched;
 use fs_inspect_io::{BlockSource, ByteRange};
 use std::collections::HashSet;
 
@@ -142,6 +143,34 @@ fn mbr_id(s0: &[u8]) -> Option<DiskId> {
     (sig != 0).then_some(DiskId::Mbr(sig))
 }
 
+/// The bytes at the end of a disk read with its first sector, where a backup GPT header is.
+const TAIL: u64 = 4096;
+
+/// The disk's first sector (`None`: a disk under 512 bytes) and its last [`TAIL`] bytes, read
+/// together: the backup GPT header the table checks is a round trip of its own on a remote
+/// disk otherwise.
+fn head(disk: &dyn BlockSource) -> Result<Option<(Vec<u8>, Prefetched)>> {
+    let size = disk.size();
+    if size < 512 {
+        return Ok(None);
+    }
+    let end = size.saturating_sub(TAIL);
+    let ahead = Prefetched::read(disk, [ByteRange::new(0, 512), ByteRange::from_bounds(end, size)])?;
+    let s0 = match ahead.get(0, 512) {
+        Some(s0) => s0.to_vec(),
+        None => disk.read_vec(0, 512)?,
+    };
+    Ok(Some((s0, ahead)))
+}
+
+/// `len` bytes at `at` (`None`: past the end of the disk), from `ahead` when it holds them.
+fn read_ahead(disk: &dyn BlockSource, ahead: &Prefetched, at: u64, len: u64) -> Result<Option<Vec<u8>>> {
+    match ahead.get(at, len) {
+        Some(b) => Ok(Some(b.to_vec())),
+        None => read_at(disk, at, len),
+    }
+}
+
 fn read_at(disk: &dyn BlockSource, at: u64, len: u64) -> Result<Option<Vec<u8>>> {
     if at.checked_add(len).is_none_or(|end| end > disk.size()) {
         return Ok(None);
@@ -152,11 +181,12 @@ fn read_at(disk: &dyn BlockSource, at: u64, len: u64) -> Result<Option<Vec<u8>>>
 }
 
 /// Recognizes the file system in the byte range `(start, len)` of a disk.
-pub type Probe<'a> = dyn Fn(&dyn BlockSource, u64, u64) -> Result<Option<(FsKind, Confidence)>> + 'a;
+pub type Probe<'a> = dyn Fn(&dyn BlockSource, u64, u64) -> Result<Option<(FsKind, Confidence)>> + Sync + 'a;
 
 /// Read the partition table of `disk`. `sector_hint` is the disk's logical sector size when
 /// the container knows it (VHDX); otherwise 512 and 4096 are tried. `probe` is asked about
-/// every partition, and about the whole disk to recognize a bare volume.
+/// every partition (up to the disk's queue depth of them at once, from helper threads), and
+/// about the whole disk to recognize a bare volume.
 pub fn scan(disk: &dyn BlockSource, sector_hint: Option<u32>, probe: &Probe<'_>) -> Result<Table> {
     let sizes = sector_sizes(sector_hint);
     // Damage met on the way (a broken GPT header, ...) comes first, then the table's own.
@@ -167,10 +197,17 @@ pub fn scan(disk: &dyn BlockSource, sector_hint: Option<u32>, probe: &Probe<'_>)
     Ok(t)
 }
 
-/// `t` with every partition probed.
+/// `t` with every partition probed, the probes at once: each reads the start of its own
+/// partition, a round trip of its own on a remote disk.
 fn probed(disk: &dyn BlockSource, mut t: Table, probe: &Probe<'_>) -> Result<Table> {
-    for p in &mut t.partitions {
-        p.fs = probe(disk, p.offset, p.length)?.map(|(kind, _)| kind);
+    let found = fs_inspect_io::ahead::try_map(
+        fs_inspect_io::queue_depth_of(disk),
+        fs_inspect_io::ahead::HelperReads::Serial,
+        &t.partitions,
+        &|p: &Partition| probe(disk, p.offset, p.length),
+    )?;
+    for (p, f) in t.partitions.iter_mut().zip(found) {
+        p.fs = f.map(|(kind, _)| kind);
     }
     Ok(t)
 }
@@ -193,7 +230,7 @@ fn scan_table(
     probe: &Probe<'_>,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<Table> {
-    let Some(s0) = read_at(disk, 0, 512)? else {
+    let Some((s0, ahead)) = head(disk)? else {
         return Ok(Table {
             scheme: PartitionScheme::None,
             sector_size: 512,
@@ -210,7 +247,7 @@ fn scan_table(
     let mbr_signed = mbr_signed(&s0);
     let protective = protective(&s0);
     for &ss in sizes {
-        if let Some(t) = gpt(disk, ss, 1, warnings)? {
+        if let Some(t) = gpt(disk, ss, 1, &ahead, warnings)? {
             return probed(disk, t, probe);
         }
     }
@@ -219,7 +256,7 @@ fn scan_table(
         for &ss in sizes {
             let last = disk.size() / ss;
             if last >= 2
-                && let Some(t) = gpt(disk, ss, last - 1, warnings)?
+                && let Some(t) = gpt(disk, ss, last - 1, &ahead, warnings)?
             {
                 warnings.push(Diagnostic::warning(
                     DiagCode::BackupUsed,
@@ -381,8 +418,14 @@ fn header_damage(h: &[u8], ss: u64, lba: u64) -> Result<Option<&'static str>> {
 }
 
 /// The GPT whose header is at `lba` (sector size `ss`), if valid.
-fn gpt(disk: &dyn BlockSource, ss: u64, lba: u64, warnings: &mut Vec<Diagnostic>) -> Result<Option<Table>> {
-    let Some(h) = read_at(disk, lba * ss, ss)? else { return Ok(None) };
+fn gpt(
+    disk: &dyn BlockSource,
+    ss: u64,
+    lba: u64,
+    ahead: &Prefetched,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<Option<Table>> {
+    let Some(h) = read_ahead(disk, ahead, lba * ss, ss)? else { return Ok(None) };
     if &h[0..8] != b"EFI PART" {
         return Ok(None);
     }
@@ -447,7 +490,7 @@ fn gpt(disk: &dyn BlockSource, ss: u64, lba: u64, warnings: &mut Vec<Diagnostic>
     if other != lba && other < sectors {
         structures.push(ByteRange::new(other * ss, ss));
         // Only for the structure ranges: an unreadable copy falls back to the usual place.
-        let other_array = read_at(disk, other * ss, ss)
+        let other_array = read_ahead(disk, ahead, other * ss, ss)
             .ok()
             .flatten()
             .filter(|o| &o[0..8] == b"EFI PART")

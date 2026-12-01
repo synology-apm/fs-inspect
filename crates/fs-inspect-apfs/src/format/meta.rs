@@ -27,10 +27,10 @@
 use crate::format::btree::{MetaObj, ObjectLog, Physical, Reader, Resolve, walk};
 use crate::format::fs::ApfsFs;
 use crate::format::layout::XP_TREE_FLAG;
-use crate::format::omap::{Virtual, seal_of};
+use crate::format::omap::{ObjectMap, Virtual, seal_of};
 use crate::format::records::{
     APFS_TYPE_SNAP_METADATA, OBJ_PHYSICAL, OBJ_STORAGETYPE_MASK, OBJECT_TYPE_BLOCKREFTREE, OBJECT_TYPE_FEXT_TREE,
-    OBJECT_TYPE_FS, OBJECT_TYPE_FSTREE, OBJECT_TYPE_OMAP_SNAPSHOT, OBJECT_TYPE_SNAPMETATREE, j_key,
+    OBJECT_TYPE_FS, OBJECT_TYPE_FSTREE, OBJECT_TYPE_OMAP_SNAPSHOT, OBJECT_TYPE_SNAPMETATREE, OMAP_VAL_DELETED, j_key,
 };
 use crate::format::volumes::{Container, Slot, Volume};
 use fs_inspect_core::Scope;
@@ -263,7 +263,12 @@ pub fn metadata(fs: &ApfsFs, opts: &MetaOptions) -> Result<MetaList> {
 
     // The container object map and the volume superblocks.
     let log = ObjectLog::default();
-    let (c, objects) = log.record(|| Container::open_logged(fs, log.clone()));
+    let (c, objects) = log.record(|| -> Result<Container> {
+        let c = Container::open(fs, log.clone())?;
+        // Every block of the map, not only those the volumes' lookups read.
+        c.omap.for_each_mapping(&mut |_, _, _| Ok(()))?;
+        Ok(c)
+    });
     let c = c?;
     for o in objects {
         let class = if o.kind == OBJECT_TYPE_FS { MetaClass::VolumeSuperblock } else { MetaClass::ContainerOmap };
@@ -310,8 +315,18 @@ fn tree(objects: Vec<MetaObj>, blocks: &mut Blocks, index: MetaClass, leaf: Meta
 fn volume(r: &Reader, xid: u64, v: &Volume, opts: &MetaOptions, log: &ObjectLog, blocks: &mut Blocks) -> Result<()> {
     let mut warn = Vec::new();
     // The object map (and its snapshot tree).
-    let (omap, objects) = log.record(|| -> Result<_> {
-        let omap = r.omap(v.sb.omap_oid, xid, StructureKind::ApfsVolumeObjectMap)?;
+    let (read, objects) = log.record(|| -> Result<_> {
+        let omap = ObjectMap::open(r, v.sb.omap_oid, xid, StructureKind::ApfsVolumeObjectMap)?;
+        // Where every version is, deleted ones left out: sorted, each once.
+        let mut addresses = Vec::new();
+        omap.for_each_mapping(&mut |_, _, val| {
+            if val.flags & OMAP_VAL_DELETED == 0 {
+                addresses.push(val.paddr);
+            }
+            Ok(())
+        })?;
+        addresses.sort_unstable();
+        addresses.dedup();
         if omap.snapshot_tree_oid != 0 {
             walk(
                 r,
@@ -322,9 +337,9 @@ fn volume(r: &Reader, xid: u64, v: &Volume, opts: &MetaOptions, log: &ObjectLog,
                 &mut |_, _| Ok(()),
             )?;
         }
-        Ok(omap)
+        Ok((omap, addresses))
     });
-    let omap = omap?;
+    let (omap, addresses) = read?;
     for o in objects {
         blocks.obj(o, MetaClass::VolumeOmap);
     }
@@ -367,7 +382,7 @@ fn volume(r: &Reader, xid: u64, v: &Volume, opts: &MetaOptions, log: &ObjectLog,
     let virtual_tree = v.sb.root_tree_type & OBJ_STORAGETYPE_MASK != OBJ_PHYSICAL;
     if v.sb.encrypted() {
         // Its nodes cannot be read: everything the object map keeps (its FS tree).
-        for &a in &omap.addresses {
+        for &a in &addresses {
             blocks.add(a, 1, MetaClass::FsTreeLeaf, None);
         }
     } else {
@@ -420,7 +435,7 @@ fn volume(r: &Reader, xid: u64, v: &Volume, opts: &MetaOptions, log: &ObjectLog,
     }
     if opts.snapshots {
         if virtual_tree && !v.sb.encrypted() {
-            for &a in &omap.addresses {
+            for &a in &addresses {
                 blocks.add(a, 1, MetaClass::SnapshotFsTree, None);
             }
         }

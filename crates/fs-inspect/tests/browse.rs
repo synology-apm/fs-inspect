@@ -197,6 +197,63 @@ fn browsing_trusts_single_copies_unless_asked() {
     assert_eq!(open().map(&VolumeMapOptions::default(), None).unwrap(), map);
 }
 
+/// The instance a volume opens with serves the set's policy ([`OpenOptions::checksums`]): a
+/// browse with that policy reads through it, opening nothing again, and a reader of the other
+/// policy reads through an instance of its own, so a verifying one still finds the damage a
+/// trusting one lets through, and the map is the same, in either order.
+#[test]
+fn the_opened_instance_serves_the_sets_policy_in_either_order() {
+    use fs_inspect::VolumeMapOptions;
+    use fs_inspect::fs::{BrowseOptions, Checksums};
+    use fs_inspect_io::BlockSource;
+    use fs_inspect_io::MemSource;
+
+    let src = SparseSource::open(fs_inspect_testkit::fixture("ext").join("linux").join("ext4.fsbs"));
+    let mut img = vec![0u8; usize::try_from(src.size()).unwrap()];
+    src.read_exact_at(0, &mut img).unwrap();
+    let head: &[u8] = &[2, 0, 0, 0, 12, 0, 1, 2, b'.', 0, 0, 0, 2, 0, 0, 0];
+    let root_block = (0..img.len()).step_by(1024).find(|&o| img[o..].starts_with(head)).expect("root block");
+    let name = root_block + img[root_block..root_block + 4096].windows(10).position(|w| w == b"lost+found").unwrap();
+    img[name] = b'L';
+
+    let open = |set: Checksums, stats: Option<Arc<fs_inspect::IoStats>>| {
+        let image = DiskSet::open(
+            &[DiskSpec::source(Arc::new(MemSource::new(img.clone()))).raw()],
+            &OpenOptions::default().with_checksums(set).with_io_stats(stats),
+            None,
+        );
+        image.unwrap().open_volume(fs_inspect::VolumeIndex(0), None).unwrap()
+    };
+    let map = open(Checksums::Verify, None).map(&VolumeMapOptions::default(), None).unwrap();
+    let trusting = BrowseOptions::default().with_checksums(Checksums::Trust);
+    let verifying = BrowseOptions::default().with_checksums(Checksums::Verify);
+
+    for set in [Checksums::Trust, Checksums::Verify] {
+        for first in [Checksums::Trust, Checksums::Verify] {
+            let stats = fs_inspect::IoStats::new();
+            let vol = open(set, Some(stats.clone()));
+            let opened = stats.counts().reads;
+            let (a, b) = if first == Checksums::Trust { (&trusting, &verifying) } else { (&verifying, &trusting) };
+            let a = vol.browse(a, None).unwrap();
+            let root = a.roots(None).unwrap()[0].node;
+            let browsed = stats.counts().reads;
+            if first == set {
+                assert!(
+                    browsed - opened <= 1,
+                    "{set:?} set, {first:?} first: the open read again: {opened} then {browsed}"
+                );
+            }
+            let b = vol.browse(b, None).unwrap();
+            let (trusted, verified) = if first == Checksums::Trust { (&a, &b) } else { (&b, &a) };
+            let names = list(trusted, root);
+            assert!(names.iter().any(|n| n == "Lost+found"), "{set:?} set, {first:?} first: {names:?}");
+            let err = verified.dir(root, &DirOptions::default(), None).read(usize::MAX, None).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corrupt, "{set:?} set, {first:?} first: {err}");
+            assert_eq!(vol.map(&VolumeMapOptions::default(), None).unwrap(), map, "{set:?} set, {first:?} first");
+        }
+    }
+}
+
 /// The directory part of `path` (`/` for a top-level name).
 fn parent(path: &str) -> &str {
     match path.rfind('/') {

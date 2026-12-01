@@ -1,4 +1,4 @@
-//! Sources for tests (the `test-util` feature): failing reads on purpose.
+//! Sources for tests (the `test-util` feature): failing reads on purpose, reads held at a gate.
 
 use crate::SourceError;
 #[doc(hidden)]
@@ -6,6 +6,8 @@ pub use crate::stats::{CountingSource, IoCounts, IoStats};
 use crate::{BlockSource, ByteRange, DynSource};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// How a [`FaultySource`] fails a read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,12 +127,150 @@ impl BlockSource for FaultySource {
     }
 }
 
+/// Tells whether reads were in flight together without timing them. Once [armed](Self::arm),
+/// the first read a [`GateSource`] holds waits until `others` reads it counts have started since
+/// arming (that read itself left out), or until [`PATIENCE`](Self::PATIENCE) passes; either way
+/// the gate then opens for good, and [`met`](Self::met) tells which. Code that reads one read
+/// after another never starts a counted read while a held one waits, so it fails; code that
+/// keeps reads in flight together starts them and passes without waiting on a clock.
+#[derive(Debug)]
+pub struct Gate {
+    others: usize,
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    armed: bool,
+    counted: usize,
+    /// Whether a held read met its count, once one waited.
+    met: Option<bool>,
+}
+
+impl Gate {
+    /// How long a held read waits before the gate gives up and opens.
+    pub const PATIENCE: Duration = Duration::from_secs(5);
+
+    /// A gate whose held read waits for `others` counted reads; reads pass until it is armed.
+    pub fn new(others: usize) -> Arc<Gate> {
+        Arc::new(Gate { others, state: Mutex::default(), changed: Condvar::new() })
+    }
+
+    /// Start holding and counting, from the next read on.
+    pub fn arm(&self) {
+        let mut s = self.lock();
+        *s = GateState { armed: true, ..GateState::default() };
+    }
+
+    /// Whether the held read saw its `others` counted reads start; false when it gave up, or
+    /// when no read was held.
+    pub fn met(&self) -> bool {
+        self.lock().met == Some(true)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pass(&self, held: bool, counted: bool) {
+        let mut s = self.lock();
+        if !s.armed {
+            return;
+        }
+        if counted {
+            s.counted += 1;
+            self.changed.notify_all();
+        }
+        if !held || s.met.is_some() {
+            return;
+        }
+        let want = self.others + usize::from(counted);
+        let (mut s, wait) = self
+            .changed
+            .wait_timeout_while(s, Self::PATIENCE, |s| s.met.is_none() && s.counted < want)
+            .unwrap_or_else(|e| e.into_inner());
+        if s.met.is_none() {
+            s.met = Some(!wait.timed_out());
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// A source whose reads over [held](Self::hold) ranges wait at a [`Gate`] and whose reads over
+/// [counted](Self::count) ranges count at it; at a queue depth of 4, as a disk with round trips.
+/// Logs the reads made through it.
+#[derive(Debug)]
+pub struct GateSource {
+    inner: DynSource,
+    gate: Arc<Gate>,
+    held: Vec<Range<u64>>,
+    counted: Vec<Range<u64>>,
+    reads: Mutex<Vec<ByteRange>>,
+}
+
+impl GateSource {
+    pub fn new(inner: DynSource, gate: Arc<Gate>) -> GateSource {
+        GateSource { inner, gate, held: Vec::new(), counted: Vec::new(), reads: Mutex::default() }
+    }
+
+    /// Reads over any byte of `range` wait at the gate.
+    pub fn hold(mut self, range: Range<u64>) -> GateSource {
+        self.held.push(range);
+        self
+    }
+
+    /// Reads over any byte of `range` count at the gate.
+    pub fn count(mut self, range: Range<u64>) -> GateSource {
+        self.counted.push(range);
+        self
+    }
+
+    /// The reads made so far, in the order they started.
+    pub fn reads(&self) -> Vec<ByteRange> {
+        self.reads.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl BlockSource for GateSource {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        let end = offset.saturating_add(buf.len() as u64);
+        let over = |rs: &[Range<u64>]| rs.iter().any(|r| r.start < end && offset < r.end);
+        self.reads.lock().unwrap_or_else(|e| e.into_inner()).push(ByteRange::new(offset, buf.len() as u64));
+        self.gate.pass(over(&self.held), over(&self.counted));
+        self.inner.read_exact_at(offset, buf)
+    }
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn queue_depth(&self) -> Option<std::num::NonZeroUsize> {
+        std::num::NonZeroUsize::new(4)
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::MemSource;
     use std::sync::Arc;
+
+    #[test]
+    fn a_gate_meets_when_a_counted_read_starts_beside_the_held_one() {
+        let gate = Gate::new(1);
+        let mem = Arc::new(MemSource::new(vec![0u8; 4096])) as DynSource;
+        let s = GateSource::new(mem, gate.clone()).hold(0..1024).count(1024..4096);
+        let mut b = [0u8; 16];
+        // Unarmed, nothing waits.
+        s.read_exact_at(0, &mut b).unwrap();
+        gate.arm();
+        std::thread::scope(|t| {
+            t.spawn(|| s.read_exact_at(0, &mut [0u8; 16]).unwrap());
+            t.spawn(|| s.read_exact_at(2048, &mut [0u8; 16]).unwrap());
+        });
+        assert!(gate.met());
+        assert_eq!(s.reads().len(), 3);
+    }
 
     #[test]
     fn reads_fail_as_configured() {

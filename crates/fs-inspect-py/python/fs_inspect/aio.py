@@ -9,10 +9,9 @@ async class wraps; ``AsyncFs(fs)`` wraps one you have.
 What a call returns comes back with its handles async: a handle as its async class, and a
 value holding one as its mirror, which has the value's fields with the handles async and
 compares by the value (``sync``): ``AsyncSetDisk.Present``'s ``device`` is an
-``AsyncDevice``, ``AsyncCatalogState.Readable``'s ``root`` an ``AsyncCatalogRoot`` whose
-``fs`` is an ``AsyncFs`` (``AsyncCatalog``, ``AsyncCatalogVolume`` lead to them). A mirror
-of a value with variants has a class per variant, to take apart with ``match`` as the value
-itself.
+``AsyncDevice``, ``AsyncDiskSet.browse`` gives an ``AsyncCatalogRoot`` whose ``fs`` is an
+``AsyncFs``. A mirror of a value with variants has a class per variant, to take apart with
+``match`` as the value itself.
 
 Iterators are async iterators (``async for entry in cursor``), each under its own token: a
 child of the ``cancel`` it was made with, cancelled when an await of its iteration is. What
@@ -50,10 +49,7 @@ from typing import TypeVar
 from fs_inspect import _native
 from fs_inspect._aio import (
     AsyncBlockSource,
-    AsyncCatalog,
     AsyncCatalogRoot,
-    AsyncCatalogState,
-    AsyncCatalogVolume,
     AsyncDevice,
     AsyncDirCursor,
     AsyncDiskSet,
@@ -73,10 +69,7 @@ T = TypeVar("T")
 
 __all__ = [
     "AsyncBlockSource",
-    "AsyncCatalog",
     "AsyncCatalogRoot",
-    "AsyncCatalogState",
-    "AsyncCatalogVolume",
     "AsyncDevice",
     "AsyncDirCursor",
     "AsyncDiskSet",

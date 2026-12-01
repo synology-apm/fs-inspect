@@ -192,6 +192,15 @@ fn volume(c: &Catalog, v: usize) -> FsInspectCatalogVolume {
     out
 }
 
+/// `fs_inspect_disks_browse` of the catalog volume `id` names: its status, its file system
+/// (NULL when it fails) and the root the catalog shows.
+fn browse(d: &Disks, id: *const std::ffi::c_char) -> (i32, *mut FsInspectFs, FsInspectNode) {
+    let mut fs = ptr::null_mut();
+    let mut root = FsInspectNode::default();
+    let status = fs_inspect_disks_browse(d.disks, id, ptr::null(), &mut fs, &mut root, ptr::null());
+    (status, fs, root)
+}
+
 /// What a `fs_inspect_catalog_*_disks_read`/`_volumes_read` call copies out.
 fn listed(f: impl Fn(usize, *mut u32, usize, *mut usize) -> i32) -> Vec<u32> {
     let (mut buf, mut got) = ([u32::MAX; 8], 0usize);
@@ -237,6 +246,14 @@ fn a_catalog_lists_names_and_opens_the_volumes() {
     assert_eq!((root.disk_count, root_disks.len()), (1, 1));
     let boot = listed(|f, b, cap, got| fs_inspect_catalog_volume_disks_read(c.0, 1, f, b, cap, got));
     assert_eq!(boot, [0]);
+    // Its size is what its file system spans.
+    let mut vol = ptr::null_mut();
+    assert_eq!(fs_inspect_disks_open_volume(d.disks, root.volume, &mut vol, ptr::null()), FS_INSPECT_OK);
+    let mut info: FsInspectVolumeInfo = sized();
+    assert_eq!(fs_inspect_volume_get_info(vol, &mut info), FS_INSPECT_OK, "{}", last_error());
+    fs_inspect_volume_free(vol);
+    assert_eq!(root.size, info.size);
+    assert!(root.size > 0);
 
     // The disks: none says it cannot be read.
     assert_eq!(fs_inspect_catalog_disk_count(c.0, &mut n), FS_INSPECT_OK);
@@ -246,16 +263,19 @@ fn a_catalog_lists_names_and_opens_the_volumes() {
     assert_eq!(disk1.problem, 0);
     assert_eq!(fs_inspect_catalog_disk_get(c.0, 2, &mut disk1), FS_INSPECT_E_NOT_FOUND);
 
-    // Its file system opens from the catalog, its root a plain directory.
-    let mut fs = ptr::null_mut();
-    assert_eq!(fs_inspect_catalog_volume_fs(c.0, 0, &mut fs), FS_INSPECT_OK, "{}", last_error());
+    // Its file system opens by its id, its root a plain directory.
+    let (status, fs, node) = browse(&d, root.id);
+    assert_eq!(status, FS_INSPECT_OK, "{}", last_error());
     let mut st: FsInspectStat = sized();
-    assert_eq!(fs_inspect_fs_stat(fs, root.root_node, &mut st, ptr::null()), FS_INSPECT_OK, "{}", last_error());
+    assert_eq!(fs_inspect_fs_stat(fs, node, &mut st, ptr::null()), FS_INSPECT_OK, "{}", last_error());
     assert_eq!((st.kind, st.presence), (FS_INSPECT_NODE_DIR, FS_INSPECT_PRESENCE_NORMAL));
     // The file system outlives the catalog.
     drop(c);
-    assert_eq!(fs_inspect_fs_stat(fs, root.root_node, &mut st, ptr::null()), FS_INSPECT_OK, "{}", last_error());
+    assert_eq!(fs_inspect_fs_stat(fs, node, &mut st, ptr::null()), FS_INSPECT_OK, "{}", last_error());
     fs_inspect_fs_free(fs);
+    // An id no volume of the set has.
+    let (status, fs, _) = browse(&d, c"no-such-volume".as_ptr());
+    assert_eq!((status, fs.is_null()), (FS_INSPECT_E_NOT_FOUND, true));
 
     let (whole, parts) = d.calls();
     assert!(whole > 0 && parts > 0, "read_at {whole} times, read_parts {parts} times");
@@ -335,11 +355,10 @@ fn a_volume_that_cannot_be_read_says_why() {
         (v.readable, v.unreadable, v.fs_kind),
         (FS_INSPECT_READABLE_NO, FS_INSPECT_DISK_PROBLEM_MEMBERS_MISSING, FS_INSPECT_FS_ZFS)
     );
-    assert_eq!(v.state, FS_INSPECT_CATALOG_STATE_UNREADABLE);
+    assert_eq!((v.state, v.size), (FS_INSPECT_CATALOG_STATE_UNREADABLE, 0));
     assert!(!text(v.name).unwrap().contains("unavailable"));
-    let mut fs = ptr::null_mut();
-    assert_eq!(fs_inspect_catalog_volume_fs(c.0, 0, &mut fs), FS_INSPECT_E_UNAVAILABLE);
-    assert!(fs.is_null());
+    let (status, fs, _) = browse(&d, v.id);
+    assert_eq!((status, fs.is_null()), (FS_INSPECT_E_UNAVAILABLE, true));
 }
 
 /// A reader that does not have a disk's bytes (`FS_INSPECT_E_DATA_MISSING`) leaves out what is
@@ -529,12 +548,11 @@ fn queue_depth_bounds_the_reads_in_flight() {
 fn an_error_s_location() {
     let d = open(&["guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs"]);
     let c = catalog(&d);
-    let root = volume(&c, 0);
-    let mut fs = ptr::null_mut();
-    assert_eq!(fs_inspect_catalog_volume_fs(c.0, 0, &mut fs), FS_INSPECT_OK, "{}", last_error());
+    let (status, fs, root) = browse(&d, volume(&c, 0).id);
+    assert_eq!(status, FS_INSPECT_OK, "{}", last_error());
     let resolve = |path: &str, n: &mut FsInspectNode| {
         let path = std::ffi::CString::new(path).unwrap();
-        fs_inspect_fs_resolve(fs, root.root_node.root, path.as_ptr(), n, ptr::null())
+        fs_inspect_fs_resolve(fs, root.root, path.as_ptr(), n, ptr::null())
     };
     let mut tool = FsInspectNode::default();
     assert_eq!(resolve("/usr/bin/tool", &mut tool), FS_INSPECT_OK, "{}", last_error());

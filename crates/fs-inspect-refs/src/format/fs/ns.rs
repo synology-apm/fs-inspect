@@ -215,10 +215,6 @@ impl Found {
 /// Go on with the rows.
 const MORE: Result<ControlFlow<()>> = Ok(ControlFlow::Continue(()));
 
-fn table(dirs: &[Directory], id: u64) -> Option<&Directory> {
-    dirs.iter().find(|d| d.id == id)
-}
-
 fn no_table(id: u64) -> Error {
     Error::corrupt(format!("refs: no directory table {id:#x}"))
 }
@@ -227,9 +223,9 @@ impl RefsFs {
     /// The record of file `id` that directory table `dir` keeps (under a name or by id),
     /// `None` when it keeps none: found by its keys, else among all the rows. Only that record
     /// is parsed: damage elsewhere does not matter.
-    fn record(&self, dirs: &[Directory], dir: u64, id: u64) -> Result<Option<FileEntry>> {
+    fn record(&self, dir: u64, id: u64) -> Result<Option<FileEntry>> {
         let r = self.file_reader();
-        let d = table(dirs, dir).ok_or_else(|| no_table(dir))?;
+        let d = &self.directory(dir)?.ok_or_else(|| no_table(dir))?;
         let by_keys = self.indexed(d, || Self::record_by_keys(&r, d, id))?;
         if let Some(Some(e)) = by_keys {
             return Ok(Some(e));
@@ -316,8 +312,8 @@ impl RefsFs {
             self.file_entry(dir)?;
             return Ok(None);
         };
-        let dirs = self.directories()?;
-        let d = table(&dirs, id).ok_or_else(|| Error::not_found(format!("refs node {dir}")))?;
+        let d = self.directory(id)?.ok_or_else(|| Error::not_found(format!("refs node {dir}")))?;
+        let d = &d;
         let Some(want) = units(name) else { return Ok(None) };
         let r = self.file_reader();
         let key = dirkey::name_bytes(&want);
@@ -347,7 +343,7 @@ impl RefsFs {
         if found.file.is_none()
             && let Some(l) = &found.link
             && let Node::File { dir: d, id: f } = split(l.node)?
-            && self.record(&dirs, d, f)?.is_none()
+            && self.record(d, f)?.is_none()
         {
             let name = name.to_string_lossy();
             return Err(Error::corrupt(format!("refs: {name}: no record {f:#x} in directory {d:#x}")));
@@ -367,8 +363,7 @@ impl RefsFs {
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn records(&self, node: NodeId) -> Result<(Option<Option<FileEntry>>, Option<FileEntry>)> {
         let Node::File { dir, id } = split(node)? else { return Err(Error::invalid_argument("a directory")) };
-        let dirs = self.directories()?;
-        let d = table(&dirs, dir).ok_or_else(|| no_table(dir))?;
+        let d = &self.directory(dir)?.ok_or_else(|| no_table(dir))?;
         let r = self.file_reader();
         Ok((Self::record_by_keys(&r, d, id)?, Self::record_scan(&r, d, id)?))
     }
@@ -390,10 +385,10 @@ impl RefsFs {
                 wanted.entry(dir).or_default().insert(id);
             }
         }
-        let Ok(dirs) = self.directories() else { return found };
         let r = self.file_reader();
         for (dir, ids) in wanted {
-            let Some(d) = table(&dirs, dir) else { continue };
+            let Ok(Some(d)) = self.directory(dir) else { continue };
+            let d = &d;
             let (Some(&lo), Some(&hi)) = (ids.iter().min(), ids.iter().max()) else { continue };
             // Rows walked at most: about the records' own, a margin for those between.
             let most = 2 * ids.len() + 256;
@@ -459,11 +454,10 @@ impl RefsFs {
         let Node::File { dir, id } = split(node)? else {
             return Err(Error::invalid_argument(format!("refs node {node} is a directory")));
         };
-        let dirs = self.directories()?;
-        if table(&dirs, dir).is_none() {
+        if self.directory(dir)?.is_none() {
             return Err(Error::not_found(format!("refs node {node}")));
         }
-        self.record(&dirs, dir, id)?.ok_or_else(|| Error::not_found(format!("refs node {node}")))
+        self.record(dir, id)?.ok_or_else(|| Error::not_found(format!("refs node {node}")))
     }
 
     /// The entries of directory `dir` (its listing), from the first or after the one named
@@ -478,8 +472,7 @@ impl RefsFs {
             self.file_entry(dir)?;
             return Err(Error::invalid_argument(format!("refs node {dir} is not a directory")));
         };
-        let dirs = self.directories()?;
-        let d = table(&dirs, id).ok_or_else(|| Error::not_found(format!("refs node {dir}")))?;
+        let d = &self.directory(id)?.ok_or_else(|| Error::not_found(format!("refs node {dir}")))?;
         // The name rows, from the first or from `after` (its row skipped): the rows before
         // them (the directory's own record, ids) are not read past. Where the seek cannot lead
         // (its rows read instead), the rows up to `after` are skipped. While a hold lives, the
@@ -575,8 +568,7 @@ impl RefsFs {
     /// The record of `node`: a file's, or a directory's own (`None`: a directory without one).
     fn node_entry(&self, node: NodeId) -> Result<Option<FileEntry>> {
         let Node::Dir(id) = split(node)? else { return self.file_entry(node).map(Some) };
-        let dirs = self.directories()?;
-        let d = table(&dirs, id).ok_or_else(|| Error::not_found(format!("refs node {node}")))?;
+        let d = &self.directory(id)?.ok_or_else(|| Error::not_found(format!("refs node {node}")))?;
         let r = self.file_reader();
         match r.first_row(d)? {
             Some((k, v)) if u16_at(&k, 0)? == row::SELF => Ok(Some(r.file(id, None, &v)?)),

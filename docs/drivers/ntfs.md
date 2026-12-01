@@ -110,8 +110,10 @@ metadata only in `$LogFile`. The replay (`format/lfs/`) reads what Windows's rec
   for every hard link name). The MFT record and other attributes stay, so the restored file
   reads as zeros (`format/exclude.rs`). A small (resident) file keeps its data in the MFT record
   and cannot be left out.
-- **System files are never excluded**: records below `FIRST_USER` and the `$Extend` subtree. A
-  file with a damaged MFT entry is `Corrupt`: its runs may cover clusters not its own.
+- **System files are never excluded**: records below `FIRST_USER` and the `$Extend` subtree.
+  Only the reserved records are `NodeFlags::SYSTEM`; a file of the `$Extend` subtree is told
+  when excluding it (each directory above it read once). A file with a damaged MFT entry is
+  `Corrupt`: its runs may cover clusters not its own.
 - **Default exclusions** (`VolumeMapOptions::default_excludes`, on by default):
   - `/pagefile.sys`, `/hiberfil.sys`, `/swapfile.sys` and `/DumpStack.log.tmp`
     (`fs_inspect_core::exclude::WINDOWS_DEFAULTS`). A `hiberfil.sys` holding a hibernated

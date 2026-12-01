@@ -3,7 +3,7 @@
 use crate::cursor::RangeCursor;
 use crate::diag::Diagnostics;
 use crate::error::Result;
-use crate::integrity::{Checksums, FindingSink, Integrity, VerifyScope};
+use crate::integrity::{ChecksumPolicy, FindingSink, Integrity, VerifyScope};
 use crate::limits::Limits;
 use crate::ns::Namespace;
 use crate::patch::{PatchSource, PatchTable};
@@ -192,8 +192,11 @@ pub struct DriverContext {
     /// The volumes given together with this one (`None`: none known), for a file system that
     /// spans several: a ZFS pool over several vdevs, an XFS volume and its external log.
     pub peers: Option<Arc<dyn Peers>>,
-    /// Which checksums reading computes ([`Checksums::Trust`]: browsing).
-    pub checksums: Checksums,
+    /// Which checksums reading computes ([`Checksums::Trust`](crate::Checksums::Trust):
+    /// browsing), shared by the opened volume's readers. Drivers only read it, through
+    /// [`integrity`](Self::integrity); a [relaxable](ChecksumPolicy::relaxable) one is relaxed
+    /// by whoever opened the volume.
+    pub checksums: ChecksumPolicy,
     /// A verification's findings (`Some`: every checksum computed, every copy checked).
     pub findings: Option<Arc<dyn FindingSink>>,
     /// Where a log replay keeps what it holds (a temporary file; memory when none can be made).
@@ -213,7 +216,7 @@ impl Default for DriverContext {
             max_cache_bytes: crate::limits::DEFAULT_CACHE_BYTES,
             diagnostics: Diagnostics::default(),
             peers: None,
-            checksums: Checksums::default(),
+            checksums: ChecksumPolicy::default(),
             findings: None,
             scratch: crate::store::Scratch::default(),
             replayed: None,
@@ -224,7 +227,7 @@ impl Default for DriverContext {
 impl DriverContext {
     /// The checks the opened volume makes ([`Integrity`]): made once at open and kept.
     pub fn integrity(&self) -> Integrity {
-        let i = Integrity::new(self.checksums, self.diagnostics.clone());
+        let i = Integrity::sharing(&self.checksums, self.diagnostics.clone());
         match &self.findings {
             Some(sink) => i.verifying(sink.clone()),
             None => i,
@@ -352,10 +355,14 @@ pub struct Driver {
     /// The file systems `probe` may report.
     pub kinds: &'static [FsKind],
     pub probe: fn(&Sniff<'_>) -> Option<(FsKind, Confidence)>,
+    /// Opens the volume reading what finding its roots takes (superblocks, root directories,
+    /// per-root properties, ext's group descriptors) and a log whose recovery is pending, never
+    /// a whole object table or allocation map: those are for walking, mapping and verifying.
     pub open: fn(DynSource, &DriverContext) -> Result<Arc<dyn Filesystem>>,
     /// Whether some of its checksums only tell a structure without another copy is damaged
-    /// ([`Role::Validate`](crate::Role::Validate)): opened with [`Checksums::Trust`] it then
-    /// reads with fewer checks. `false`: the same either way (one instance serves both).
+    /// ([`Role::Validate`](crate::Role::Validate)): opened with
+    /// [`Checksums::Trust`](crate::Checksums::Trust) it then reads with fewer checks. `false`:
+    /// the same either way (one instance serves both).
     pub validates: bool,
 }
 

@@ -195,9 +195,8 @@ items.at = { c = "mount_at" }
 items.by = { c = "mount_by" }
 
 [types."fs_inspect::catalog::CatalogRoot"]
-c-struct = "fs_inspect_catalog_volume"
-items.fs = { c = "fs_inspect_catalog_volume_fs" }
-items.node = { c = "root_node" }
+items.fs = { c = "fs_inspect_disks_browse" }
+items.node = { c = "fs_inspect_disks_browse" }
 
 [types."fs_inspect::catalog::CatalogVolume"]
 c = "fs_inspect_catalog_volume"
@@ -296,6 +295,7 @@ items.want = { c = "flags" }
 c = "fs_inspect_file"
 items.copy_range = { py = "copy_into" }
 items.extents = { c = "fs_inspect_file_extents_new" }
+items.queue_depth = { c = "fs_inspect_file_get_queue_depth" }
 items.size = { c = "fs_inspect_file_get_size" }
 items.stat = { c = "fs_inspect_file_get_stat" }
 

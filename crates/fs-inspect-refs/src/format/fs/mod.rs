@@ -13,7 +13,7 @@ use crate::format::container::ContainerMap;
 use crate::format::files::{Directory, FileReader, Format};
 use crate::format::layout::{BootSector, Checkpoint, Superblock, root, table};
 use crate::format::log::LogState;
-use crate::format::tree::{Addressing, PageReader, SeenPage, TreeWalk};
+use crate::format::tree::{Addressing, PageCache, PageReader, SeenPage, TreeWalk};
 use fs_inspect_core::range::{Coalesce, Merge, Subtract};
 use fs_inspect_core::{
     ByteRange, Confidence, Diagnostics, DriverContext, FsInfo, FsKind, IterCursor, Limits, RangeCursor, Result, Sniff,
@@ -43,6 +43,8 @@ pub struct RefsFs {
     diag: Diagnostics,
     /// The tables the Object ID table lists and the pages read for them, read once.
     objects: std::sync::OnceLock<(Vec<Directory>, Vec<SeenPage>)>,
+    /// The Object ID table's pages read, by its seeks and its walk ([`RefsFs::object_reader`]).
+    object_pages: Arc<PageCache>,
     /// The security table's descriptors by key, read once.
     security: std::sync::OnceLock<Result<std::collections::HashMap<crate::format::files::SecurityKey, Vec<u8>>>>,
     /// [`RefsFs::log_state`], read once.
@@ -106,6 +108,15 @@ impl RefsFs {
     }
 
     /// Reads the directories and files of the checkpoint in use.
+    /// Most bytes of the Object ID table's pages kept (256 pages of 16 KiB: the inner nodes and
+    /// the leaves of some 40 000 directories).
+    const OBJECT_PAGES_BYTES: usize = 4 << 20;
+
+    /// The reader of the Object ID table: its pages kept for as long as the file system is.
+    fn object_reader(&self) -> PageReader {
+        self.reader.with_pages(self.object_pages.clone())
+    }
+
     pub fn file_reader(&self) -> FileReader<'_> {
         FileReader {
             reader: &self.reader,

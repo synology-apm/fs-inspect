@@ -170,8 +170,10 @@ pub trait Baseline: std::fmt::Debug {
     fn allocated(&self) -> Vec<ByteRange>;
 }
 
-/// Everything a driver may look at during a scan.
+/// Everything a driver may look at during a scan: made by [`new`](Self::new), compared against
+/// a previous snapshot with [`with_prev`](Self::with_prev).
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct ScanContext<'a> {
     /// The volume of the current snapshot (offset 0 = start of the volume).
     pub source: &'a DynSource,
@@ -188,7 +190,24 @@ pub struct ScanContext<'a> {
     pub offline: bool,
 }
 
-impl ScanContext<'_> {
+impl<'a> ScanContext<'a> {
+    /// A scan of `fs` over its volume's bytes `source`, the current snapshot allocating
+    /// `allocated` (sorted), with no previous snapshot.
+    pub fn new(
+        source: &'a DynSource,
+        fs: &'a Arc<dyn Filesystem>,
+        hints: &'a SnapshotHints,
+        allocated: &'a [ByteRange],
+    ) -> Self {
+        ScanContext { source, fs, hints, allocated, prev: None, offline: false }
+    }
+
+    /// The same scan compared against `prev` (when usable), `offline` its
+    /// [`PrevState::offline`].
+    pub fn with_prev(self, prev: Option<&'a dyn Baseline>, offline: bool) -> Self {
+        ScanContext { prev, offline: offline && prev.is_some(), ..self }
+    }
+
     /// Driver section `s` of the previous snapshot: `None` without a usable previous snapshot,
     /// when it has none, or when it cannot be read (a warning in `warnings` then: what it dates
     /// counts as changed).

@@ -126,10 +126,10 @@ rest are kept).
 
 Paths are looked up through the file system's `Namespace` ([browsing](browse.md#browsing)),
 once in each top-level root (`ns::path_roots`: not a snapshot, readable; each volume of an APFS
-container). For a regular file found that the file system does not need (no
-`NodeFlags::SYSTEM`), `Namespace::exclusion_ranges` gives what leaving it out saves: the data
-of all its streams and, on a file system with snapshots, old versions only it holds. It never
-gives blocks other files may share. A file found in several roots is left out only whole, as
+container). For a regular file found, `Namespace::exclusion_ranges` gives what leaving it out
+saves: the data of all its streams and, on a file system with snapshots, old versions only it
+holds. It gives nothing for a file the file system needs, marked `NodeFlags::SYSTEM` or not,
+and never blocks other files may share. A file found in several roots is left out only whole, as
 the union of its ranges.
 
 ## Damage

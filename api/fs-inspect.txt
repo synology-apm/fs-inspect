@@ -70,7 +70,6 @@ pub fn fs_inspect::catalog::CatalogProblemKind::deserialize<D: serde_core::de::D
 #[non_exhaustive] pub enum fs_inspect::catalog::CatalogState
 pub fs_inspect::catalog::CatalogState::Readable
 pub fs_inspect::catalog::CatalogState::Readable::readability: fs_inspect_volmgr::map::Readability
-pub fs_inspect::catalog::CatalogState::Readable::root: alloc::boxed::Box<fs_inspect::catalog::CatalogRoot>
 pub fs_inspect::catalog::CatalogState::Unreadable(fs_inspect::DiskProblem)
 impl fs_inspect::catalog::CatalogState
 pub const fn fs_inspect::catalog::CatalogState::kind(&self) -> fs_inspect::catalog::CatalogStateKind
@@ -156,7 +155,6 @@ pub fs_inspect::catalog::CatalogMount::by: fs_inspect::catalog::MountBy
 #[non_exhaustive] pub struct fs_inspect::catalog::CatalogRoot
 pub fs_inspect::catalog::CatalogRoot::fs: fs_inspect::fs::FsHandle
 pub fs_inspect::catalog::CatalogRoot::node: fs_inspect_core::ns::NodeId
-pub fs_inspect::catalog::CatalogRoot::root: fs_inspect_core::ns::RootId
 #[non_exhaustive] pub struct fs_inspect::catalog::CatalogVolume
 pub fs_inspect::catalog::CatalogVolume::disks: alloc::vec::Vec<fs_inspect_core::place::DiskIndex>
 pub fs_inspect::catalog::CatalogVolume::fs_kind: core::option::Option<fs_inspect_core::fs::FsKind>
@@ -165,6 +163,7 @@ pub fs_inspect::catalog::CatalogVolume::id: fs_inspect::catalog::CatalogVolumeId
 pub fs_inspect::catalog::CatalogVolume::label: core::option::Option<alloc::string::String>
 pub fs_inspect::catalog::CatalogVolume::mount: core::option::Option<fs_inspect::catalog::CatalogMount>
 pub fs_inspect::catalog::CatalogVolume::name: alloc::string::String
+pub fs_inspect::catalog::CatalogVolume::size: core::option::Option<u64>
 pub fs_inspect::catalog::CatalogVolume::state: fs_inspect::catalog::CatalogState
 pub fs_inspect::catalog::CatalogVolume::volume: fs_inspect_core::place::VolumeIndex
 pub struct fs_inspect::catalog::CatalogVolumeId(_)
@@ -174,6 +173,9 @@ impl core::convert::AsRef<str> for fs_inspect::catalog::CatalogVolumeId
 pub fn fs_inspect::catalog::CatalogVolumeId::as_ref(&self) -> &str
 impl core::fmt::Display for fs_inspect::catalog::CatalogVolumeId
 pub fn fs_inspect::catalog::CatalogVolumeId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::str::traits::FromStr for fs_inspect::catalog::CatalogVolumeId
+pub type fs_inspect::catalog::CatalogVolumeId::Err = fs_inspect_io::error::Error
+pub fn fs_inspect::catalog::CatalogVolumeId::from_str(&str) -> fs_inspect_io::error::Result<Self>
 pub struct fs_inspect::catalog::CatalogVolumeIndex(pub u32)
 impl core::fmt::Display for fs_inspect::catalog::CatalogVolumeIndex
 pub fn fs_inspect::catalog::CatalogVolumeIndex::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -202,7 +204,14 @@ pub use fs_inspect::change::TypedScanner
 pub use fs_inspect::change::UsnPosition
 pub use fs_inspect::change::Warnings
 pub use fs_inspect::change::rewind
+pub struct fs_inspect::change::ScanVolume
+impl fs_inspect::change::ScanVolume
+pub fn fs_inspect::change::ScanVolume::context<'a>(&'a self, &'a fs_inspect_change::model::SnapshotHints, &'a [fs_inspect_io::range::ByteRange]) -> fs_inspect_change::scanner::ScanContext<'a>
+pub fn fs_inspect::change::ScanVolume::readable(&self) -> u64
+impl core::fmt::Debug for fs_inspect::change::ScanVolume
+pub fn fs_inspect::change::ScanVolume::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn fs_inspect::change::has_tracker(fs_inspect_core::fs::FsKind) -> bool
+pub fn fs_inspect::change::scan_volume(&fs_inspect::Volume, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_change::error::Result<fs_inspect::change::ScanVolume>
 pub fn fs_inspect::change::tracker(&fs_inspect::Volume, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> core::option::Option<fs_inspect_change::error::Result<alloc::boxed::Box<dyn fs_inspect_change::scanner::FsScanner>>>
 pub mod fs_inspect::export
 #[non_exhaustive] pub enum fs_inspect::export::CloudPolicy
@@ -672,6 +681,7 @@ pub const fs_inspect::fs::File::PIECE: u64
 pub fn fs_inspect::fs::File::available(&self, fs_inspect_io::range::ByteRange, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<bool>
 pub fn fs_inspect::fs::File::copy_range(&self, fs_inspect_io::range::ByteRange, &mut dyn core::ops::function::FnMut(u64, &[u8]) -> fs_inspect_io::error::Result<()>, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<u64>
 pub fn fs_inspect::fs::File::extents(&self, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<alloc::vec::Vec<fs_inspect::fs::FileExtent>>
+pub fn fs_inspect::fs::File::queue_depth(&self) -> usize
 pub fn fs_inspect::fs::File::read_at(&self, u64, &mut [u8], core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<usize>
 pub fn fs_inspect::fs::File::size(&self) -> u64
 pub fn fs_inspect::fs::File::stat(&self) -> &fs_inspect_core::ns::Stat
@@ -982,6 +992,7 @@ pub fn fs_inspect::unstable::driver::driver_for(fs_inspect_core::fs::FsKind) -> 
 pub fn fs_inspect::unstable::driver::drivers() -> &'static [fs_inspect_core::fs::Driver]
 pub fn fs_inspect::unstable::driver::probe_fs(fs_inspect_io::DynSource) -> fs_inspect_io::error::Result<core::option::Option<fs_inspect_core::fs::FsInfo>>
 pub fn fs_inspect::unstable::driver::probe_volume(&dyn fs_inspect_io::BlockSource, u64, u64) -> fs_inspect_io::error::Result<core::option::Option<fs_inspect::unstable::driver::Probe>>
+pub fn fs_inspect::unstable::driver::scan_volume(fs_inspect_io::DynSource, alloc::rcs::arc::Arc<dyn fs_inspect_core::fs::Filesystem>) -> fs_inspect::change::ScanVolume
 pub fn fs_inspect::unstable::driver::tracker(alloc::rcs::arc::Arc<dyn fs_inspect_core::fs::Filesystem>) -> core::option::Option<fs_inspect_change::error::Result<alloc::boxed::Box<dyn fs_inspect_change::scanner::FsScanner>>>
 pub mod fs_inspect::unstable::io
 pub use fs_inspect::unstable::io::AlignedSource
@@ -997,7 +1008,7 @@ pub use fs_inspect::unstable::io::batch::GAP_BYTES
 pub use fs_inspect::unstable::io::batch::Run
 pub use fs_inspect::unstable::io::batch::plan
 pub use fs_inspect::unstable::io::batch::read_runs
-pub fn fs_inspect::unstable::filesystem(&fs_inspect::Volume) -> &alloc::rcs::arc::Arc<dyn fs_inspect_core::fs::Filesystem>
+pub fn fs_inspect::unstable::filesystem(&fs_inspect::Volume) -> fs_inspect_io::error::Result<alloc::rcs::arc::Arc<dyn fs_inspect_core::fs::Filesystem>>
 pub fn fs_inspect::unstable::volume_source(&fs_inspect::Volume) -> &fs_inspect_io::DynSource
 pub mod fs_inspect::verify
 pub use fs_inspect::verify::Finding
@@ -1376,6 +1387,9 @@ pub fs_inspect::DiskExtent::disk: fs_inspect_core::place::DiskIndex
 pub fs_inspect::DiskExtent::range: fs_inspect_io::range::ByteRange
 pub struct fs_inspect::DiskSet
 impl fs_inspect::DiskSet
+pub fn fs_inspect::DiskSet::browse(&self, &fs_inspect::catalog::CatalogVolumeId, &fs_inspect::fs::BrowseOptions, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect::catalog::CatalogRoot>
+pub fn fs_inspect::DiskSet::catalog(&self, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect::catalog::Catalog>
+impl fs_inspect::DiskSet
 pub fn fs_inspect::DiskSet::cancel_token(&self) -> &fs_inspect_io::cancel::CancelToken
 pub fn fs_inspect::DiskSet::containers(&self, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<&[fs_inspect::ContainerInfo]>
 pub fn fs_inspect::DiskSet::device(&self, impl core::convert::Into<fs_inspect_core::place::DeviceRef>, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<&fs_inspect::Device>
@@ -1391,8 +1405,6 @@ pub fn fs_inspect::DiskSet::partitions(&self, impl core::convert::Into<fs_inspec
 pub fn fs_inspect::DiskSet::replace_disk_source(&self, fs_inspect_core::place::DiskIndex, fs_inspect_io::DynSource, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect::DiskSet>
 pub fn fs_inspect::DiskSet::replace_volume_source(&self, fs_inspect_core::place::VolumeIndex, fs_inspect_io::DynSource, fs_inspect::VolumeTail, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect::DiskSet>
 pub fn fs_inspect::DiskSet::volumes(&self, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<&[fs_inspect::VolumeEntry]>
-impl fs_inspect::DiskSet
-pub fn fs_inspect::DiskSet::catalog(&self, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect::catalog::Catalog>
 impl fs_inspect::DiskSet
 pub fn fs_inspect::DiskSet::device_to_disks(&self, impl core::convert::Into<fs_inspect_core::place::DeviceRef>, &[fs_inspect_io::range::ByteRange], fs_inspect::layout::Projection, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<alloc::vec::Vec<fs_inspect::DiskExtent>>
 pub fn fs_inspect::DiskSet::layout(&self, impl core::convert::Into<fs_inspect_core::place::DeviceRef>, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<alloc::rcs::arc::Arc<fs_inspect::layout::DiskLayout>>
@@ -1468,6 +1480,7 @@ pub fs_inspect::MemberInfo::unsynced: alloc::vec::Vec<fs_inspect_io::range::Byte
 pub fs_inspect::MemberLocation::device: fs_inspect_core::place::DeviceRef
 pub fs_inspect::MemberLocation::range: fs_inspect_io::range::ByteRange
 #[non_exhaustive] pub struct fs_inspect::OpenOptions
+pub fs_inspect::OpenOptions::checksums: fs_inspect_core::integrity::Checksums
 pub fs_inspect::OpenOptions::io_stats: core::option::Option<alloc::rcs::arc::Arc<fs_inspect_io::stats::IoStats>>
 pub fs_inspect::OpenOptions::limits: fs_inspect_core::limits::Limits
 pub fs_inspect::OpenOptions::max_cache_bytes: u64
@@ -1476,6 +1489,7 @@ pub fs_inspect::OpenOptions::queue_depth: core::option::Option<core::num::nonzer
 pub fs_inspect::OpenOptions::replay: bool
 pub fs_inspect::OpenOptions::scratch_dir: core::option::Option<std::path::PathBuf>
 impl fs_inspect::OpenOptions
+pub fn fs_inspect::OpenOptions::with_checksums(self, fs_inspect_core::integrity::Checksums) -> Self
 pub fn fs_inspect::OpenOptions::with_io_stats(self, core::option::Option<alloc::rcs::arc::Arc<fs_inspect_io::stats::IoStats>>) -> Self
 pub fn fs_inspect::OpenOptions::with_limits(self, fs_inspect_core::limits::Limits) -> Self
 pub fn fs_inspect::OpenOptions::with_max_cache_bytes(self, u64) -> Self
@@ -1753,7 +1767,7 @@ pub fs_inspect_core::fs::Driver::validates: bool
 impl core::fmt::Debug for fs_inspect_core::fs::Driver
 pub fn fs_inspect_core::fs::Driver::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct fs_inspect_core::fs::DriverContext
-pub fs_inspect_core::fs::DriverContext::checksums: fs_inspect_core::integrity::Checksums
+pub fs_inspect_core::fs::DriverContext::checksums: fs_inspect_core::integrity::ChecksumPolicy
 pub fs_inspect_core::fs::DriverContext::diagnostics: fs_inspect_core::diag::Diagnostics
 pub fs_inspect_core::fs::DriverContext::findings: core::option::Option<alloc::rcs::arc::Arc<dyn fs_inspect_core::integrity::FindingSink>>
 pub fs_inspect_core::fs::DriverContext::limits: fs_inspect_core::limits::Limits
@@ -3459,7 +3473,7 @@ pub fs_inspect_core::Driver::validates: bool
 impl core::fmt::Debug for fs_inspect_core::fs::Driver
 pub fn fs_inspect_core::fs::Driver::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct fs_inspect_core::DriverContext
-pub fs_inspect_core::DriverContext::checksums: fs_inspect_core::integrity::Checksums
+pub fs_inspect_core::DriverContext::checksums: fs_inspect_core::integrity::ChecksumPolicy
 pub fs_inspect_core::DriverContext::diagnostics: fs_inspect_core::diag::Diagnostics
 pub fs_inspect_core::DriverContext::findings: core::option::Option<alloc::rcs::arc::Arc<dyn fs_inspect_core::integrity::FindingSink>>
 pub fs_inspect_core::DriverContext::limits: fs_inspect_core::limits::Limits
@@ -4803,19 +4817,21 @@ pub fs_inspect_change::scanner::PrevState::offline: bool
 pub fs_inspect_change::scanner::PrevState::state: &'a [u8]
 impl<'a> fs_inspect_change::scanner::PrevState<'a>
 pub fn fs_inspect_change::scanner::PrevState<'a>::new(&'a [u8]) -> Self
-pub struct fs_inspect_change::scanner::ScanContext<'a>
+#[non_exhaustive] pub struct fs_inspect_change::scanner::ScanContext<'a>
 pub fs_inspect_change::scanner::ScanContext::allocated: &'a [fs_inspect_io::range::ByteRange]
 pub fs_inspect_change::scanner::ScanContext::fs: &'a alloc::rcs::arc::Arc<dyn fs_inspect_core::fs::Filesystem>
 pub fs_inspect_change::scanner::ScanContext::hints: &'a fs_inspect_change::model::SnapshotHints
 pub fs_inspect_change::scanner::ScanContext::offline: bool
 pub fs_inspect_change::scanner::ScanContext::prev: core::option::Option<&'a dyn fs_inspect_change::scanner::Baseline>
 pub fs_inspect_change::scanner::ScanContext::source: &'a fs_inspect_io::DynSource
-impl fs_inspect_change::scanner::ScanContext<'_>
-pub fn fs_inspect_change::scanner::ScanContext<'_>::allocated(&self) -> alloc::vec::Vec<fs_inspect_io::range::ByteRange>
-pub fn fs_inspect_change::scanner::ScanContext<'_>::allocation_changes(&self) -> fs_inspect_change::error::Result<alloc::vec::Vec<fs_inspect_io::range::ByteRange>>
-pub fn fs_inspect_change::scanner::ScanContext<'_>::prev_driver_section<T: fs_inspect_change::scanner::SectionCodec>(&self, &fs_inspect_change::scanner::DriverSection<T>, &mut fs_inspect_change::model::Warnings) -> core::option::Option<T>
-pub fn fs_inspect_change::scanner::ScanContext<'_>::prev_file(&self, u64) -> core::option::Option<fs_inspect_change::scanner::PrevFile>
-pub fn fs_inspect_change::scanner::ScanContext<'_>::prev_state(&self) -> core::option::Option<&[u8]>
+impl<'a> fs_inspect_change::scanner::ScanContext<'a>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::allocated(&self) -> alloc::vec::Vec<fs_inspect_io::range::ByteRange>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::allocation_changes(&self) -> fs_inspect_change::error::Result<alloc::vec::Vec<fs_inspect_io::range::ByteRange>>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::new(&'a fs_inspect_io::DynSource, &'a alloc::rcs::arc::Arc<dyn fs_inspect_core::fs::Filesystem>, &'a fs_inspect_change::model::SnapshotHints, &'a [fs_inspect_io::range::ByteRange]) -> Self
+pub fn fs_inspect_change::scanner::ScanContext<'a>::prev_driver_section<T: fs_inspect_change::scanner::SectionCodec>(&self, &fs_inspect_change::scanner::DriverSection<T>, &mut fs_inspect_change::model::Warnings) -> core::option::Option<T>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::prev_file(&self, u64) -> core::option::Option<fs_inspect_change::scanner::PrevFile>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::prev_state(&self) -> core::option::Option<&[u8]>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::with_prev(self, core::option::Option<&'a dyn fs_inspect_change::scanner::Baseline>, bool) -> Self
 pub trait fs_inspect_change::scanner::Baseline: core::fmt::Debug
 pub fn fs_inspect_change::scanner::Baseline::allocated(&self) -> alloc::vec::Vec<fs_inspect_io::range::ByteRange>
 pub fn fs_inspect_change::scanner::Baseline::file(&self, u64) -> core::option::Option<fs_inspect_change::scanner::PrevFile>
@@ -4927,19 +4943,21 @@ pub fs_inspect_change::PrevState::offline: bool
 pub fs_inspect_change::PrevState::state: &'a [u8]
 impl<'a> fs_inspect_change::scanner::PrevState<'a>
 pub fn fs_inspect_change::scanner::PrevState<'a>::new(&'a [u8]) -> Self
-pub struct fs_inspect_change::ScanContext<'a>
+#[non_exhaustive] pub struct fs_inspect_change::ScanContext<'a>
 pub fs_inspect_change::ScanContext::allocated: &'a [fs_inspect_io::range::ByteRange]
 pub fs_inspect_change::ScanContext::fs: &'a alloc::rcs::arc::Arc<dyn fs_inspect_core::fs::Filesystem>
 pub fs_inspect_change::ScanContext::hints: &'a fs_inspect_change::model::SnapshotHints
 pub fs_inspect_change::ScanContext::offline: bool
 pub fs_inspect_change::ScanContext::prev: core::option::Option<&'a dyn fs_inspect_change::scanner::Baseline>
 pub fs_inspect_change::ScanContext::source: &'a fs_inspect_io::DynSource
-impl fs_inspect_change::scanner::ScanContext<'_>
-pub fn fs_inspect_change::scanner::ScanContext<'_>::allocated(&self) -> alloc::vec::Vec<fs_inspect_io::range::ByteRange>
-pub fn fs_inspect_change::scanner::ScanContext<'_>::allocation_changes(&self) -> fs_inspect_change::error::Result<alloc::vec::Vec<fs_inspect_io::range::ByteRange>>
-pub fn fs_inspect_change::scanner::ScanContext<'_>::prev_driver_section<T: fs_inspect_change::scanner::SectionCodec>(&self, &fs_inspect_change::scanner::DriverSection<T>, &mut fs_inspect_change::model::Warnings) -> core::option::Option<T>
-pub fn fs_inspect_change::scanner::ScanContext<'_>::prev_file(&self, u64) -> core::option::Option<fs_inspect_change::scanner::PrevFile>
-pub fn fs_inspect_change::scanner::ScanContext<'_>::prev_state(&self) -> core::option::Option<&[u8]>
+impl<'a> fs_inspect_change::scanner::ScanContext<'a>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::allocated(&self) -> alloc::vec::Vec<fs_inspect_io::range::ByteRange>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::allocation_changes(&self) -> fs_inspect_change::error::Result<alloc::vec::Vec<fs_inspect_io::range::ByteRange>>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::new(&'a fs_inspect_io::DynSource, &'a alloc::rcs::arc::Arc<dyn fs_inspect_core::fs::Filesystem>, &'a fs_inspect_change::model::SnapshotHints, &'a [fs_inspect_io::range::ByteRange]) -> Self
+pub fn fs_inspect_change::scanner::ScanContext<'a>::prev_driver_section<T: fs_inspect_change::scanner::SectionCodec>(&self, &fs_inspect_change::scanner::DriverSection<T>, &mut fs_inspect_change::model::Warnings) -> core::option::Option<T>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::prev_file(&self, u64) -> core::option::Option<fs_inspect_change::scanner::PrevFile>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::prev_state(&self) -> core::option::Option<&[u8]>
+pub fn fs_inspect_change::scanner::ScanContext<'a>::with_prev(self, core::option::Option<&'a dyn fs_inspect_change::scanner::Baseline>, bool) -> Self
 pub struct fs_inspect_change::SnapshotHints
 pub fs_inspect_change::SnapshotHints::guest_offline: bool
 pub fs_inspect_change::SnapshotHints::snapshot_time: core::option::Option<std::time::SystemTime>

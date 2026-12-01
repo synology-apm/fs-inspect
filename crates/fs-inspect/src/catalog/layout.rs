@@ -155,6 +155,7 @@ pub(super) fn assemble(
                     id: super::CatalogVolumeId(f.facts.key),
                     fs_kind: f.fs,
                     label: f.label,
+                    size: f.size,
                     mount: n.mount.as_ref().map(mount_info),
                     disks: f.disks.into_iter().map(DiskIndex).collect(),
                     state: f.state,

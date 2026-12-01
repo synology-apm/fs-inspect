@@ -19,7 +19,7 @@ use fs_inspect_core::{
 };
 use fs_inspect_core::{Role, Site};
 use fs_inspect_io::DynSource;
-use fs_inspect_io::batch::ItemWindow;
+use fs_inspect_io::batch::{BATCH_BYTES, ItemWindow};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -642,33 +642,49 @@ impl fs_inspect_core::Filesystem for ExtFs {
     fn allocated(self: Arc<Self>) -> Result<Box<dyn RangeCursor>> {
         let bs = self.vol.geo.block_size;
         let groups = self.vol.geo.group_count;
-        let mut bits = vec![0u8; bs as usize];
-        let mut buf = vec![0u8; bs as usize];
-        let mut ra = ItemWindow::new(self.vol.geo.block_size);
-        let mut group = 0u32;
+        // The groups whose bitmaps one read can take: each job's ranges, `queue depth` jobs
+        // read at once (one by one, each is a round trip).
+        let per_job = u32::try_from((BATCH_BYTES / bs).max(1)).unwrap_or(u32::MAX);
+        let depth = fs_inspect_io::queue_depth_of(&*self.vol.src);
+        let fs = self.clone();
+        let jobs = (0..groups).step_by(per_job as usize);
+        let mut pieces = fs_inspect_io::ahead::pulled(depth, jobs, move |first| {
+            let mut bits = vec![0u8; bs as usize];
+            let mut buf = vec![0u8; bs as usize];
+            let mut ra = ItemWindow::new(bs);
+            let mut out = Vec::new();
+            for group in first..first.saturating_add(per_job).min(groups) {
+                fs.group_bitmap(group, &mut bits, &mut buf, &mut ra)?;
+                let start = fs.vol.geo.group_first_block(group);
+                push_bit_runs(&mut out, &bits, fs.vol.geo.group_blocks(group), start * bs, bs);
+            }
+            Ok(out)
+        });
         let fs = self;
+        let mut started = false;
         Ok(Box::new(FnCursor::new(move |out: &mut Vec<ByteRange>| {
             if fs.all_used {
                 push_range(out, 0, fs.info.size);
                 return Ok(false);
             }
-            if group >= groups {
+            if groups == 0 {
                 return Ok(false);
             }
-            if group == 0 {
+            if !started {
                 // Blocks before group 0 (the boot block with 1 KiB blocks).
                 push_range(out, 0, fs.vol.geo.first_data_block * bs);
+                started = true;
             }
-            fs.group_bitmap(group, &mut bits, &mut buf, &mut ra)?;
-            let start = fs.vol.geo.group_first_block(group);
-            push_bit_runs(out, &bits, fs.vol.geo.group_blocks(group), start * bs, bs);
-            group += 1;
-            if group == groups
-                && let Some((a, b)) = fs.grown
-            {
-                push_range(out, a * bs, (b - a) * bs);
+            let Some(piece) = pieces.next() else {
+                if let Some((a, b)) = fs.grown {
+                    push_range(out, a * bs, (b - a) * bs);
+                }
+                return Ok(false);
+            };
+            for r in piece? {
+                push_range(out, r.offset, r.length);
             }
-            Ok(group < groups)
+            Ok(true)
         })))
     }
 

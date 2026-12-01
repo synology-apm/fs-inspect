@@ -54,6 +54,13 @@ pub struct FsInspectOpenOptions {
     pub io_stats: *const FsInspectIoStats,
     /// Limits against hostile input (`fs_inspect_limits`). NULL: the defaults.
     pub limits: *const FsInspectLimits,
+    /// `FS_INSPECT_CHECKSUMS_*` the readers sharing each volume's opened file system compute;
+    /// 0 is `FS_INSPECT_CHECKSUMS_TRUST`, for browsing. A browse with the other policy
+    /// (`fs_inspect_browse_options.checksums`), the map and change tracking (which verify)
+    /// open the volume's file system again for themselves. `_VERIFY` when they come first.
+    pub checksums: u32,
+    /// Set to 0.
+    pub reserved: u32,
 }
 
 crate::sized_struct!(FsInspectOpenOptions, limits);
@@ -135,6 +142,9 @@ fn open_options(opts: *const FsInspectOpenOptions) -> FfiResult<OpenOptions> {
         oo.io_stats = Some(s.stats.clone());
     }
     (oo.limits, oo.max_cache_bytes) = crate::io::limits(o.limits)?;
+    if let Some(c) = opt_enum_arg::<fs_inspect::fs::Checksums>(o.checksums, "opts.checksums")? {
+        oo.checksums = c;
+    }
     Ok(oo)
 }
 

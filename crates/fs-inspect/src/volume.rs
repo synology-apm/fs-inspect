@@ -12,7 +12,7 @@ use crate::set::{DiskSet, LogicalId, MemberIndex, VolumeIndex};
 use fs_inspect_core::{
     ByteRange, DiagCode, Diagnostic, Diagnostics, DriverContext, Error, Filesystem, FsInfo, FsKind, Peers, Result,
 };
-use fs_inspect_core::{Checksums, FindingSink};
+use fs_inspect_core::{ChecksumPolicy, Checksums, FindingSink};
 use fs_inspect_io::{DynSource, HeadSource};
 use std::sync::Arc;
 
@@ -120,8 +120,8 @@ impl Volume {
     ) -> Result<Volume> {
         let len = reach.length;
         let source = window(device.source(), offset, len)?;
-        // The driver, and the bytes its probe read. A listed volume is probed again: the list's
-        // probe may be long past, and a volume frozen since must open from what it is now.
+        // The driver, and the bytes its probe read. A listed volume is probed again: the list
+        // keeps what it found, not the bytes it read.
         let driver = match probed {
             Probed::Listed(None) => None,
             Probed::Listed(Some(_)) | Probed::Unknown => {
@@ -130,12 +130,19 @@ impl Volume {
         };
         let fs = match driver {
             Some((d, head)) => {
+                let (checksums, relaxer) = if device.opts().checksums == Checksums::Trust {
+                    let (policy, relaxer) = ChecksumPolicy::relaxable();
+                    (policy, Some(relaxer))
+                } else {
+                    (ChecksumPolicy::new(Checksums::Verify), None)
+                };
                 let ctx = DriverContext {
                     limits: device.opts().limits.clone(),
                     max_cache_bytes: device.opts().max_cache_bytes,
                     diagnostics: device.diag().for_volume(offset),
                     peers: Some(peers),
                     scratch: device.opts().scratch(),
+                    checksums,
                     ..Default::default()
                 };
                 // The open reads its superblock from the probe's bytes; what it keeps reads the
@@ -143,7 +150,7 @@ impl Volume {
                 let cached = Arc::new(HeadSource::new(source.clone(), head));
                 let fs = tracing::debug_span!("fs.open").in_scope(|| (d.open)(cached.clone(), &ctx));
                 cached.release();
-                (fs?, Some(Opener { driver: d, ctx }))
+                (fs?, Some((Opener { driver: d, ctx }, relaxer)))
             }
             None if index.is_some() => (RawVolume::filesystem(len), None),
             None => {
@@ -228,7 +235,7 @@ impl Volume {
         source: DynSource,
         instances: Instances,
     ) -> Volume {
-        let fs = instances.on_disk().clone();
+        let fs = instances.shared().clone();
         let fs_bytes = fs.info().size.min(source.size());
         // The window is the partition cut at the end of the device; the file system is cut there.
         let coverage_bytes = match reach.bound {
@@ -275,7 +282,7 @@ impl Volume {
     /// leaves).
     pub(crate) fn free_bytes(&self) -> Option<u64> {
         let replayed = self.recovery().ok().and_then(|r| r.replayed().cloned());
-        if replayed.is_some() { None } else { self.instances.on_disk().free_bytes() }
+        if replayed.is_some() { None } else { self.instances.shared().free_bytes() }
     }
 
     /// The device the volume was opened from (a disk of the set, or a logical volume).
@@ -288,9 +295,15 @@ impl Volume {
         &self.source
     }
 
-    /// The opened file system as it is on disk (its log not replayed).
-    pub(crate) fn on_disk(&self) -> &Arc<dyn Filesystem> {
-        self.instances.on_disk()
+    /// The opened file system as it is on disk (its log not replayed), every checksum
+    /// computed.
+    pub(crate) fn on_disk(&self) -> Result<Arc<dyn Filesystem>> {
+        self.instances.get(&self.source, View::OnDisk, Checksums::Verify)
+    }
+
+    /// Whether the volume's metadata is consistent on disk.
+    pub(crate) fn consistency(&self) -> fs_inspect_core::Consistency {
+        self.instances.consistency()
     }
 
     /// What was worked around in this volume so far (opening it and reading its ranges),
@@ -367,7 +380,7 @@ impl Volume {
             let recovered = self.instance(View::Recovered, Checksums::Verify)?;
             let mut out = file_content(&recovered, self.info.fs.kind)?;
             if self.recovery()?.replayed().is_some() {
-                let on_disk = file_content(self.on_disk(), self.info.fs.kind)?;
+                let on_disk = file_content(&self.on_disk()?, self.info.fs.kind)?;
                 let both = fs_inspect_core::range::intersect(out.ranges, on_disk.ranges).collect();
                 out.ranges = self.less_targets(both)?;
             }
@@ -389,6 +402,16 @@ impl Volume {
             let unit = self.info.fs.unit.max(1);
             Ok(Map::new(m.data, m.zero, m.excluded, m.window, unit, 1))
         })
+    }
+
+    /// Bytes of the first `end` of the volume that its [`map`](Self::map) with `opts` lists
+    /// [unused](crate::BlockClass::Unused), without the map: its split of used bytes into data
+    /// and zero (the source asked where its data is) is not made. Fails as the map does.
+    pub(crate) fn unused_bytes(&self, opts: &VolumeMapOptions, end: u64) -> Result<u64> {
+        if self.pool.is_some() {
+            return Err(Error::invalid_argument("a ZFS pool has no linear address space: map each of its members"));
+        }
+        pipeline::unused_bytes(self, &opts.exclude(), opts.zero(), end)
     }
 }
 
@@ -429,7 +452,8 @@ fn file_content(fs: &Arc<dyn Filesystem>, kind: fs_inspect_core::FsKind) -> Resu
                 }
             };
             match info.stat.kind {
-                NodeKind::Dir => dirs.push(e.node),
+                // A directory the file system needs (NTFS `$Extend`) holds its metadata.
+                NodeKind::Dir if !info.stat.flags.contains(NodeFlags::SYSTEM) => dirs.push(e.node),
                 NodeKind::File if !info.stat.flags.contains(NodeFlags::SYSTEM) => {
                     out.files += 1;
                     for s in info.streams_to_open() {
@@ -462,9 +486,12 @@ fn file_content(fs: &Arc<dyn Filesystem>, kind: fs_inspect_core::FsKind) -> Resu
 }
 
 /// The opened file system of `volume` as it is on disk (its log not replayed: see
-/// [`Volume::state`]), part of the driver layer: downcast through `Any` (see
-/// [`Filesystem`]) to the driver's type to read further through its own structures.
-pub fn filesystem(volume: &Volume) -> &Arc<dyn Filesystem> {
+/// [`Volume::state`]), every checksum computed, part of the driver layer: downcast through
+/// `Any` (see [`Filesystem`]) to the driver's type to read further through its own structures.
+/// The instance the volume opened with when its set verifies checksums
+/// ([`OpenOptions::checksums`](crate::OpenOptions::checksums)) or its driver has none to
+/// leave out; else one opened on first use, which may fail as opening does.
+pub fn filesystem(volume: &Volume) -> Result<Arc<dyn Filesystem>> {
     volume.on_disk()
 }
 

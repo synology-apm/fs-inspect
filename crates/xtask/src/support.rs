@@ -261,12 +261,21 @@ pub struct Metadata {
     pub nightly: String,
     /// `nightly-components`: what the nightly steps need beyond the minimal profile.
     pub components: Vec<String>,
-    /// `tools`: each cargo tool and its version.
-    pub tools: Vec<(String, String)>,
+    /// `tools`: each cargo tool.
+    pub tools: Vec<Tool>,
     /// `coverage-fail-under`: `coverage`'s gate, in percent.
     pub coverage_fail_under: f64,
     /// `coverage-ignore`: the regex of the files `coverage` leaves out.
     pub coverage_ignore: String,
+}
+
+/// A cargo tool of `[workspace.metadata.xtask.tools]`: `name = "version"`, or `name = { version
+/// = "...", features = [...] }` for one whose binary needs features (`cargo install --features`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Tool {
+    pub name: String,
+    pub version: String,
+    pub features: Vec<String>,
 }
 
 static METADATA: LazyLock<Result<Metadata, String>> = LazyLock::new(|| {
@@ -297,8 +306,16 @@ pub fn metadata_of(text: &str) -> Result<Metadata, String> {
         .and_then(toml::Value::as_table)
         .ok_or("Cargo.toml: no [workspace.metadata.xtask.tools]")?
         .iter()
-        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
-        .collect();
+        .map(|(name, v)| {
+            let version = v.as_str().or_else(|| v.get("version")?.as_str());
+            let features = v.get("features").and_then(toml::Value::as_array).into_iter().flatten();
+            Ok(Tool {
+                name: name.clone(),
+                version: version.ok_or_else(|| format!("Cargo.toml: no version for tool {name}"))?.to_string(),
+                features: features.filter_map(|f| f.as_str().map(str::to_string)).collect(),
+            })
+        })
+        .collect::<Result<_, String>>()?;
     let coverage_fail_under = x
         .get("coverage-fail-under")
         .and_then(toml::Value::as_float)
@@ -408,14 +425,17 @@ pub fn setup() -> bool {
             return false;
         }
     }
-    for (tool, version) in &m.tools {
+    for Tool { name: tool, version, features } in &m.tools {
         step(tool);
-        if tool_version(tool).as_deref() == Some(version) {
+        if tool_version(tool).as_ref() == Some(version) {
             eprintln!("{tool} {version} is installed");
             continue;
         }
         let mut c = Command::new("cargo");
         c.args(["install", "--locked", tool, "--version", version]);
+        if !features.is_empty() {
+            c.args(["--features", &features.join(",")]);
+        }
         if !run(&format!("install {tool} {version}"), c) {
             return false;
         }
@@ -509,8 +529,8 @@ mod tests {
     fn the_metadata_names_the_nightly_and_the_tools() {
         let m = metadata_of(&std::fs::read_to_string(root().join("Cargo.toml")).unwrap()).unwrap();
         assert!(m.nightly.starts_with("nightly-"), "{}", m.nightly);
-        for tool in ["cargo-deny", "cargo-llvm-cov", "cargo-nextest", "cargo-public-api"] {
-            assert!(m.tools.iter().any(|(t, v)| t == tool && !v.is_empty()), "{tool}");
+        for tool in ["cargo-about", "cargo-deny", "cargo-llvm-cov", "cargo-nextest", "cargo-public-api"] {
+            assert!(m.tools.iter().any(|t| t.name == tool && !t.version.is_empty()), "{tool}");
         }
         assert!(has_component(&strings(&["llvm-tools-x86_64-pc-windows-msvc"]), "llvm-tools"));
         assert!(has_component(&strings(&["llvm-tools-aarch64-apple-darwin"]), "llvm-tools-preview"));
@@ -518,6 +538,36 @@ mod tests {
         assert!((0.0..=100.0).contains(&m.coverage_fail_under));
         assert!(has_component(&strings(&["rust-src"]), "rust-src"));
         assert!(!has_component(&strings(&["rust-src"]), "rust"));
+    }
+
+    #[test]
+    fn a_tool_is_a_version_or_a_version_with_features() {
+        let manifest = |tools: &str| {
+            let head = r#"
+[workspace.metadata.xtask]
+nightly = "nightly-x"
+coverage-fail-under = 90.0
+coverage-ignore = "x"
+
+[workspace.metadata.xtask.tools]
+"#;
+            format!("{head}{tools}\n")
+        };
+        let m = metadata_of(&manifest(
+            r#"cargo-a = "1.2.3"
+cargo-b = { version = "0.9", features = ["cli"] }"#,
+        ))
+        .unwrap();
+        let tool = |name: &str, version: &str, features: &[&str]| Tool {
+            name: name.into(),
+            version: version.into(),
+            features: strings(features),
+        };
+        assert_eq!(m.tools, [tool("cargo-a", "1.2.3", &[]), tool("cargo-b", "0.9", &["cli"])]);
+        assert_eq!(
+            metadata_of(&manifest(r#"cargo-c = { features = ["cli"] }"#)).unwrap_err(),
+            "Cargo.toml: no version for tool cargo-c"
+        );
     }
 
     /// The lines of a workflow that are not comments, each without its ` #` comment: a
@@ -560,7 +610,7 @@ mod tests {
         assert!(!named.is_empty());
         for spec in named {
             let (tool, version) = spec.split_once('@').expect("tool@version");
-            let pinned = m.tools.iter().find(|(t, _)| t == tool).map(|(_, v)| v.as_str());
+            let pinned = m.tools.iter().find(|t| t.name == tool).map(|t| t.version.as_str());
             assert_eq!(pinned, Some(version), "{tool} in .github/workflows vs [workspace.metadata.xtask.tools]");
         }
         // Every toolchain a workflow installs or names with `+` is the pinned nightly (or the

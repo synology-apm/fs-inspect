@@ -263,7 +263,8 @@ times, owner, mode, the Windows DACL (it may take away the access the others nee
   what is on the volume and the rest as holes; `Error` ends the export;
 - `on_error`: `Abort` (default) or `SkipAndReport`;
 - `names`: `NamePolicy::Escape` is a reversible `%XX`, the same on every host;
-- `system`: files the file system needs (`NodeFlags::SYSTEM`), not exported by default;
+- `system`: files marked `NodeFlags::SYSTEM` and what is below a marked directory, not
+  exported by default;
 - `max_depth`.
 
 ### Rules

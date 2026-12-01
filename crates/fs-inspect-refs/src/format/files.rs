@@ -208,6 +208,19 @@ pub fn row_attributes(key: &[u8], value: &[u8]) -> Option<(u32, u32)> {
     Some((attrs, if attrs & REPARSE_POINT != 0 { u32_at(value, at.1).ok()? } else { 0 }))
 }
 
+/// The key of an Object ID table row: `{u64 0, u64 id}`.
+fn object_key(k: &[u8]) -> Result<(u64, u64)> {
+    Ok((u64_at(k, 0)?, u64_at(k, 8)?))
+}
+
+/// The root of the table an Object ID table row of object `id` lists: a page reference at
+/// `8 + u32 @ 8`, `u32 @ 0x0C` bytes long.
+fn object_root(id: u64, v: &[u8]) -> Result<PageRef> {
+    let off = 8usize.saturating_add(u32_at(v, 8)? as usize);
+    let len = u32_at(v, 0x0C)? as usize;
+    PageRef::parse(slice(v, off, len)?).map_err(|e| Error::corrupt(format!("object {id:#x}: {e}")))
+}
+
 /// A directory table: its object id and root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Directory {
@@ -299,16 +312,32 @@ impl FileReader<'_> {
             if !keep(id) {
                 continue;
             }
-            let off = 8usize.saturating_add(u32_at(v, 8)? as usize);
-            let len = u32_at(v, 0x0C)? as usize;
-            let root =
-                PageRef::parse(slice(v, off, len)?).map_err(|e| Error::corrupt(format!("object {id:#x}: {e}")))?;
             if out.len() as u64 >= self.limits.max_dir_entries {
                 return Err(Error::limit("Object ID table too large"));
             }
-            out.push(Directory { id, root });
+            out.push(Directory { id, root: object_root(id, v)? });
         }
         Ok(out)
+    }
+
+    /// The table the Object ID table at `root` lists for object `id` (`None`: none), found by
+    /// a seek of its B+ tree, whose keys `{u64 0, u64 id}` are in order of id.
+    pub fn object(&self, root: PageRef, id: u64) -> Result<Option<Directory>> {
+        let mut walk = TreeWalk::new(
+            self.reader.clone(),
+            root,
+            Addressing::Virtual,
+            crate::format::layout::table::OBJECT_ID,
+            self.limits,
+        );
+        let order = |a: &[u8], b: &[u8]| Ok(Some(object_key(a)?.cmp(&object_key(b)?)));
+        walk.seek_key(&order, &|k| Ok(Some(object_key(k)?.cmp(&(0, id)))))?;
+        match walk.next_with(&mut |_| {})? {
+            Some((node, i)) if object_key(node.key(i))? == (0, id) => {
+                Ok(Some(Directory { id, root: object_root(id, node.value(i))? }))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// The first row of table `d` (a directory's own record, row 0x10, when it has one).
@@ -374,40 +403,16 @@ impl FileReader<'_> {
     /// against a key on the path cannot be told.
     pub fn seek_walk(&self, d: &Directory, probe: &Key<'_>) -> Result<Option<TreeWalk>> {
         let mut walk = TreeWalk::new(self.reader.clone(), d.root, Addressing::Virtual, d.id, self.limits);
-        let mut unsure = false;
-        // The keys the node descended into lies between (the parent's): low, high.
-        let (mut low, mut high): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
-        walk.seek(&mut |node| {
-            let keys = (0..node.len()).map(|i| Key::parse(node.key(i))).collect::<Option<Vec<_>>>();
-            let keys = keys.ok_or_else(|| Error::corrupt(format!("directory {:#x}: a key too short", d.id)))?;
-            check_order(d.id, &keys, probe, low.as_deref(), high.as_deref())?;
-            // A leaf: its first row not below `probe`. An inner node (each child keyed by its
-            // last key): the first child whose key is not below `probe`.
-            let mut at = keys.len();
-            for (i, k) in keys.iter().enumerate() {
-                match collate(k, probe) {
-                    Some(Ordering::Less) => {}
-                    Some(_) => {
-                        at = i;
-                        break;
-                    }
-                    None => {
-                        unsure = true;
-                        return Ok(node.len());
-                    }
-                }
-            }
-            if node.level > 0 && at < keys.len() {
-                if at > 0 {
-                    low = Some(node.key(at - 1).to_vec());
-                }
-                if keys[at] != Key::Max {
-                    high = Some(node.key(at).to_vec());
-                }
-            }
-            Ok(at)
-        })?;
-        Ok((!unsure).then_some(walk))
+        fn key(dir: u64, k: &[u8]) -> Result<Key<'_>> {
+            Key::parse(k).ok_or_else(|| Error::corrupt(format!("directory {dir:#x}: a key too short")))
+        }
+        // Keys of one type other than `probe`'s are told apart by type only.
+        let order = |a: &[u8], b: &[u8]| {
+            let (a, b) = (key(d.id, a)?, key(d.id, b)?);
+            Ok(if a.ty() == b.ty() && a.ty() != probe.ty() { None } else { collate(&a, &b) })
+        };
+        let told = walk.seek_key(&order, &|k| Ok(collate(&key(d.id, k)?, probe)))?;
+        Ok(told.then_some(walk))
     }
 
     /// The rows of directory `d` whose key collates equal to `probe`, through `f` until it
@@ -664,34 +669,6 @@ impl FileReader<'_> {
         }
         Ok(e)
     }
-}
-
-/// The keys of a node of directory table `dir` in order, and between `low` and `high` (from
-/// its parent: the key of the child before, the node's own; either may equal a key here: rows
-/// equal by upper case), where it can be told: keys of other types than `probe`'s are checked
-/// by type only. An inner node's last key may be [`Key::Max`]: its last child goes on to
-/// `high`.
-fn check_order(dir: u64, keys: &[Key<'_>], probe: &Key<'_>, low: Option<&[u8]>, high: Option<&[u8]>) -> Result<()> {
-    let bad = || Error::corrupt(format!("directory {dir:#x}: keys out of order"));
-    let told = |a: &Key<'_>, b: &Key<'_>| {
-        if a.ty() == b.ty() && a.ty() != probe.ty() { None } else { collate(a, b) }
-    };
-    if keys.windows(2).any(|w| told(&w[0], &w[1]) == Some(Ordering::Greater)) {
-        return Err(bad());
-    }
-    if let (Some(l), Some(first)) = (low, keys.first()) {
-        let l = Key::parse(l).ok_or_else(bad)?;
-        if told(first, &l) == Some(Ordering::Less) {
-            return Err(bad());
-        }
-    }
-    if let (Some(h), Some(last)) = (high, keys.iter().rfind(|k| **k != Key::Max)) {
-        let h = Key::parse(h).ok_or_else(bad)?;
-        if told(last, &h) == Some(Ordering::Greater) {
-            return Err(bad());
-        }
-    }
-    Ok(())
 }
 
 /// ReFS 3.1 to 3.4 named streams: resident, the value (a 3.5-style header, then the data)

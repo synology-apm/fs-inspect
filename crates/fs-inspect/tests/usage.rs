@@ -1,13 +1,19 @@
 //! `FsHandle::usage` from the file systems' free counters (ext, XFS, APFS) agrees with their
 //! maps on every fixture image of them: the free bytes are the map's unused bytes (on ext at
 //! most those: the map also leaves out allocated blocks it need not read). The families are the
-//! testkit's `USAGE_FAMILIES`: a recorded fixture's README names this test for them.
+//! testkit's `USAGE_FAMILIES`: a recorded fixture's README names this test for them. A file
+//! system without counters (NTFS) counts what its map lists unused, without the source's
+//! say on where its data is.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use fs_inspect::Named;
-use fs_inspect::{BlockClass, ByteRange, DiskSet, DiskSpec, OpenOptions, VolumeMapOptions};
+use fs_inspect::io::{MemSource, SourceError};
+use fs_inspect::{BlockClass, BlockSource, ByteRange, DiskSet, DiskSpec, OpenOptions, VolumeMapOptions};
+use fs_inspect_testkit::disk::{self, DiskPart, TableKind};
 use fs_inspect_testkit::sparse::SparseSource;
+use fs_inspect_testkit::{Placement, ROOT, SyntheticVolume, VolumeSpec};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn images() -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
@@ -51,4 +57,60 @@ fn usage_counters_match_the_map() {
         }
     }
     assert!(checked >= 10, "only {checked} volumes checked");
+}
+
+/// A disk image that says its second half holds no data, counting how often it is asked.
+#[derive(Debug)]
+struct HalfEmpty {
+    inner: MemSource,
+    asked: AtomicUsize,
+}
+
+impl BlockSource for HalfEmpty {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        self.inner.read_exact_at(offset, buf)
+    }
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn allocated_in(&self, range: ByteRange) -> Result<Option<Vec<ByteRange>>, SourceError> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let half = self.size() / 2;
+        Ok(Some(fs_inspect::range::intersect([range], [ByteRange::new(0, half)]).collect()))
+    }
+}
+
+/// NTFS keeps no free counter: its usage is what its map lists unused, and the source is not
+/// asked where its data is (that tells the map's data from zero, both used).
+#[test]
+fn usage_without_counters_is_the_map_s_unused_bytes() {
+    let mut v = SyntheticVolume::format(VolumeSpec { clusters: 8192, ..Default::default() });
+    for i in 0..20 {
+        v.create_file(ROOT, &format!("f{i}"), 50_000 + i * 3000, i, Placement::Scattered);
+    }
+    let image = {
+        let s = v.source();
+        s.read_vec(0, s.size() as usize).unwrap()
+    };
+    let d = disk::disk_image(TableKind::Gpt, 512, &[DiskPart::primary(&image)]);
+    let open = || {
+        let src = Arc::new(HalfEmpty { inner: MemSource::new(d.image.clone()), asked: AtomicUsize::new(0) });
+        let set = DiskSet::open(&[DiskSpec::source(src.clone()).raw()], &OpenOptions::default(), None).unwrap();
+        let e = set.volumes(None).unwrap().iter().find(|e| e.fs_kind.is_some()).unwrap().index;
+        (set.open_volume(e, None).unwrap(), src)
+    };
+    let (vol, src) = open();
+    let fs = vol.browse(&fs_inspect::fs::BrowseOptions::default(), None).unwrap();
+    let asked = src.asked.load(Ordering::Relaxed);
+    let u = fs.usage(None).unwrap();
+    assert_eq!(src.asked.load(Ordering::Relaxed), asked, "usage asked the source where its data is");
+    let (vol, _) = open();
+    let total = vol.info().fs.size;
+    let map = vol.map(&VolumeMapOptions::default().with_default_excludes(false), None).unwrap();
+    assert!(map.bytes(BlockClass::Zero) > 0, "the source's empty half is zero in the map");
+    let unused: u64 = fs_inspect::range::intersect(map.ranges(BlockClass::Unused), [ByteRange::new(0, total)])
+        .map(|r| r.length)
+        .sum();
+    assert_eq!((u.free_bytes, u.total_bytes), (unused, total));
+    assert!(unused > 0 && unused < total, "{unused} of {total}");
 }

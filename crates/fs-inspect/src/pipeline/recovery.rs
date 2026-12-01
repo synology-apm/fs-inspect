@@ -28,7 +28,7 @@ pub(crate) struct RecoveryAware {
 
 impl RecoveryAware {
     pub(crate) fn of(vol: &Volume) -> Result<Self> {
-        let on_disk = vol.on_disk().clone();
+        let on_disk = vol.on_disk()?;
         let (recovered, targets) = match vol.recovery()?.replayed() {
             Some(r) => (Some(vol.instance(View::Recovered, Checksums::Verify)?), r.targets()?),
             None => (None, Vec::new()),

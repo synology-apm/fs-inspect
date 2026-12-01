@@ -266,6 +266,11 @@ fn browse_and_read() {
     let mut len = 0u64;
     assert_eq!(fs_inspect_file_get_size(f, &mut len), FS_INSPECT_OK);
     assert_eq!(len, 307_323);
+    // The reads of it worth having in flight: its disk's queue depth.
+    let mut depth = 0usize;
+    assert_eq!(fs_inspect_file_get_queue_depth(f, &mut depth), FS_INSPECT_OK, "{}", last_error());
+    assert_eq!(depth, 4);
+    assert_eq!(fs_inspect_file_get_queue_depth(f, ptr::null_mut()), FS_INSPECT_E_INVALID_ARGUMENT);
     let f_addr = f as usize;
     let read = move |off: u64, n: usize| {
         let mut b = vec![0u8; n];
