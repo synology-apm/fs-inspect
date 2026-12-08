@@ -23,8 +23,8 @@ use fs_inspect_core::bytes::{u16_at, u32_at};
 use fs_inspect_core::ns::kit::{main_stream, name_utf16};
 use fs_inspect_core::read::{ExtentReader, FileReader};
 use fs_inspect_core::{
-    ByteRange, DirEntry, Error, Name, Namespace, NodeId, NodeInfo, NodeKind, Result, RootInfo, Stat, StreamId, Times,
-    Timestamp, Want, WinAttrs,
+    ByteRange, DirEntry, EntryStat, Error, Found, Name, Namespace, NodeId, NodeInfo, NodeKind, Result, RootInfo, Stat,
+    StreamId, Times, Timestamp, Want, WinAttrs,
 };
 use fs_inspect_core::{DirEntryExt, NodeInfoExt, RootInfoExt, StatExt, WantExt};
 use fs_inspect_core::{TimesExt, WinAttrsExt};
@@ -149,18 +149,46 @@ impl FatFs {
 
     /// The stat of `node`, from its directory entry (the root has none).
     fn stat(&self, node: NodeId) -> Result<Stat> {
-        let Some((e, f)) = self.node(node)? else { return Ok(Stat::new(node, NodeKind::Dir, 0)) };
-        let attr = u32::from(f.attr);
-        let mut st = Stat::new(node, kind(attr), u64::from(f.size));
-        st.windows = Some(WinAttrs::new(attr, None, None));
-        st.times = Times::new(
-            fat_time(u16_at(&e, 16)?, u16_at(&e, 14)?, e[13]),
-            fat_time(u16_at(&e, 24)?, u16_at(&e, 22)?, 0),
-            None,
-            fat_time(u16_at(&e, 18)?, 0, 0),
-        );
-        Ok(st)
+        match self.node(node)? {
+            Some((_, f)) => fat_stat(node, &f),
+            None => Ok(Stat::new(node, NodeKind::Dir, 0)),
+        }
     }
+}
+
+/// The stat of `node`, all its directory entry `f` says.
+fn fat_stat(node: NodeId, f: &FatFound) -> Result<Stat> {
+    let (e, attr) = (&f.entry, u32::from(f.attr));
+    let mut st = Stat::new(node, kind(attr), u64::from(f.size));
+    st.windows = Some(WinAttrs::new(attr, None, None));
+    st.times = Times::new(
+        fat_time(u16_at(e, 16)?, u16_at(e, 14)?, e[13]),
+        fat_time(u16_at(e, 24)?, u16_at(e, 22)?, 0),
+        None,
+        fat_time(u16_at(e, 18)?, 0, 0),
+    );
+    Ok(st)
+}
+
+/// The stat of `node`, all its entry set `f` says.
+fn exfat_stat(node: NodeId, f: &ExFound) -> Result<Stat> {
+    let set = &f.file;
+    let attr = u32::from(u16_at(set, 4)?);
+    let mut st = Stat::new(node, kind(attr), f.data_length);
+    st.windows = Some(WinAttrs::new(attr, None, None));
+    st.times = Times::new(
+        exfat_time(u32_at(set, 8)?, set[20], set[22]),
+        exfat_time(u32_at(set, 12)?, set[21], set[23]),
+        None,
+        exfat_time(u32_at(set, 16)?, 0, set[24]),
+    );
+    Ok(st)
+}
+
+/// The copy of an entry's stat its directory entry gives (`stat` the entry's): a damaged one
+/// gives none, the record read for it as for any node.
+fn copy(stat: Result<Stat>) -> Option<EntryStat> {
+    stat.ok().map(|st| EntryStat::from(&st))
 }
 
 impl fs_inspect_core::sealed::Ns for FatFs {}
@@ -174,24 +202,22 @@ impl Namespace for FatFs {
         Ok(info(self.stat(node)?, want))
     }
 
-    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()> {
         let r = self.reader(dir)?.ok_or_else(|| not_a_dir(dir))?;
         self.scan(r, &mut |off, long, short, found| {
-            let e = DirEntry::new(
-                Name::Utf16(long.unwrap_or(short).to_vec()),
-                NodeId::new(0, off),
-                Some(kind(u32::from(found.attr))),
-            );
-            f(e).is_break()
+            let node = NodeId::new(0, off);
+            let e = DirEntry::new(Name::Utf16(long.unwrap_or(short).to_vec()), node, Some(kind(u32::from(found.attr))));
+            f(e, copy(fat_stat(node, &found))).is_break()
         })
     }
 
-    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
         let Some(r) = self.reader(dir)? else { return Ok(None) };
         let Some(want) = name_utf16(name) else { return Ok(None) };
-        Ok(self
-            .find(r, &want)?
-            .map(|(off, name, f)| DirEntry::new(Name::Utf16(name), NodeId::new(0, off), Some(kind(u32::from(f.attr))))))
+        Ok(self.find(r, &want)?.map(|(off, name, f)| {
+            let node = NodeId::new(0, off);
+            (DirEntry::new(Name::Utf16(name), node, Some(kind(u32::from(f.attr)))), copy(fat_stat(node, &f)))
+        }))
     }
 
     fn open(self: Arc<Self>, node: NodeId, stream: StreamId) -> Result<Box<dyn FileReader>> {
@@ -242,19 +268,12 @@ impl ExFatFs {
         Ok(self.node(node)?.map(|(_, f)| f).filter(|f| !f.is_dir))
     }
 
-    /// The stat of `node`, from its directory entry (the root has none).
+    /// The stat of `node`, from its entry set (the root has none).
     fn stat(&self, node: NodeId) -> Result<Stat> {
-        let Some((set, f)) = self.node(node)? else { return Ok(Stat::new(node, NodeKind::Dir, 0)) };
-        let attr = u32::from(u16_at(&set, 4)?);
-        let mut st = Stat::new(node, kind(attr), f.data_length);
-        st.windows = Some(WinAttrs::new(attr, None, None));
-        st.times = Times::new(
-            exfat_time(u32_at(&set, 8)?, set[20], set[22]),
-            exfat_time(u32_at(&set, 12)?, set[21], set[23]),
-            None,
-            exfat_time(u32_at(&set, 16)?, 0, set[24]),
-        );
-        Ok(st)
+        match self.node(node)? {
+            Some((_, f)) => exfat_stat(node, &f),
+            None => Ok(Stat::new(node, NodeKind::Dir, 0)),
+        }
     }
 }
 
@@ -269,27 +288,23 @@ impl Namespace for ExFatFs {
         Ok(info(self.stat(node)?, want))
     }
 
-    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()> {
         let (r, bit) = self.reader(dir)?.ok_or_else(|| not_a_dir(dir))?;
         self.scan(r, &mut |off, units, found| {
-            let e = DirEntry::new(
-                Name::Utf16(units.to_vec()),
-                NodeId::new(0, off | bit),
-                Some(if found.is_dir { NodeKind::Dir } else { NodeKind::File }),
-            );
-            f(e).is_break()
+            let node = NodeId::new(0, off | bit);
+            let kind = if found.is_dir { NodeKind::Dir } else { NodeKind::File };
+            let e = DirEntry::new(Name::Utf16(units.to_vec()), node, Some(kind));
+            f(e, copy(exfat_stat(node, &found))).is_break()
         })
     }
 
-    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
         let Some((r, bit)) = self.reader(dir)? else { return Ok(None) };
         let Some(want) = name_utf16(name) else { return Ok(None) };
         Ok(self.find(r, &want)?.map(|(off, name, f)| {
-            DirEntry::new(
-                Name::Utf16(name),
-                NodeId::new(0, off | bit),
-                Some(if f.is_dir { NodeKind::Dir } else { NodeKind::File }),
-            )
+            let node = NodeId::new(0, off | bit);
+            let kind = if f.is_dir { NodeKind::Dir } else { NodeKind::File };
+            (DirEntry::new(Name::Utf16(name), node, Some(kind)), copy(exfat_stat(node, &f)))
         }))
     }
 

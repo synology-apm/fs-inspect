@@ -15,6 +15,7 @@ use fs_inspect_core::{
     push_bit_runs, push_range,
 };
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::BATCH_BYTES;
 use std::sync::Arc;
 
@@ -27,12 +28,12 @@ pub struct NtfsFs {
     vol: NtfsVolume,
     info: FsInfo,
     /// The `$LogFile` restart area, read once.
-    consistency: std::sync::OnceLock<Consistency>,
+    consistency: fs_inspect_core::settled::Settled<Consistency>,
     /// Whether each directory met is `$Extend` or below it ([`NtfsFs::under_extend`]), by
     /// [`EXTEND_MEMO_BYTES`] at most.
     pub(crate) extend: std::sync::Mutex<fs_inspect_core::memo::Lru<crate::format::attr::Frn, Option<bool>>>,
     /// Where `$Secure:$SDS` holds each security id's descriptor, read the first time one is
-    /// asked for (again after a [`trim`](fs_inspect_core::Namespace::trim)).
+    /// asked for.
     pub(crate) sds: std::sync::Mutex<Option<std::sync::Arc<crate::format::security::SdsIndex>>>,
     /// Where a verification's findings go.
     integrity: fs_inspect_core::Integrity,
@@ -110,7 +111,7 @@ impl NtfsFs {
         Ok(NtfsFs {
             vol,
             info,
-            consistency: std::sync::OnceLock::new(),
+            consistency: fs_inspect_core::settled::Settled::new(),
             extend: std::sync::Mutex::new(fs_inspect_core::memo::Lru::new(EXTEND_MEMO_BYTES)),
             sds: std::sync::Mutex::new(None),
             integrity: ctx.integrity(),
@@ -146,7 +147,7 @@ impl NtfsFs {
             return Ok(());
         }
         let mut data = Vec::new();
-        self.vol.read_stream_into(stream, first_byte, end_byte - first_byte, &mut data)?;
+        self.vol.read_stream_into(stream, first_byte, end_byte - first_byte, &mut data, NO_CONTEXT)?;
         if count.is_multiple_of(64)
             && let Some(b) = data.first_mut()
         {
@@ -227,7 +228,7 @@ impl fs_inspect_core::Filesystem for NtfsFs {
             let readable = valid.saturating_sub(pos).min(BATCH_BYTES.min(need - pos));
             let mut data = Vec::new();
             if readable > 0 {
-                fs.vol.read_stream_into(&stream, pos, readable, &mut data)?;
+                fs.vol.read_stream_into(&stream, pos, readable, &mut data, NO_CONTEXT)?;
             }
             Ok((pos, readable, data))
         });
@@ -257,7 +258,7 @@ impl fs_inspect_core::Filesystem for NtfsFs {
 
     /// The data of files deleted while open (`$Extend\$Deleted`), when the `$LogFile` is clean.
     fn default_ranges(&self) -> fs_inspect_core::Result<Vec<ByteRange>> {
-        if !self.consistency().is_clean() {
+        if !self.consistency()?.is_clean() {
             return Ok(Vec::new());
         }
         let cs = self.vol.geometry().cluster_size as u64;
@@ -279,11 +280,15 @@ impl fs_inspect_core::Filesystem for NtfsFs {
         crate::format::verify::verify(self, scope)
     }
 
-    /// Redo and undo of `$LogFile` (`lfs::recover`), when it is
-    /// not clean.
+    /// Redo and undo of `$LogFile` (`lfs::recover`), when it is not clean.
     fn replay(&self) -> Option<fs_inspect_core::Result<Arc<dyn fs_inspect_core::Replayed>>> {
-        if self.recovered || self.consistency().is_clean() {
+        if self.recovered {
             return None;
+        }
+        match self.consistency() {
+            Ok(c) if c.is_clean() => return None,
+            Ok(_) => {}
+            Err(e) => return Some(Err(e)),
         }
         Some(
             crate::format::lfs::recover::replay(&self.vol, self.cache_bytes, &self.scratch)
@@ -291,10 +296,17 @@ impl fs_inspect_core::Filesystem for NtfsFs {
         )
     }
 
-    fn consistency(&self) -> Consistency {
+    /// A restart area that does not read for damage
+    /// ([lasting](fs_inspect_core::settled::is_lasting)) counts as not clean.
+    fn consistency(&self) -> fs_inspect_core::Result<Consistency> {
         self.consistency
-            .get_or_init(|| {
-                if self.recovered || crate::format::lfs::restart::clean(&self.vol).unwrap_or(false) {
+            .get_or_try_init(|| {
+                let clean = match crate::format::lfs::restart::clean(&self.vol) {
+                    Ok(clean) => clean,
+                    Err(e) if fs_inspect_core::settled::is_lasting(&e) => false,
+                    Err(e) => return Err(e),
+                };
+                Ok(if self.recovered || clean {
                     Consistency::Clean
                 } else {
                     Consistency::Inconsistent {
@@ -302,9 +314,9 @@ impl fs_inspect_core::Filesystem for NtfsFs {
                         allocation_covered: false,
                         notes: Vec::new(),
                     }
-                }
+                })
             })
-            .clone()
+            .cloned()
     }
 }
 
@@ -365,7 +377,7 @@ mod tests {
 
     /// The golden line of a file system's [`Consistency`](fs_inspect_core::Consistency).
     fn consistency_line(fs: &dyn fs_inspect_core::Filesystem) -> String {
-        match fs.consistency() {
+        match fs.consistency().unwrap() {
             fs_inspect_core::Consistency::Clean => "  consistency: clean\n".into(),
             fs_inspect_core::Consistency::Inconsistent { why, .. } => format!("  consistency: inconsistent: {why}\n"),
             fs_inspect_core::Consistency::Unknown(why) => format!("  consistency: unknown: {why}\n"),

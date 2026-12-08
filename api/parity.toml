@@ -175,7 +175,6 @@ c-struct = "fs_inspect_volume_state_info"
 c = "fs_inspect_catalog"
 items.disks = { c = "fs_inspect_catalog_disk_get" }
 items.groups = { c = "fs_inspect_catalog_group_get" }
-items.problems = { c = "fs_inspect_catalog_problem_get" }
 items.volumes = { c = "fs_inspect_catalog_volume_get" }
 
 [types."fs_inspect::catalog::CatalogDisk"]
@@ -190,19 +189,25 @@ items.of = { c = "kind" }
 items.volumes = { c = "fs_inspect_catalog_group_volumes_read" }
 
 [types."fs_inspect::catalog::CatalogMount"]
-c-struct = "fs_inspect_catalog_volume"
-items.at = { c = "mount_at" }
-items.by = { c = "mount_by" }
+c-struct = "fs_inspect_catalog_mount"
+items.at = { c = "at" }
+items.by = { c = "by" }
+items.volume = { c = "volume" }
+
+[types."fs_inspect::catalog::CatalogMounts"]
+c = "fs_inspect_mounts"
+items.mounts = { c = "fs_inspect_mounts_get" }
+items.problems = { c = "fs_inspect_mounts_problem_get" }
 
 [types."fs_inspect::catalog::CatalogRoot"]
 items.fs = { c = "fs_inspect_disks_browse" }
+items.fs_kind = { c = "fs_inspect_disks_browse" }
 items.node = { c = "fs_inspect_disks_browse" }
 
 [types."fs_inspect::catalog::CatalogVolume"]
 c = "fs_inspect_catalog_volume"
 c-struct = "fs_inspect_catalog_volume"
 items.disks = { c = "fs_inspect_catalog_volume_disks_read" }
-items.mount = { c = "mount_at" }
 
 [types."fs_inspect::catalog::CatalogVolumeId"]
 rust-only = "a catalog volume's identity as a type: the bindings give its text (CatalogVolume.id)"
@@ -289,6 +294,7 @@ items.position = { c = "fs_inspect_dir_get_position" }
 
 [types."fs_inspect::fs::DirOptions"]
 c-struct = "fs_inspect_dir_options"
+items.entry_stat = { c = "flags" }
 items.want = { c = "flags" }
 
 [types."fs_inspect::fs::File"]
@@ -296,6 +302,7 @@ c = "fs_inspect_file"
 items.copy_range = { py = "copy_into" }
 items.extents = { c = "fs_inspect_file_extents_new" }
 items.queue_depth = { c = "fs_inspect_file_get_queue_depth" }
+items.read_context = { py = "with_read_context", c = "fs_inspect_file_with_read_context" }
 items.size = { c = "fs_inspect_file_get_size" }
 items.stat = { c = "fs_inspect_file_get_stat" }
 
@@ -327,6 +334,7 @@ items.is_empty = { py = "__len__", c = "fs_inspect_listing_count" }
 items.is_whole = { c = "fs_inspect_listing_get_info" }
 items.len = { py = "__len__", c = "fs_inspect_listing_count" }
 items.memory_bytes = { c = "fs_inspect_listing_get_info" }
+items.of_lookup = { py = "-", c = "fs_inspect_fs_lookup" }
 items.order = { c = "fs_inspect_listing_order_read" }
 items.siblings = { c = "fs_inspect_listing_siblings_read" }
 
@@ -348,11 +356,11 @@ c-struct = "fs_inspect_usage"
 
 [types."fs_inspect::fs::WalkEntry"]
 c-struct = "fs_inspect_walk_entry"
-items.entry = { c = "node" }
-items.info = { c = "stat" }
+items.listed = { c = "node" }
 
 [types."fs_inspect::fs::WalkOptions"]
 c-struct = "fs_inspect_walk_options"
+items.entry_stat = { c = "flags" }
 items.on_error = { c = "flags" }
 items.want = { c = "flags" }
 
@@ -458,6 +466,13 @@ items.provider_data = { c = "fs_inspect_fs_read_cloud_data" }
 c-struct = "fs_inspect_dir_entry"
 items.unnamed = { py = "-", c = "- C names an export's items by node (fs_inspect_node) alone" }
 
+[types."fs_inspect_core::ns::EntryStat"]
+c-struct = "fs_inspect_entry_stat"
+items.unix = { c = "unix_mode" }
+
+[types."fs_inspect_core::ns::InfoSink"]
+rust-only = "what a driver's node_infos gives each info to: an extension point of Rust's (unstable::driver)"
+
 [types."fs_inspect_core::ns::NodeFlags"]
 items.bits = { py = "-", c = "- C reads and passes the bits themselves" }
 items.contains = { c = "- bit-set helper; C tests FS_INSPECT_NODE_FLAG_* bits" }
@@ -543,6 +558,10 @@ items.is_empty = { c = "- range arithmetic on two plain fields, written in C dir
 items.new = { c = "- range arithmetic on two plain fields, written in C directly" }
 items.shifted = { c = "- range arithmetic on two plain fields, written in C directly" }
 
+[types."fs_inspect_io::CallGate"]
+c = "- a source tool for Rust implementers: a C caller's reader is fs_inspect_source_ops"
+rust-only = "source tools for Rust implementers"
+
 [types."fs_inspect_io::CountingSource"]
 rust-only = "internal to IoStats"
 
@@ -568,10 +587,16 @@ rust-only = "a source in memory: Rust's source tools"
 c = "- a source tool for Rust implementers: a C caller's reader is fs_inspect_source_ops"
 rust-only = "source tools for Rust implementers"
 
+[types."fs_inspect_io::ReadContext"]
+rust-only = "a caller's read context as Rust holds it: Python passes any object, C a void *"
+
 [types."fs_inspect_io::ReadEvent"]
 c-struct = "fs_inspect_read_event"
 items.start = { c = "start_ns" }
 items.took = { c = "took_ns" }
+
+[types."fs_inspect_io::RunBuf"]
+rust-only = "a run of a Rust source's read_batch: a source written in Python gets (offset, view, parts) tuples, one in C fs_inspect_run"
 
 [types."fs_inspect_io::cancel::CancelSource"]
 c = "- a source tool for Rust implementers: cancel reaches a C caller's reader through the call's fs_inspect_cancel"
@@ -634,8 +659,6 @@ rust-only = "a Rust source's error: a source written in Python raises FsInspectE
 
 [python-extra]
 "AclEntry.replace" = "a copy with some fields changed"
-Answer = "the Rust enum Answer as a class: its kind (AnswerKind) and its variants' fields"
-AnswerKind = "the tags of the Rust enum Answer (the registry's kind())"
 "AreaContent.kind" = "the enum's tag (the registry's kind(), AreaContentKind)"
 AreaContentKind = "the tags of the Rust enum AreaContent (the registry's kind())"
 BlockClass = "the Rust enum BlockClass (the registry's members): it has no methods of its own"
@@ -646,8 +669,6 @@ Bound = "the Rust enum Bound (the registry's members): it has no methods of its 
 "BrowseOptions.replace" = "a copy with some fields changed"
 "ByteRange.replace" = "a copy with some fields changed"
 CancelledError = "the exception of ErrorKind::CANCELLED: raised and caught by its class"
-CatalogProblem = "the Rust enum CatalogProblem as a class: its kind (CatalogProblemKind) and its variants' fields"
-CatalogProblemKind = "the tags of the Rust enum CatalogProblem (the registry's kind())"
 CatalogState = "the Rust enum CatalogState as a class: its kind (CatalogStateKind) and its variants' fields"
 CatalogStateKind = "the tags of the Rust enum CatalogState (the registry's kind())"
 Checksums = "the Rust enum Checksums (the registry's members): it has no methods of its own"
@@ -714,6 +735,8 @@ MountBy = "the Rust enum MountBy as a class: its kind (MountByKind) and its vari
 MountByKind = "the tags of the Rust enum MountBy (the registry's kind())"
 MountPoint = "the Rust enum MountPoint as a class: its kind (MountPointKind) and its variants' fields"
 MountPointKind = "the tags of the Rust enum MountPoint (the registry's kind())"
+MountsProblem = "the Rust enum MountsProblem as a class: its kind (MountsProblemKind) and its variants' fields"
+MountsProblemKind = "the tags of the Rust enum MountsProblem (the registry's kind())"
 "Name.raw" = "the bytes as stored (the Name enum's Bytes or UTF-16 units)"
 "Name.text" = "the name as a lossless str (surrogateescape / surrogatepass) for os functions"
 NoSpaceError = "the exception of ErrorKind::NO_SPACE: raised and caught by its class"
@@ -793,7 +816,6 @@ fs_inspect_cancel_free = "frees a cancel token"
 fs_inspect_catalog_disk_count = "how many disks fs_inspect_catalog_disk_get takes"
 fs_inspect_catalog_free = "frees a catalog"
 fs_inspect_catalog_group_count = "how many groups fs_inspect_catalog_group_get takes"
-fs_inspect_catalog_problem_count = "how many problems fs_inspect_catalog_problem_get takes"
 fs_inspect_catalog_volume_count = "how many volumes fs_inspect_catalog_volume_get takes"
 fs_inspect_containers_count = "the length of a containers snapshot"
 fs_inspect_containers_free = "frees a containers snapshot"
@@ -839,6 +861,9 @@ fs_inspect_members_free = "frees a member snapshot"
 fs_inspect_members_get = "one member of a snapshot"
 fs_inspect_metadata_report_free = "frees the metadata report handle"
 fs_inspect_metadata_report_skipped_count = "how many skipped facets fs_inspect_metadata_report_skipped_get takes"
+fs_inspect_mounts_count = "how many mounts fs_inspect_mounts_get takes"
+fs_inspect_mounts_free = "frees a mounts handle"
+fs_inspect_mounts_problem_count = "how many problems fs_inspect_mounts_problem_get takes"
 fs_inspect_names_count = "count of the snapshot of a node's names"
 fs_inspect_names_free = "frees the snapshot"
 fs_inspect_names_get = "name i of the snapshot"

@@ -22,7 +22,7 @@ Run `cargo xtask test-fast` before every commit and `cargo xtask test` before a 
 check green. `test` includes the coverage gate: a change brings the tests for the code it adds
 ([code coverage](docs/contributing/testing.md#code-coverage)). After changing a workflow, run
 `cargo xtask act` (Docker and [act](https://github.com/nektos/act)) for the jobs a Linux runner
-can reproduce.
+can reproduce (`-j build` for `release.yml`).
 
 ## Commits and pull requests
 

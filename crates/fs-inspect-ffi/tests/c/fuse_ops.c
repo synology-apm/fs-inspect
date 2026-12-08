@@ -58,6 +58,26 @@ static fs_inspect_node node_of(uint64_t ino) { return nodes[ino - 1]; }
 static fs_inspect_fs *fs;
 static uint64_t paths, files, dirs, links, bytes_read, xattr_count, unavailable;
 
+/* FUSE lookup: entry `name` (`len` bytes, `flags`) of `dir` and its stat, in one call: the
+   one-entry listing a lookup with FS_INSPECT_DIR_FLAG_STAT gives. */
+static fs_inspect_status lookup(fs_inspect_node dir, const uint8_t *name, size_t len, uint32_t flags,
+                                fs_inspect_node *node, fs_inspect_stat *st) {
+    fs_inspect_dir_options o = {.struct_size = sizeof o, .flags = FS_INSPECT_DIR_FLAG_STAT};
+    fs_inspect_listing *l = NULL;
+    fs_inspect_status s = fs_inspect_fs_lookup(fs, dir, name, len, flags, &o, &l, NULL, NULL);
+    if (s != FS_INSPECT_OK) return s;
+    fs_inspect_dir_entry e;
+    size_t n = 0;
+    s = fs_inspect_listing_read(l, 0, &e, 1, sizeof e, &n);
+    if (s == FS_INSPECT_OK) {
+        if (n != 1 || !e.stat) abort();
+        *node = e.node;
+        *st = *e.stat;
+    }
+    fs_inspect_listing_free(l);
+    return s;
+}
+
 /* What readdirplus gave for one entry, copied out of the library's batch. */
 struct listed {
     char *name;
@@ -164,15 +184,13 @@ static int list(uint64_t ino, const char *path, int depth) {
         struct listed *l = &all[i];
         /* lookup by the listed text and by the bytes stored (what the kernel hands over). */
         fs_inspect_node a, b;
-        fs_inspect_stat sa = {.struct_size = sizeof sa}, sb = {.struct_size = sizeof sb};
-        CHECK(fs_inspect_fs_lookup(fs, node_of(ino), (const uint8_t *)l->name, strlen(l->name), 0, &a, NULL));
-        CHECK(fs_inspect_fs_stat(fs, a, &sa, NULL));
+        fs_inspect_stat sa, sb;
+        CHECK(lookup(node_of(ino), (const uint8_t *)l->name, strlen(l->name), 0, &a, &sa));
         /* The name the adapter handed the kernel: the bytes stored where names are bytes, the
            text where they are UTF-16; the kernel hands it back. */
         const uint8_t *kname = l->encoding == FS_INSPECT_NAME_BYTES ? l->raw : (const uint8_t *)l->name;
         size_t klen = l->encoding == FS_INSPECT_NAME_BYTES ? l->raw_len : strlen(l->name);
-        CHECK(fs_inspect_fs_lookup(fs, node_of(ino), kname, klen, FS_INSPECT_LOOKUP_FLAG_RAW, &b, NULL));
-        CHECK(fs_inspect_fs_stat(fs, b, &sb, NULL));
+        CHECK(lookup(node_of(ino), kname, klen, FS_INSPECT_LOOKUP_FLAG_RAW, &b, &sb));
         if (a.id != l->node.id || b.id != l->node.id || sa.node.id != l->node.id)
             return fail("lookup found another node than the listing", 0);
         if (sa.size != l->st.size || sa.kind != l->st.kind || sb.unix_mode.mode != l->st.unix_mode.mode)
@@ -190,8 +208,9 @@ static int list(uint64_t ino, const char *path, int depth) {
     free(all);
 
     fs_inspect_node none;
+    fs_inspect_stat none_st;
     static const uint8_t missing[] = "no such name \x01";
-    fs_inspect_status s = fs_inspect_fs_lookup(fs, node_of(ino), missing, sizeof missing - 1, 0, &none, NULL);
+    fs_inspect_status s = lookup(node_of(ino), missing, sizeof missing - 1, 0, &none, &none_st);
     if (s != FS_INSPECT_E_NOT_FOUND) return fail("lookup of a missing name", s);
     return 0;
 }

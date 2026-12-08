@@ -8,6 +8,7 @@ use fs_inspect_core::{
     CloudProvider, DriverContext, ErrorKind, Hydration, LinkTarget, Name, Namespace, NodeId, RootKind, StreamId,
     VolumePath, ns,
 };
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{DynSource, OffsetSource};
 use fs_inspect_testkit::SparseSource;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ fn open(src: DynSource) -> Arc<ApfsFs> {
 fn read(fs: &Arc<ApfsFs>, node: NodeId) -> fs_inspect_core::Result<Vec<u8>> {
     let r = fs.clone().open(node, StreamId::MAIN)?;
     let mut b = vec![0u8; r.len() as usize];
-    r.read_exact_at(0, &mut b)?;
+    r.read_exact_at(0, &mut b, NO_CONTEXT)?;
     Ok(b)
 }
 

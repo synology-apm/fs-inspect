@@ -80,13 +80,13 @@ fn a_listing_stops_at_the_row_limit_and_a_directory_is_only_a_kind() {
     let fs = with_docs(40, 30);
     let ns = fs.clone().namespace().unwrap();
     let root = ns.roots().unwrap()[0].node;
-    let docs = ns.lookup(root, &Name::new("docs")).unwrap().unwrap().node;
+    let docs = ns.lookup(root, &Name::new("docs")).unwrap().unwrap().0.node;
     let e = fs_inspect_core::ns::list(&*ns, docs).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Limit, "{e}");
     assert!(e.to_string().contains("directory 0x701: more than 30 rows"), "{e}");
     let fs = with_docs(40, 100);
     let ns = fs.clone().namespace().unwrap();
-    let docs = ns.lookup(root, &Name::new("docs")).unwrap().unwrap().node;
+    let docs = ns.lookup(root, &Name::new("docs")).unwrap().unwrap().0.node;
     assert_eq!(fs_inspect_core::ns::list(&*ns, docs).unwrap().len(), 40);
 
     // A directory's facets: its kind, no streams, no link, its names not kept with it.
@@ -108,8 +108,8 @@ fn requests_for_what_is_not_there() {
     let fs = with_docs(2, 100);
     let ns = fs.clone().namespace().unwrap();
     let root = ns.roots().unwrap()[0].node;
-    let docs = ns.lookup(root, &Name::new("docs")).unwrap().unwrap().node;
-    let f = ns.lookup(docs, &Name::new("f00.txt")).unwrap().unwrap().node;
+    let docs = ns.lookup(root, &Name::new("docs")).unwrap().unwrap().0.node;
+    let f = ns.lookup(docs, &Name::new("f00.txt")).unwrap().unwrap().0.node;
     assert!(ns.clone().open(f, StreamId::MAIN).is_ok());
     assert_eq!(ns.clone().open(docs, StreamId::MAIN).err().unwrap().kind(), ErrorKind::InvalidArgument);
     assert_eq!(ns.clone().open(f, StreamId::new(3)).err().unwrap().kind(), ErrorKind::NotFound);

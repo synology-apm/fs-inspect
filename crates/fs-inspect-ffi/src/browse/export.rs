@@ -49,6 +49,9 @@ pub struct FsInspectExportOptions {
     /// Levels of directories listed below each item (1: what each holds, nothing deeper);
     /// 0: all.
     pub max_depth: u32,
+    /// Handed to the source's `read_at` and `read_batch` with each read of the files' bytes
+    /// (NULL: none); the caller keeps what it points to alive for the export.
+    pub read_context: *mut std::ffi::c_void,
 }
 
 crate::sized_struct!(FsInspectExportOptions, max_depth);
@@ -67,6 +70,7 @@ impl Default for FsInspectExportOptions {
             cloud: 0,
             zip: 0,
             max_depth: 0,
+            read_context: std::ptr::null_mut(),
         }
     }
 }
@@ -86,7 +90,8 @@ fn export_options(p: *const FsInspectExportOptions) -> FfiResult<Export> {
         .with_security(!has(FS_INSPECT_EXPORT_FLAG_NO_SECURITY))
         .with_metadata(!has(FS_INSPECT_EXPORT_FLAG_NO_METADATA))
         .with_system(has(FS_INSPECT_EXPORT_FLAG_SYSTEM))
-        .with_max_depth((o.max_depth != 0).then_some(o.max_depth as usize));
+        .with_max_depth((o.max_depth != 0).then_some(o.max_depth as usize))
+        .with_read_context(crate::source::read_context(o.read_context));
     if let Some(v) = opt_enum_arg::<Streams>(o.streams, "opts.streams")? {
         opts = opts.with_streams(v);
     }

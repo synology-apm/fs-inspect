@@ -26,7 +26,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -63,7 +63,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
 zstd = { version = "0.14.3", default-features = false }
-lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lzfse_rust = "0.2.1"
 tracing = "0.1"
@@ -71,14 +71,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 proptest = "1.5"
 tempfile = "3"
 assert_cmd = "2"
-sha2 = "0.10"
-toml = "0.9"
+sha2 = "0.11"
+toml = "1"
 tar = { version = "0.4.46", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 smallvec = { version = "1.13", features = ["union", "const_generics"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 libc = "0.2"
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Security_Authorization",

@@ -1,10 +1,12 @@
 //! `_fixture_disk(path)`: a disk spec over one of the repository's `.fsbs` fixtures,
-//! `_fixture_image(path)`: its bytes, and `_error_and_text(...)`: a library error as raised
-//! and its text, for the package's own tests through `fs_inspect._testing`
+//! `_fixture_image(path)`: its bytes, `_error_and_text(...)`: a library error as raised
+//! and its text, and `_loop_waits()`: where the calls that may wait made on an event loop's
+//! thread were made, for the package's own tests through `fs_inspect._testing`
 //! (the `testkit` feature; release wheels do not have it).
 
 use std::sync::Arc;
 
+use fs_inspect::NO_CONTEXT;
 use pyo3::prelude::*;
 
 #[pyfunction(name = "_fixture_disk")]
@@ -22,8 +24,8 @@ fn fixture_image(py: Python<'_>, path: &str) -> PyResult<Image> {
     use fs_inspect::BlockSource;
     let src = fs_inspect_testkit::sparse::SparseSource::open(fs_inspect_testkit::fixture(path));
     let len = src.size();
-    let bytes =
-        crate::values::detached(py, || src.read_vec(0, len as usize)).map_err(|e| crate::errors::to_py(py, &e))?;
+    let bytes = crate::values::detached_reading(py, || src.read_vec(0, len as usize, NO_CONTEXT))?
+        .map_err(|e| crate::errors::to_py(py, &e))?;
     let ranges = src
         .allocated_in(fs_inspect::ByteRange::new(0, len))
         .map_err(|e| crate::errors::to_py(py, &e.into()))?
@@ -56,9 +58,16 @@ fn error_and_text(
     Ok((crate::errors::value(py, &e), e.to_string()))
 }
 
+/// [`crate::values::loop_waits`].
+#[pyfunction(name = "_loop_waits")]
+fn loop_waits() -> Vec<String> {
+    crate::values::loop_waits()
+}
+
 /// Sets them on `m` as private attributes, out of its `__all__`.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.setattr("_error_and_text", wrap_pyfunction!(error_and_text, m)?)?;
     m.setattr("_fixture_disk", wrap_pyfunction!(fixture_disk, m)?)?;
-    m.setattr("_fixture_image", wrap_pyfunction!(fixture_image, m)?)
+    m.setattr("_fixture_image", wrap_pyfunction!(fixture_image, m)?)?;
+    m.setattr("_loop_waits", wrap_pyfunction!(loop_waits, m)?)
 }

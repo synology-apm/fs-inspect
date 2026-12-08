@@ -1,5 +1,6 @@
 //! [`AlignedSource`]: byte-addressable reads over a source that needs aligned ones.
 
+use crate::ReadContext;
 use crate::SourceError;
 use crate::batch::BATCH_BYTES;
 use crate::{BlockSource, ByteRange, check_range};
@@ -13,10 +14,11 @@ use std::ops::Range;
 /// scratch buffer. Past [`BATCH_BYTES`] the aligned middle is read straight into the caller's
 /// buffer instead, and only a partial first and last block through the scratch buffer.
 ///
-/// [`read_parts`](BlockSource::read_parts) keeps its parts: aligned ones are passed on as they
-/// are; others are widened to whole blocks (overlapping ones merged) and read the same way, the
-/// span around them through the scratch buffer up to [`BATCH_BYTES`], past it the middle in
-/// place and the edge blocks through the scratch buffer.
+/// A [`read_batch`](BlockSource::read_batch) is handed on as one batch and keeps its parts:
+/// aligned runs are passed on as they are; others have their parts widened to whole blocks
+/// (overlapping ones merged) and read the same way, the span around them through scratch up
+/// to [`BATCH_BYTES`], past it the middle in place and the edge blocks through scratch; the
+/// spans of runs that share a block are merged, so the block is read once.
 pub struct AlignedSource<S> {
     inner: S,
     align: u64,
@@ -60,10 +62,10 @@ impl<S: BlockSource> AlignedSource<S> {
     /// Copy `[pos, pos + out.len())`, all inside `[block, block + span)` (`block` aligned),
     /// from one read of that span (cut at the end of the source: a source whose length is not
     /// a multiple of the alignment ends with a short block).
-    fn partial(&self, block: u64, span: u64, pos: u64, out: &mut [u8]) -> Result<(), SourceError> {
+    fn partial(&self, block: u64, span: u64, pos: u64, out: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         let n = span.min(self.inner.size() - block) as usize;
         with_scratch(n, |s| {
-            self.inner.read_exact_at(block, s)?;
+            self.inner.read_exact_at(block, s, ctx)?;
             let rel = (pos - block) as usize;
             out.copy_from_slice(&s[rel..rel + out.len()]);
             Ok(())
@@ -98,7 +100,7 @@ fn rel_parts(wide: &[Range<u64>], from: u64, to: u64) -> Vec<Range<usize>> {
 }
 
 impl<S: BlockSource> BlockSource for AlignedSource<S> {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         check_range(offset, buf.len(), self.inner.size())?;
         let a = self.align;
         let end = offset + buf.len() as u64;
@@ -106,27 +108,27 @@ impl<S: BlockSource> BlockSource for AlignedSource<S> {
             return Ok(());
         }
         if a <= 1 || (offset.is_multiple_of(a) && self.on_boundary(end)) {
-            return self.inner.read_exact_at(offset, buf);
+            return self.inner.read_exact_at(offset, buf, ctx);
         }
         let first = offset / a * a;
         let span = end.div_ceil(a) * a - first;
         if span <= BATCH_BYTES {
-            return self.partial(first, span, offset, buf);
+            return self.partial(first, span, offset, buf, ctx);
         }
         // [offset, mid_start) | [mid_start, mid_end) aligned | [mid_end, end)
         let mid_start = offset.div_ceil(a) * a;
         let mid_end = (end / a * a).max(mid_start);
         let head = (mid_start.min(end) - offset) as usize;
         if head > 0 {
-            self.partial(first, a, offset, &mut buf[..head])?;
+            self.partial(first, a, offset, &mut buf[..head], ctx)?;
         }
         if mid_end > mid_start {
             let (s, e) = ((mid_start - offset) as usize, (mid_end - offset) as usize);
-            self.inner.read_exact_at(mid_start, &mut buf[s..e])?;
+            self.inner.read_exact_at(mid_start, &mut buf[s..e], ctx)?;
         }
         if end > mid_end {
             let s = (mid_end - offset) as usize;
-            self.partial(mid_end, a, mid_end, &mut buf[s..])?;
+            self.partial(mid_end, a, mid_end, &mut buf[s..], ctx)?;
         }
         Ok(())
     }
@@ -145,55 +147,123 @@ impl<S: BlockSource> BlockSource for AlignedSource<S> {
     fn allocated_in(&self, range: ByteRange) -> Result<Option<Vec<ByteRange>>, SourceError> {
         self.inner.allocated_in(range)
     }
-    fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[Range<usize>]) -> Result<(), SourceError> {
-        check_range(offset, buf.len(), self.inner.size())?;
-        let a = self.align;
-        let end = offset + buf.len() as u64;
-        if buf.is_empty() {
-            return Ok(());
+    fn read_batch(&self, runs: &mut [crate::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+        let (a, size) = (self.align, self.inner.size());
+        for r in runs.iter() {
+            check_range(r.offset, r.buf.len(), size)?;
         }
-        let aligned = offset.is_multiple_of(a)
-            && self.on_boundary(end)
-            && parts
-                .iter()
-                .all(|p| self.on_boundary(offset + p.start as u64) && self.on_boundary(offset + p.end as u64));
-        if a <= 1 || aligned {
-            return self.inner.read_parts(offset, buf, parts);
+        let mut plans = Vec::with_capacity(runs.len());
+        // Absolute spans read through scratch, with the absolute ranges of them wanted.
+        let mut scratch: Vec<(Range<u64>, Vec<Range<u64>>)> = Vec::new();
+        for r in runs.iter() {
+            if r.buf.is_empty() || r.parts.is_empty() {
+                plans.push(Plan::Skip);
+                continue;
+            }
+            if a <= 1 || self.is_aligned(r.offset, r.buf.len(), r.parts) {
+                plans.push(Plan::Aligned);
+                continue;
+            }
+            let end = r.offset + r.buf.len() as u64;
+            let wide = self.widened(r.offset, r.parts);
+            let (lo, hi) = (wide[0].start, wide[wide.len() - 1].end);
+            if hi - lo <= BATCH_BYTES {
+                scratch.push((lo..hi, wide));
+                plans.push(Plan::Widened { middle: end..end, parts: Vec::new() });
+                continue;
+            }
+            let mid_start = r.offset.div_ceil(a) * a;
+            let mid_end = if end == size { end } else { end / a * a }.max(mid_start);
+            let block = |b: u64| b..(b + a).min(size);
+            let rel = |p: &Range<usize>| (r.offset + p.start as u64, r.offset + p.end as u64);
+            if r.parts.first().map(rel).is_some_and(|(s, _)| s < mid_start) {
+                let b = block(r.offset / a * a);
+                scratch.push((b.clone(), vec![b]));
+            }
+            if r.parts.last().map(rel).is_some_and(|(_, e)| e > mid_end) {
+                let b = block(mid_end);
+                scratch.push((b.clone(), vec![b]));
+            }
+            let parts = rel_parts(&wide, mid_start, mid_end);
+            plans.push(Plan::Widened { middle: mid_start..mid_end, parts });
         }
-        let wide = self.widened(offset, parts);
-        let (Some(first), Some(last)) = (wide.first(), wide.last()) else {
-            return Ok(());
-        };
-        let (lo, hi) = (first.start, last.end);
-        if hi - lo <= BATCH_BYTES {
-            // The span around the parts, through the scratch buffer.
-            return with_scratch((hi - lo) as usize, |s| {
-                self.inner.read_parts(lo, s, &rel_parts(&wide, lo, hi))?;
-                for p in parts {
-                    let at = (offset + p.start as u64 - lo) as usize;
-                    buf[p.clone()].copy_from_slice(&s[at..at + p.len()]);
+        scratch.sort_by_key(|(span, _)| span.start);
+        let mut merged: Vec<(Range<u64>, Vec<Range<u64>>)> = Vec::with_capacity(scratch.len());
+        for (span, wide) in scratch {
+            match merged.last_mut() {
+                Some((last, parts)) if span.start < last.end => {
+                    last.end = last.end.max(span.end);
+                    for w in wide {
+                        match parts.last_mut() {
+                            Some(p) if w.start <= p.end => p.end = p.end.max(w.end),
+                            _ => parts.push(w),
+                        }
+                    }
                 }
-                Ok(())
-            });
+                _ => merged.push((span, wide)),
+            }
         }
-        // [offset, mid_start) | [mid_start, mid_end) aligned, in place | [mid_end, end)
-        let mid_start = offset.div_ceil(a) * a;
-        let mid_end = if end == self.inner.size() { end } else { (end / a * a).max(mid_start) };
-        let mid_end = mid_end.max(mid_start);
-        let head = (mid_start.min(end) - offset) as usize;
-        if head > 0 && parts.first().is_some_and(|p| p.start < head) {
-            self.partial(offset / a * a, a, offset, &mut buf[..head])?;
+        let mut bufs: Vec<Vec<u8>> = merged.iter().map(|(s, _)| vec![0u8; (s.end - s.start) as usize]).collect();
+        let rels: Vec<Vec<Range<usize>>> = merged.iter().map(|(s, w)| rel_parts(w, s.start, s.end)).collect();
+        {
+            let mut batch = Vec::with_capacity(runs.len() + merged.len());
+            for (r, plan) in runs.iter_mut().zip(&plans) {
+                match plan {
+                    Plan::Aligned => batch.push(crate::RunBuf { offset: r.offset, buf: &mut *r.buf, parts: r.parts }),
+                    Plan::Widened { middle, parts } if !parts.is_empty() => {
+                        let (s, e) = ((middle.start - r.offset) as usize, (middle.end - r.offset) as usize);
+                        batch.push(crate::RunBuf { offset: middle.start, buf: &mut r.buf[s..e], parts });
+                    }
+                    _ => {}
+                }
+            }
+            for (((span, _), buf), parts) in merged.iter().zip(&mut bufs).zip(&rels) {
+                batch.push(crate::RunBuf { offset: span.start, buf, parts });
+            }
+            batch.sort_by_key(|r| r.offset);
+            if !batch.is_empty() {
+                self.inner.read_batch(&mut batch, ctx)?;
+            }
         }
-        let middle = rel_parts(&wide, mid_start, mid_end);
-        if !middle.is_empty() {
-            let (s, e) = ((mid_start - offset) as usize, (mid_end - offset) as usize);
-            self.inner.read_parts(mid_start, &mut buf[s..e], &middle)?;
-        }
-        let tail = (mid_end - offset) as usize;
-        if end > mid_end && parts.last().is_some_and(|p| p.end > tail) {
-            self.partial(mid_end, a, mid_end, &mut buf[tail..])?;
+        // The bytes of each widened run outside its middle, from the scratch spans.
+        for (r, plan) in runs.iter_mut().zip(&plans) {
+            let Plan::Widened { middle, .. } = plan else { continue };
+            for p in r.parts {
+                let (s, e) = (r.offset + p.start as u64, r.offset + p.end as u64);
+                for (from, to) in [(s, e.min(middle.start)), (s.max(middle.end), e)] {
+                    if from >= to {
+                        continue;
+                    }
+                    let j = merged.partition_point(|(span, _)| span.start <= from) - 1;
+                    let at = (from - merged[j].0.start) as usize;
+                    let dst = (from - r.offset) as usize;
+                    let n = (to - from) as usize;
+                    r.buf[dst..dst + n].copy_from_slice(&bufs[j][at..at + n]);
+                }
+            }
         }
         Ok(())
+    }
+}
+
+/// How [`AlignedSource::read_batch`] reads one run.
+enum Plan {
+    /// Nothing to read.
+    Skip,
+    /// Handed on as it is.
+    Aligned,
+    /// Its `middle` (absolute, aligned; empty when it is all read through scratch) read in
+    /// place for `parts` (ranges of the middle), the rest of its parts from scratch spans.
+    Widened { middle: Range<u64>, parts: Vec<Range<usize>> },
+}
+
+impl<S: BlockSource> AlignedSource<S> {
+    /// Whether the run at `offset` and its parts start and end on the alignment.
+    fn is_aligned(&self, offset: u64, len: usize, parts: &[Range<usize>]) -> bool {
+        offset.is_multiple_of(self.align)
+            && self.on_boundary(offset + len as u64)
+            && (parts.iter())
+                .all(|p| self.on_boundary(offset + p.start as u64) && self.on_boundary(offset + p.end as u64))
     }
 }
 
@@ -208,12 +278,13 @@ impl<S> std::fmt::Debug for AlignedSource<S> {
 mod tests {
     use super::*;
     use crate::MemSource;
+    use crate::NO_CONTEXT;
     use proptest::prelude::*;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Source that takes only aligned reads (and a short read ending at its end), and counts
-    /// the bytes and the reads. Its `read_parts` reads the parts alone and records them.
+    /// the bytes and the reads. Its `read_batch` reads the parts alone and records each run.
     #[derive(Debug)]
     struct Strict(MemSource, AtomicUsize, AtomicUsize, Mutex<Vec<(u64, Vec<Range<usize>>)>>);
     impl Strict {
@@ -224,11 +295,11 @@ mod tests {
         }
     }
     impl BlockSource for Strict {
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
             self.check(offset, buf.len());
             self.1.fetch_add(buf.len(), Ordering::Relaxed);
             self.2.fetch_add(1, Ordering::Relaxed);
-            self.0.read_exact_at(offset, buf)
+            self.0.read_exact_at(offset, buf, ctx)
         }
         fn size(&self) -> u64 {
             self.0.size()
@@ -236,11 +307,13 @@ mod tests {
         fn alignment(&self) -> u32 {
             512
         }
-        fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[Range<usize>]) -> Result<(), SourceError> {
-            self.check(offset, buf.len());
-            self.3.lock().unwrap().push((offset, parts.to_vec()));
-            for (o, b) in crate::parts_of(offset, buf, parts) {
-                self.read_exact_at(o, b)?;
+        fn read_batch(&self, runs: &mut [crate::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+            for r in runs.iter_mut() {
+                self.check(r.offset, r.buf.len());
+                self.3.lock().unwrap().push((r.offset, r.parts.to_vec()));
+                for (o, b) in crate::parts_of(r.offset, r.buf, r.parts) {
+                    self.read_exact_at(o, b, ctx)?;
+                }
             }
             Ok(())
         }
@@ -260,10 +333,10 @@ mod tests {
         let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
         let src = strict(&data);
         let mut b = vec![0u8; 1000];
-        src.read_exact_at(13, &mut b).unwrap();
+        src.read_exact_at(13, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(&b[..], &data[13..1013]);
         let mut b = vec![0u8; 7];
-        src.read_exact_at(4089, &mut b).unwrap();
+        src.read_exact_at(4089, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(&b[..], &data[4089..]);
     }
 
@@ -272,7 +345,7 @@ mod tests {
         let data: Vec<u8> = (0..1100u32).map(|i| (i % 251) as u8).collect();
         let src = strict(&data);
         let mut b = vec![0u8; 90];
-        src.read_exact_at(1010, &mut b).unwrap();
+        src.read_exact_at(1010, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(&b[..], &data[1010..1100]);
     }
 
@@ -283,11 +356,11 @@ mod tests {
         let data = vec![5u8; 3 * BATCH_BYTES as usize];
         let src = strict(&data);
         let mut b = vec![0u8; 40 * 512];
-        src.read_exact_at(100, &mut b).unwrap();
+        src.read_exact_at(100, &mut b, NO_CONTEXT).unwrap();
         assert_eq!((src.inner.1.load(Ordering::Relaxed), src.inner.2.load(Ordering::Relaxed)), (41 * 512, 1));
         let src = strict(&data);
         let mut b = vec![0u8; 2 * BATCH_BYTES as usize];
-        src.read_exact_at(100, &mut b).unwrap();
+        src.read_exact_at(100, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(src.inner.1.load(Ordering::Relaxed), b.len() + 512);
         assert_eq!(src.inner.2.load(Ordering::Relaxed), 3);
     }
@@ -299,13 +372,13 @@ mod tests {
         let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
         let src = strict(&data);
         let mut b = vec![0u8; 4096];
-        src.read_parts(1024, &mut b, &[0..512, 2048..3072]).unwrap();
+        crate::batch::read_parts(&src, 1024, &mut b, &[0..512, 2048..3072], NO_CONTEXT).unwrap();
         assert_eq!(*src.inner.3.lock().unwrap(), [(1024, vec![0..512, 2048..3072])]);
         assert_eq!((&b[..512], &b[2048..3072]), (&data[1024..1536], &data[3072..4096]));
 
         let src = strict(&data);
         let mut b = vec![0xEEu8; 3000];
-        src.read_parts(100, &mut b, &[0..10, 300..420, 2900..3000]).unwrap();
+        crate::batch::read_parts(&src, 100, &mut b, &[0..10, 300..420, 2900..3000], NO_CONTEXT).unwrap();
         // [100, 110) and [400, 520) widen to [0, 512) and [0, 1024): one part; [3000, 3100)
         // to [2560, 3584).
         assert_eq!(*src.inner.3.lock().unwrap(), [(0, vec![0..1024, 2560..3584])]);
@@ -314,7 +387,7 @@ mod tests {
     }
 
     /// Past [`BATCH_BYTES`] the middle of a read of parts is read in place, the edge blocks
-    /// through the scratch buffer, each only when a part reaches it.
+    /// through scratch, each only when a part reaches it: all three in one batch.
     #[test]
     fn long_parts_are_read_in_place() {
         let data: Vec<u8> = (0..3 * BATCH_BYTES as u32).map(|i| (i % 251) as u8).collect();
@@ -322,15 +395,41 @@ mod tests {
         let n = 2 * BATCH_BYTES as usize;
         let mut b = vec![0u8; n];
         let parts = [0..10, 5000..6000, n - 7..n];
-        src.read_parts(100, &mut b, &parts).unwrap();
+        crate::batch::read_parts(&src, 100, &mut b, &parts, NO_CONTEXT).unwrap();
         for p in parts {
             assert_eq!(&b[p.clone()], &data[100 + p.start..100 + p.end]);
         }
         // The middle's one part, widened: [5100, 6100) to [4608, 6144).
+        let edge: Vec<Range<usize>> = std::iter::once(0..512).collect();
         let middle: Vec<Range<usize>> = std::iter::once(4096..5632).collect();
-        assert_eq!(*src.inner.3.lock().unwrap(), [(512, middle)]);
+        let tail = 100 + n as u64 - 7;
+        assert_eq!(*src.inner.3.lock().unwrap(), [(0, edge.clone()), (512, middle), (tail / 512 * 512, edge)]);
         // Head block, middle part, tail block.
         assert_eq!(src.inner.2.load(Ordering::Relaxed), 3);
+    }
+
+    /// A batch reaches the inner source with its aligned runs as they are and its unaligned
+    /// ones widened, neighbours that share a block reading it once.
+    #[test]
+    fn a_batch_s_unaligned_runs_are_widened_in_it_and_a_shared_block_read_once() {
+        let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let src = strict(&data);
+        let inner = &src.inner;
+        let (mut x, mut y, mut z) = (vec![0u8; 500], vec![0u8; 600], vec![0u8; 1024]);
+        let one = |r: Range<usize>| std::iter::once(r).collect::<Vec<_>>();
+        let (px, py, pz) = (one(0..500), [0..10, 590..600], one(0..1024));
+        let mut runs = [
+            crate::RunBuf { offset: 100, buf: &mut x, parts: &px },
+            crate::RunBuf { offset: 700, buf: &mut y, parts: &py },
+            crate::RunBuf { offset: 2048, buf: &mut z, parts: &pz },
+        ];
+        src.read_batch(&mut runs, NO_CONTEXT).unwrap();
+        assert_eq!(
+            (&x[..], &y[..10], &y[590..], &z[..]),
+            (&data[100..600], &data[700..710], &data[1290..1300], &data[2048..3072])
+        );
+        // [100, 600) and [700, 1300) widen to [0, 1024) and [512, 1536): one span of scratch.
+        assert_eq!(*inner.3.lock().unwrap(), [(0, one(0..1536)), (2048, one(0..1024))]);
     }
 
     /// Long reads aligned at one end read no partial block there; one ending at the end of a
@@ -341,7 +440,7 @@ mod tests {
         let reads = |off: u64, len: usize| {
             let src = strict(&data);
             let mut b = vec![0u8; len];
-            src.read_exact_at(off, &mut b).unwrap();
+            src.read_exact_at(off, &mut b, NO_CONTEXT).unwrap();
             assert_eq!(&b[..], &data[off as usize..off as usize + len], "{off} +{len}");
             src.inner.2.load(Ordering::Relaxed)
         };
@@ -352,10 +451,10 @@ mod tests {
         // To the end of the source (not a multiple of the alignment).
         assert_eq!(reads(100, data.len() - 100), 3);
         let src = strict(&data);
-        src.read_exact_at(100, &mut []).unwrap();
-        src.read_parts(100, &mut [], &[]).unwrap();
+        src.read_exact_at(100, &mut [], NO_CONTEXT).unwrap();
+        crate::batch::read_parts(&src, 100, &mut [], &[], NO_CONTEXT).unwrap();
         // Parts of none: nothing read.
-        src.read_parts(100, &mut [0u8; 50], &[]).unwrap();
+        crate::batch::read_parts(&src, 100, &mut [0u8; 50], &[], NO_CONTEXT).unwrap();
         assert_eq!(src.inner.2.load(Ordering::Relaxed), 0);
         assert_eq!(src.sector_size(), src.inner.sector_size());
     }
@@ -369,7 +468,7 @@ mod tests {
         let read = |off: u64, len: usize, parts: &[Range<usize>]| {
             let src = strict(&data);
             let mut b = vec![0u8; len];
-            src.read_parts(off, &mut b, parts).unwrap();
+            crate::batch::read_parts(&src, off, &mut b, parts, NO_CONTEXT).unwrap();
             for p in parts {
                 assert_eq!(&b[p.clone()], &data[off as usize + p.start..off as usize + p.end]);
             }
@@ -388,10 +487,10 @@ mod tests {
         #[derive(Debug)]
         struct Again(AlignedSource<Strict>);
         impl BlockSource for Again {
-            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
                 let mut other = [0u8; 3];
-                self.0.read_exact_at(1, &mut other)?;
-                self.0.read_exact_at(offset, buf)
+                self.0.read_exact_at(1, &mut other, ctx)?;
+                self.0.read_exact_at(offset, buf, ctx)
             }
             fn size(&self) -> u64 {
                 self.0.size()
@@ -403,7 +502,7 @@ mod tests {
         let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
         let src = AlignedSource::new(Again(strict(&data)));
         let mut b = vec![0u8; 100];
-        src.read_exact_at(700, &mut b).unwrap();
+        src.read_exact_at(700, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(&b[..], &data[700..800]);
     }
 
@@ -427,14 +526,14 @@ mod tests {
             );
             let src = AlignedSource::with_alignment(faulty, 512);
             let mut b = vec![0u8; len];
-            let e = src.read_exact_at(off, &mut b).unwrap_err();
+            let e = src.read_exact_at(off, &mut b, NO_CONTEXT).unwrap_err();
             assert_eq!(e.kind(), SourceErrorKind::Io, "bad byte {bad}");
-            let e = src.read_parts(off, &mut b, &parts).unwrap_err();
+            let e = crate::batch::read_parts(&src, off, &mut b, &parts, NO_CONTEXT).unwrap_err();
             assert_eq!(e.kind(), SourceErrorKind::Io, "bad byte {bad}, parts");
             // A bad byte no part reaches does not fail the read of parts.
             let mut b = vec![0u8; len];
             let part = len / 4..len / 4 + 10;
-            src.read_parts(off, &mut b, std::slice::from_ref(&part)).unwrap();
+            crate::batch::read_parts(&src, off, &mut b, std::slice::from_ref(&part), NO_CONTEXT).unwrap();
             assert_eq!(&b[len / 4..len / 4 + 10], &data[100 + len / 4..100 + len / 4 + 10]);
         }
     }
@@ -446,7 +545,7 @@ mod tests {
         let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
         let src = AlignedSource::with_alignment(strict(&data).inner, 1024);
         let mut b = [0u8; 10];
-        src.read_exact_at(1030, &mut b).unwrap();
+        src.read_exact_at(1030, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b, data[1030..1040]);
         // One read of the 1024-byte block around it, where the source's own 512 would do.
         assert_eq!(src.inner.1.load(Ordering::Relaxed), 1024);
@@ -454,7 +553,7 @@ mod tests {
         assert!(format!("{src:?}").contains("align: 1024"));
 
         let plain = AlignedSource::with_alignment(MemSource::new(data.clone()), 0);
-        plain.read_exact_at(3, &mut b).unwrap();
+        plain.read_exact_at(3, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b, data[3..13]);
     }
 
@@ -464,15 +563,15 @@ mod tests {
     fn empty_reads_read_nothing() {
         let data = vec![7u8; 4096];
         let src = strict(&data);
-        src.read_exact_at(4096, &mut []).unwrap();
-        src.read_exact_at(100, &mut []).unwrap();
-        assert!(src.read_exact_at(4097, &mut []).is_err());
-        src.read_parts(100, &mut [], &[]).unwrap();
+        src.read_exact_at(4096, &mut [], NO_CONTEXT).unwrap();
+        src.read_exact_at(100, &mut [], NO_CONTEXT).unwrap();
+        assert!(src.read_exact_at(4097, &mut [], NO_CONTEXT).is_err());
+        crate::batch::read_parts(&src, 100, &mut [], &[], NO_CONTEXT).unwrap();
         let mut b = vec![0xEEu8; 100];
-        src.read_parts(10, &mut b, &[]).unwrap();
+        crate::batch::read_parts(&src, 10, &mut b, &[], NO_CONTEXT).unwrap();
         assert!(b.iter().all(|&x| x == 0xEE));
         let past = 0..10;
-        assert!(src.read_parts(4090, &mut b, std::slice::from_ref(&past)).is_err());
+        assert!(crate::batch::read_parts(&src, 4090, &mut b, std::slice::from_ref(&past), NO_CONTEXT).is_err());
         assert_eq!(src.inner.2.load(Ordering::Relaxed), 0);
         assert!(src.inner.3.lock().unwrap().is_empty());
     }
@@ -484,7 +583,7 @@ mod tests {
             let src = strict(&data);
             for (off, n) in reads {
                 let mut b = vec![0u8; n];
-                let r = src.read_exact_at(off, &mut b);
+                let r = src.read_exact_at(off, &mut b, NO_CONTEXT);
                 if off as usize + n <= len {
                     r.unwrap();
                     prop_assert_eq!(&b[..], &data[off as usize..off as usize + n]);
@@ -506,7 +605,7 @@ mod tests {
             let parts: Vec<Range<usize>> = cuts.as_chunks::<2>().0.iter().map(|[a, b]| *a..*b).collect();
             let n = cuts[cuts.len() - 1];
             let mut b = vec![0u8; n];
-            let r = src.read_parts(off, &mut b, &parts);
+            let r = crate::batch::read_parts(&src, off, &mut b, &parts, NO_CONTEXT);
             if off as usize + n <= len {
                 r.unwrap();
                 for p in parts {

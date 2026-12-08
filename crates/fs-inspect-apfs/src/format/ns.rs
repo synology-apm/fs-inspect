@@ -14,12 +14,12 @@
 //!   hash on a case- or normalization-insensitive volume), read as far as the caller goes; a
 //!   lookup searches by key where it can ([`lookup`](crate::format::lookup)).
 //! - A file numbered at most `PRIV_DIR_INO_NUM` (3) is [`NodeFlags::SYSTEM`].
-//! - A compressed file (`UF_COMPRESSED`, [`decmpfs`](crate::format::decmpfs)) reads decoded; its
-//!   size is the header's. An iCloud Drive dataless file (`SF_DATALESS`, or a dataless decmpfs
-//!   header on a file with `UF_COMPRESSED`) has [`CloudInfo`] with hydration `None` and reads
-//!   as [`ErrorKind::ContentUnavailable`](fs_inspect_core::ErrorKind); its size is its data
-//!   stream's, or the header's when that is 0. A downloaded one keeps the header:
-//!   hydration `Full`, read as any file.
+//! - A compressed file (`UF_COMPRESSED`, [`decmpfs`]) reads decoded; its size is the
+//!   header's. An iCloud Drive dataless file (`SF_DATALESS`, or a dataless decmpfs header on a
+//!   file with `UF_COMPRESSED`) has [`CloudInfo`] with hydration `None` and reads as
+//!   [`ErrorKind::ContentUnavailable`](fs_inspect_core::ErrorKind); its size is its data
+//!   stream's, or the header's when that is 0. A downloaded one keeps the header: hydration
+//!   `Full`, read as any file.
 //! - Extended attributes are the `j_xattr` records, as `listxattr` gives them: without
 //!   `com.apple.decmpfs`, `com.apple.fs.symlink` (a symbolic link's target: [`Want::LINK`]), the
 //!   resource fork of a file compressed into it, and the `com.apple.system.*` ones the kernel
@@ -29,25 +29,29 @@
 //!   link's target, or a listing), the node's attribute records once: a file's content (its
 //!   decmpfs header), the listing and a link's target all come from them.
 //! - [`node_infos`](Namespace::node_infos) goes in inode order within each root; the FS tree
-//!   leaves holding a batch's records (up to 4096 not read yet) are read together first, into a
-//!   node cache of the batch, which each node's lookups then share.
+//!   leaves holding a batch's records are read together first (those the node cache keeps
+//!   taken from it) and held for the batch, whose lookups then share them.
 
-use crate::format::btree::Reader;
-use crate::format::decmpfs::{self, Data, Decmpfs, Fork};
+use crate::format::btree::{Leaves, Reader};
+use crate::format::decmpfs::{self, Data, Decmpfs};
 use crate::format::fs::ApfsFs;
 use crate::format::lookup::{LookupVolume, ROOT_DIR, case_insensitive};
 use crate::format::records::{
     APFS_TYPE_FILE_EXTENT, APFS_TYPE_SIBLING_LINK, APFS_TYPE_XATTR, Inode, OBJ_ID_MASK, UF_COMPRESSED, Xattr, XattrData,
 };
 use fs_inspect_core::RootId;
+use fs_inspect_core::ahead_infos::{InfosAhead, node_infos_ahead};
+use fs_inspect_core::ns::OpenReaders;
 use fs_inspect_core::ns::kit::{kind_of_dtype, kind_of_mode, main_stream, xattr_ns_of};
-use fs_inspect_core::read::{ChunkedReader, ExtentReader, FileReader, MemReader};
+use fs_inspect_core::read::{ExtentReader, FileReader, MemReader};
 use fs_inspect_core::{
-    ByteRange, CloudInfo, CloudProvider, DirEntry, Error, Hold, Hydration, LinkTarget, Name, Namespace, NodeFlags,
-    NodeId, NodeInfo, NodeKind, Result, RootInfo, RootKind, Stat, StreamId, Times, Timestamp, UnixMode, Want,
+    ByteRange, CloudInfo, CloudProvider, DirEntry, EntryStat, Error, Found, Hold, Hydration, InfoSink, LinkTarget,
+    Name, Namespace, NodeFlags, NodeId, NodeInfo, NodeKind, Result, RootInfo, RootKind, Stat, StreamId, Times,
+    Timestamp, UnixMode, Want,
 };
 use fs_inspect_core::{CloudInfoExt, DirEntryExt, NodeInfoExt, RootInfoExt, StatExt, TimestampExt, WantExt, XattrExt};
 use fs_inspect_core::{TimesExt, UnixModeExt};
+use fs_inspect_io::NO_CONTEXT;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -125,7 +129,7 @@ fn xattr_value(r: &Reader, v: &LookupVolume, x: &Xattr) -> Result<Vec<u8>> {
     }
     let rd = xattr_reader(r, v, x)?;
     let mut b = vec![0u8; rd.len() as usize];
-    rd.read_exact_at(0, &mut b)?;
+    rd.read_exact_at(0, &mut b, NO_CONTEXT)?;
     Ok(b)
 }
 
@@ -299,7 +303,7 @@ fn open_in(r: &Reader, v: &LookupVolume, node: NodeId, stream: StreamId) -> Resu
             Data::Fork => {
                 let x = find(&xs, decmpfs::RESOURCE_FORK)
                     .ok_or_else(|| Error::corrupt(format!("apfs node {node}: compressed without a resource fork")))?;
-                Box::new(ChunkedReader::new(Fork::open(xattr_reader(r, v, x)?, h.codec, h.size)?))
+                Box::new(decmpfs::fork_reader(xattr_reader(r, v, x)?, h.codec, h.size)?)
             }
             Data::Unsupported => {
                 return Err(Error::unsupported(format!(
@@ -327,6 +331,69 @@ fn entry(root: u64, e: &crate::format::lookup::Entry) -> DirEntry {
 }
 
 impl fs_inspect_core::sealed::Ns for ApfsFs {}
+
+/// The read-ahead of [`Namespace::node_infos`]: a root's nodes read through one batch reader
+/// (its node cache the hold's while one lives), a batch's FS tree leaves held for its lookups.
+struct Ahead<'n>(&'n Arc<ApfsFs>);
+
+impl fs_inspect_core::sealed::Ahead for Ahead<'_> {}
+
+impl<'n> InfosAhead for Ahead<'n> {
+    type Ns = ApfsFs;
+    type Root<'a>
+        = (Reader, &'n LookupVolume)
+    where
+        Self: 'a;
+    type Block = u64;
+    type Batch<'a>
+        = Arc<Leaves>
+    where
+        Self: 'a;
+
+    fn ns(&self) -> &Arc<ApfsFs> {
+        self.0
+    }
+
+    fn root(&self, root: RootId) -> Result<(Reader, &'n LookupVolume)> {
+        let fs: &'n ApfsFs = self.0;
+        let (r, v) = fs.volume(root.0)?;
+        Ok((fs.held.get().map_or_else(|| r.batch(), |c| r.with_nodes(c)), v))
+    }
+
+    /// The FS tree leaves of the records a node's lookups read: its inode and attributes, its
+    /// hard links, its data stream's extents (the stream is usually numbered as the inode).
+    fn blocks(&self, (r, v): &(Reader, &'n LookupVolume), ids: &[u64], want: Want) -> Result<Vec<Vec<(u64, u64)>>> {
+        let last = if want.contains(Want::OPEN) {
+            APFS_TYPE_FILE_EXTENT
+        } else if want.contains(Want::NAMES) {
+            APFS_TYPE_SIBLING_LINK
+        } else {
+            APFS_TYPE_XATTR
+        };
+        let bs = u64::from(r.geo.block_size);
+        Ok(v.leaves(r, ids, last)?
+            .into_iter()
+            .map(|l| l.unwrap_or_default().into_iter().map(|a| (a, bs)).collect())
+            .collect())
+    }
+
+    fn read(&self, (r, _): &(Reader, &'n LookupVolume), blocks: &[u64]) -> Result<Arc<Leaves>> {
+        Ok(Arc::new(r.take_leaves(blocks)?))
+    }
+
+    fn info(
+        &self,
+        (r, v): &(Reader, &'n LookupVolume),
+        batch: &Arc<Leaves>,
+        node: NodeId,
+        want: Want,
+    ) -> Result<NodeInfo> {
+        let r = r.with_leaves(batch.clone());
+        let mut got = info(&r, v, node, want)?;
+        got.open_readers(want, |s| open_in(&r, v, node, s));
+        Ok(got)
+    }
+}
 
 impl Namespace for ApfsFs {
     fn roots(&self) -> Result<Vec<RootInfo>> {
@@ -364,60 +431,10 @@ impl Namespace for ApfsFs {
         info(r, v, node, want)
     }
 
-    /// In inode order within each root, the FS tree leaves holding the records of a batch read
-    /// together first (up to 4096 not read yet at a time), into a node cache the batch's lookups
-    /// share; each node's info and readers are then as [`node_info`](Self::node_info) and
-    /// [`open`](Self::open) give them.
-    fn node_infos(
-        self: Arc<Self>,
-        nodes: &[NodeId],
-        want: Want,
-        f: &mut dyn FnMut(usize, Result<NodeInfo>) -> ControlFlow<()>,
-    ) -> Result<()> {
-        let mut order: Vec<usize> = (0..nodes.len()).collect();
-        order.sort_by_key(|&i| (nodes[i].root, nodes[i].id));
-        // The records a node's lookups read: its inode and attributes, its hard links, its data
-        // stream's extents (the stream is usually numbered as the inode).
-        let last = if want.contains(Want::OPEN) {
-            APFS_TYPE_FILE_EXTENT
-        } else if want.contains(Want::NAMES) {
-            APFS_TYPE_SIBLING_LINK
-        } else {
-            APFS_TYPE_XATTR
-        };
-        let mut at = 0;
-        while at < order.len() {
-            let root = nodes[order[at]].root;
-            let same = order[at..].iter().take_while(|&&i| nodes[i].root == root).count();
-            let (covered, batch) = match self.volume(root.0) {
-                Ok((r, v)) => {
-                    let held = self.held.get();
-                    let r = held.map_or_else(|| r.batch(), |c| r.with_nodes(c));
-                    let ids: Vec<u64> = order[at..at + same].iter().map(|&i| nodes[i].id).collect();
-                    (v.cache_leaves(&r, &ids, last)?, Some((r, v)))
-                }
-                Err(_) => (same, None),
-            };
-            for &i in &order[at..at + covered] {
-                let node = nodes[i];
-                let info = match &batch {
-                    Some((r, v)) => info(r, v, node, want).map(|mut info| {
-                        if want.contains(Want::OPEN) {
-                            info.readers =
-                                info.streams_to_open().into_iter().map(|s| (s, open_in(r, v, node, s))).collect();
-                        }
-                        info
-                    }),
-                    // The root's error.
-                    None => self.node_info(node, want),
-                };
-                if f(i, info).is_break() {
-                    return Ok(());
-                }
-            }
-            at += covered;
-        }
-        Ok(())
+    /// In inode order within each root, the FS tree leaves holding a batch's records read
+    /// together and held for the batch's lookups ([`InfosAhead`]).
+    fn node_infos(self: Arc<Self>, nodes: &[NodeId], want: Want, sink: &mut InfoSink<'_>) -> Result<()> {
+        node_infos_ahead(&Ahead(&self), nodes, want, sink)
     }
 
     /// One node cache for the batches of [`node_infos`](Self::node_infos) while the hold
@@ -427,15 +444,15 @@ impl Namespace for ApfsFs {
         self.held.hold()
     }
 
-    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()> {
         let (r, v, i) = self.node(dir)?;
         if kind_of_mode(u32::from(i.mode)) != NodeKind::Dir {
             return Err(Error::invalid_argument(format!("apfs node {dir} is not a directory")));
         }
-        v.read_dir(r, dir.id, &mut |e| f(entry(dir.root.0, &e)))
+        v.read_dir(r, dir.id, &mut |e| f(entry(dir.root.0, &e), None))
     }
 
-    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
         let (r, v) = self.volume(dir.root.0)?;
         if dir.id == 0 || dir.id > OBJ_ID_MASK {
             return Err(Error::not_found(format!("apfs node {dir}")));
@@ -445,7 +462,7 @@ impl Namespace for ApfsFs {
         if found.entry.is_none() && !found.seen {
             self.node(dir)?;
         }
-        Ok(found.entry.map(|e| entry(dir.root.0, &e)))
+        Ok(found.entry.map(|e| (entry(dir.root.0, &e), None)))
     }
 
     fn read_xattr(&self, node: NodeId, name: &Name) -> Result<Option<Vec<u8>>> {

@@ -49,12 +49,12 @@ pub use restore::{MetaFacets, MetadataReport, SkippedFacet};
 pub use tar::TarSink;
 pub use zip::{ZipCompression, ZipSink};
 
-use crate::CancelToken;
-use crate::fs::{FsHandle, LinkTarget, NodeFlags, NodeInfo, NodeKind, Security, Stat, StreamId, Want, Xattr};
+use crate::fs::{FsHandle, LinkTarget, Listed, NodeFlags, NodeInfo, NodeKind, Security, Stat, StreamId, Want, Xattr};
 use crate::walk::{Step, Visit, Visitor, WalkOptions};
+use crate::{CancelToken, ReadContext};
 use fs_inspect_core::WantExt;
 use fs_inspect_core::ns::{CloudInfo, DirEntry, Hydration, NodeId};
-use fs_inspect_core::read::{FileReader, SegmentKind};
+use fs_inspect_core::read::{FileReader, SegmentKind, UnitMemo};
 use fs_inspect_core::{ByteRange, Error, ErrorKind, Name, Result};
 use prefetch::Prefetch;
 use std::collections::HashMap;
@@ -143,6 +143,8 @@ pub struct ExportOptions {
     /// exports what each item (a directory, or a root's top directory) holds and nothing
     /// deeper, `Some(0)` the named items alone (a root nothing); `None`: all.
     pub max_depth: Option<usize>,
+    /// The context each read of the files' bytes carries (default none).
+    pub read_context: ReadContext,
 }
 
 fs_inspect_core::with_setters! { ExportOptions {
@@ -158,6 +160,7 @@ fs_inspect_core::with_setters! { ExportOptions {
     names / with_names: NamePolicy,
     system / with_system: bool,
     max_depth / with_max_depth: Option<usize>,
+    read_context / with_read_context: ReadContext,
 } }
 
 impl Default for ExportOptions {
@@ -175,6 +178,7 @@ impl Default for ExportOptions {
             names: NamePolicy::default(),
             system: false,
             max_depth: None,
+            read_context: ReadContext::default(),
         }
     }
 }
@@ -249,15 +253,18 @@ pub struct Progress<'a> {
 /// [`data`](Self::data) (the rest reads as zeros), and [`copy`](Self::copy) to read them.
 pub struct Content<'a> {
     pub(crate) reader: &'a dyn FileReader,
+    /// Units [`copy`](Self::copy) decoded in part, for its reads after.
+    pub(crate) memo: UnitMemo,
     pub(crate) size: u64,
     /// Sorted, disjoint.
     pub(crate) data: Vec<ByteRange>,
-    /// Pieces [`copy`](Self::copy) reads at once, ahead of the one it hands (the volume's
-    /// queue depth; 1: one at a time).
+    /// Units [`copy`](Self::copy) decodes at once (the volume's queue depth).
     pub(crate) ahead: usize,
     /// The whole stream's bytes (`size` of them), read already with other streams:
     /// [`copy`](Self::copy) hands them, reading nothing.
     pub(crate) prefetched: Option<Vec<u8>>,
+    /// The context each read of its bytes carries.
+    pub(crate) ctx: ReadContext,
 }
 
 impl std::fmt::Debug for Content<'_> {
@@ -282,13 +289,13 @@ impl Content<'_> {
     }
 
     /// Copy the data ranges through `sink(offset, bytes)`, in order, in pieces of at most
-    /// [`File::PIECE`](crate::fs::File::PIECE) bytes; a few pieces read at once (on helper
-    /// threads, up to the volume's queue depth) ahead of the one handed, or taken from the
-    /// bytes read already with other streams. A piece that cannot be read ends the copy when
+    /// [`File::PIECE`](crate::fs::File::PIECE) bytes; read as
+    /// [`File::copy_range`](crate::fs::File::copy_range) reads, or taken from the bytes read
+    /// already with other streams. A piece that cannot be read ends the copy when
     /// its turn comes (the pieces before it handed); so does a cancel.
     pub fn copy(&self, sink: &mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<u64> {
         let Some(bytes) = &self.prefetched else {
-            return crate::fs::copy_pieces(self.reader, &self.data, self.ahead, sink);
+            return crate::fs::copy_pieces(self.reader, &self.memo, &self.data, self.ahead, &self.ctx, sink);
         };
         let mut total = 0;
         for r in crate::fs::pieces(&self.data) {
@@ -309,20 +316,19 @@ impl Content<'_> {
 }
 
 impl<'r> Content<'r> {
-    /// The content of `reader` (its bytes when `prefetched`, read `ahead` pieces at once): the
-    /// ranges stored as holes or zeros left out, or data when `fill`; absent ranges always
-    /// left out.
+    /// The content of `reader` (its bytes when `prefetched`, units decoding `ahead` at once,
+    /// each read carrying `ctx`): the ranges stored as holes or zeros left out, or data when
+    /// `fill`; absent ranges always left out.
     pub(crate) fn of(
         reader: &'r dyn FileReader,
         fill: bool,
         ahead: usize,
         prefetched: Option<Vec<u8>>,
+        ctx: &ReadContext,
     ) -> Result<Content<'r>> {
-        // Bytes read with others that do not check (a ZFS block's checksum) are read again.
-        let prefetched = prefetched.filter(|b| reader.check(b).is_ok());
         let len = reader.len();
         let mut data = Vec::new();
-        let segs = reader.segments()?;
+        let segs = reader.segments(ctx)?;
         let mut covered = 0;
         for s in &segs {
             let keep = match s.kind {
@@ -341,7 +347,7 @@ impl<'r> Content<'r> {
         }
         data.retain(|r| r.length > 0);
         let data = fs_inspect_core::range::sort_coalesce(data);
-        Ok(Content { reader, size: len, data, ahead, prefetched })
+        Ok(Content { reader, memo: UnitMemo::new(), size: len, data, ahead, prefetched, ctx: ctx.clone() })
     }
 }
 
@@ -465,7 +471,7 @@ fn export(
         progress: progress.map(|p| p as &mut OnProgress<'_>),
         report: ExportReport { notes: first, ..ExportReport::default() },
         links: HashMap::new(),
-        prefetch: Prefetch::new(fs.source().cloned()),
+        prefetch: Prefetch::new(fs.source().cloned(), fs.queue_depth(), &opts.read_context),
     };
     let roots = fs.roots(None)?;
     for item in items {
@@ -730,7 +736,13 @@ impl Exporter<'_> {
     /// options: absent ranges are always left out (only [`CloudPolicy::AvailableOnly`] gets
     /// here with any).
     fn content<'r>(&self, reader: &'r dyn FileReader, prefetched: Option<Vec<u8>>) -> Result<Content<'r>> {
-        Content::of(reader, self.opts.sparse == Sparse::Fill, self.fs.queue_depth(), prefetched)
+        Content::of(
+            reader,
+            self.opts.sparse == Sparse::Fill,
+            self.fs.queue_depth(),
+            prefetched,
+            &self.opts.read_context,
+        )
     }
 
     /// Tell the progress callback; its break stops the export as a cancel does.
@@ -746,16 +758,20 @@ impl Exporter<'_> {
 /// A walk of a directory exported: each directory kept as its path (empty: the top).
 impl Visitor<String> for Exporter<'_> {
     fn entry(&mut self, v: Visit<'_, String>) -> Result<Step<String>> {
-        let name = self.opts.names.apply(&v.entry.name)?;
+        let name = self.opts.names.apply(&v.listed.entry.name)?;
         let path = if v.parent.is_empty() { name } else { format!("{}/{name}", v.parent) };
-        Ok(if Exporter::entry(self, v.entry.node, &path, v.info)? { Step::Enter(path) } else { Step::Next })
+        Ok(if Exporter::entry(self, v.listed.entry.node, &path, v.listed.info)? {
+            Step::Enter(path)
+        } else {
+            Step::Next
+        })
     }
 
     /// The batch's small streams planned to be read together: of the files to be exported
     /// whole (not left out, not linked to a copy already written).
-    fn batch(&mut self, entries: &[(DirEntry, Option<Result<NodeInfo>>)]) {
+    fn batch(&mut self, entries: &[Listed]) {
         let (opts, links) = (self.opts, &self.links);
-        self.prefetch.batch(entries, |i| {
+        self.prefetch.batch(entries.iter().map(|l| &l.info), |i| {
             let st = &i.stat;
             (opts.system || !st.flags.contains(NodeFlags::SYSTEM))
                 && st.cloud.as_ref().is_none_or(|c| c.hydration == Hydration::Full)
@@ -893,10 +909,18 @@ mod tests {
     /// What `copy` of `data[range]` hands: each piece's offset and length, and how it ended.
     fn copied(data: &[u8], fail_at: Option<u64>, range: ByteRange, ahead: usize) -> (Vec<(u64, u64)>, Result<u64>) {
         let reader: Box<dyn FileReader> = match fail_at {
-            Some(at) => Box::new(crate::testns::Failing { data: data.to_vec(), fail_at: at }),
+            Some(at) => Box::new(crate::testns::Failing::new(data.to_vec(), at)),
             None => Box::new(fs_inspect_core::read::MemReader::new(data.to_vec())),
         };
-        let c = Content { reader: &*reader, size: data.len() as u64, data: vec![range], ahead, prefetched: None };
+        let c = Content {
+            memo: fs_inspect_core::read::UnitMemo::new(),
+            reader: &*reader,
+            size: data.len() as u64,
+            data: vec![range],
+            ahead,
+            prefetched: None,
+            ctx: ReadContext::default(),
+        };
         let mut got = Vec::new();
         let r = c.copy(&mut |off, b| {
             assert_eq!(b, &data[off as usize..off as usize + b.len()]);
@@ -934,11 +958,13 @@ mod tests {
         let data = vec![0u8; (4 * crate::fs::File::PIECE) as usize];
         let reader = fs_inspect_core::read::MemReader::new(data);
         let c = Content {
+            memo: fs_inspect_core::read::UnitMemo::new(),
             reader: &reader,
             size: 4 * crate::fs::File::PIECE,
             data: vec![ByteRange::new(0, 4 * crate::fs::File::PIECE)],
             ahead: 4,
             prefetched: None,
+            ctx: ReadContext::default(),
         };
         let cancel = CancelToken::new();
         let mut n = 0;
@@ -1084,15 +1110,17 @@ mod tests {
     /// copy.
     #[test]
     fn a_prefetched_stream_is_handed_from_its_bytes() {
-        use crate::export::tar::tests::FailingReader;
-        let never = FailingReader { data: Vec::new(), fail_at: 0 };
+        use crate::testns::Failing;
+        let never = Failing::new(Vec::new(), 0);
         let data = vec![ByteRange::new(0, 4), ByteRange::new(6, 4)];
         let c = Content {
+            memo: fs_inspect_core::read::UnitMemo::new(),
             ahead: 1,
             reader: &never,
             size: 10,
             data: data.clone(),
             prefetched: Some(b"0123456789".to_vec()),
+            ctx: ReadContext::default(),
         };
         assert_eq!((c.size(), c.data()), (10, &data[..]));
         assert!(format!("{c:?}").contains("prefetched: true"), "{c:?}");
@@ -1106,7 +1134,15 @@ mod tests {
         assert_eq!(n, 8);
         assert_eq!(got, [(0, b"0123".to_vec()), (6, b"6789".to_vec())]);
 
-        let short = Content { ahead: 1, reader: &never, size: 10, data, prefetched: Some(b"01234".to_vec()) };
+        let short = Content {
+            memo: fs_inspect_core::read::UnitMemo::new(),
+            ahead: 1,
+            reader: &never,
+            size: 10,
+            data,
+            prefetched: Some(b"01234".to_vec()),
+            ctx: ReadContext::default(),
+        };
         let e = short.copy(&mut |_, _| Ok(())).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidArgument, "{e}");
         assert!(e.to_string().contains("5 bytes prefetched of a 10-byte stream"), "{e}");

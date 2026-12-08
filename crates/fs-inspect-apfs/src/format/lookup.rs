@@ -29,9 +29,7 @@
 //!     and the volume object map as of its xid. While a deleted snapshot is being merged
 //!     (`SNAP_META_MERGE_IN_PROGRESS`) lookups are refused.
 
-use crate::format::btree::{
-    Cmp, LEAF_BATCH, Physical, Reader, Resolve, Scan, Visit, range_leaves, scan_range, walk, walk_range,
-};
+use crate::format::btree::{Cmp, Physical, Reader, Resolve, Scan, Visit, ranges_leaves, scan_range, walk, walk_range};
 use crate::format::btree::{Seal, SealHash};
 use crate::format::extent::extents_of;
 use crate::format::fs::ApfsFs;
@@ -56,7 +54,6 @@ use fs_inspect_core::{
 };
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
-use std::sync::OnceLock;
 
 /// `ROOT_DIR_INO_NUM`.
 pub(crate) const ROOT_DIR: u64 = 2;
@@ -91,7 +88,7 @@ pub struct LookupVolume {
     /// The seal of its hashed trees (sealed).
     seal: Option<Seal>,
     /// Its snapshots, oldest first (read once, by the first lookup).
-    snapshots: OnceLock<Result<Vec<Snapshot>>>,
+    snapshots: fs_inspect_core::settled::Settled<Vec<Snapshot>>,
 }
 
 /// A snapshot of a volume: its name and transaction, its extent reference tree and its FS
@@ -273,50 +270,31 @@ impl LookupVolume {
         )
     }
 
-    /// Read into `r`'s batch cache ([`Reader::batch`]) the FS tree leaves holding the records
-    /// of objects `ids` (in order) of types `APFS_TYPE_INODE..=last` not cached yet, up to
-    /// [`LEAF_BATCH`] of them, together: how many of `ids`, from the first, they cover (at least
-    /// one when there are ids). Nothing is reported here: what does not read is left to the
-    /// lookups that follow. Fails only when cancelled.
-    pub(crate) fn cache_leaves(&self, r: &Reader, ids: &[u64], last: u8) -> Result<usize> {
+    /// The FS tree leaves holding the records of objects `ids` (ascending) of types
+    /// `APFS_TYPE_INODE..=last`, per id, the nodes above them found for all of `ids` at once
+    /// ([`ranges_leaves`]); `None` for an id whose way down does not read (its lookup meets the
+    /// error).
+    pub(crate) fn leaves(&self, r: &Reader, ids: &[u64], last: u8) -> Result<Vec<Option<Vec<u64>>>> {
         let virt = self.virt(r);
         let res = self.fs_tree(&virt);
-        let (mut want, mut covered) = (Vec::new(), 0);
-        for &id in ids {
-            let cmp = |k: &[u8]| -> Result<Ordering> {
-                let k = j_key(k)?;
-                Ok(if k < (id, APFS_TYPE_INODE) {
-                    Ordering::Less
-                } else if k > (id, last) {
-                    Ordering::Greater
-                } else {
-                    Ordering::Equal
-                })
-            };
-            let leaves = match range_leaves(
-                r,
-                self.vol.sb.root_tree_oid,
-                res,
-                OBJECT_TYPE_FSTREE,
-                StructureKind::ApfsFsTree,
-                &cmp,
-            ) {
-                Ok(leaves) => leaves,
-                Err(e) if e.is_cancelled() => return Err(e),
-                Err(_) => {
-                    covered += 1;
-                    continue;
+        let cmps: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                move |k: &[u8]| -> Result<Ordering> {
+                    let k = j_key(k)?;
+                    Ok(if k < (id, APFS_TYPE_INODE) {
+                        Ordering::Less
+                    } else if k > (id, last) {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Equal
+                    })
                 }
-            };
-            let new: Vec<u64> = leaves.into_iter().filter(|a| !r.cached(*a) && !want.contains(a)).collect();
-            if !want.is_empty() && want.len() + new.len() > LEAF_BATCH {
-                break;
-            }
-            want.extend(new.into_iter().take(LEAF_BATCH));
-            covered += 1;
-        }
-        r.prefetch(&want)?;
-        Ok(covered.max(ids.len().min(1)))
+            })
+            .collect();
+        let cmps: Vec<&Cmp<'_>> = cmps.iter().map(|c| c as &Cmp<'_>).collect();
+        let tree = self.vol.sb.root_tree_oid;
+        ranges_leaves(r, tree, res, OBJECT_TYPE_FSTREE, StructureKind::ApfsFsTree, &cmps)
     }
 
     /// The entries of directory `id` in key order (none when it is not a directory), until `f`
@@ -457,7 +435,7 @@ impl LookupVolume {
     /// through its copy of the volume superblock and the object map as of its transaction.
     pub(crate) fn snapshots(&self, r: &Reader) -> Result<&[Snapshot]> {
         self.snapshots
-            .get_or_init(|| {
+            .get_or_try_init(|| {
                 let mut out = Vec::new();
                 if self.vol.sb.num_snapshots == 0 {
                     return Ok(out);
@@ -503,14 +481,17 @@ impl LookupVolume {
                         name,
                         xid,
                         extentref_tree_oid,
-                        vol: LookupVolume { vol, omap, seal, snapshots: OnceLock::from(Ok(Vec::new())) },
+                        vol: LookupVolume {
+                            vol,
+                            omap,
+                            seal,
+                            snapshots: fs_inspect_core::settled::Settled::from(Vec::new()),
+                        },
                     });
                 }
                 Ok(out)
             })
-            .as_ref()
             .map(Vec::as_slice)
-            .map_err(Clone::clone)
     }
 
     /// The mapping of data stream `private_id`.
@@ -679,20 +660,10 @@ impl LookupVolume {
 
 impl ApfsFs {
     /// The volumes lookups read: every volume of `nx_fs_oid[]`. The encrypted ones and those
-    /// whose own structures cannot be read are listed but not read. The result is kept once
-    /// read, or once the container is found damaged ([`Scope::Unit`]); any other error is not
-    /// kept, so the next call reads again.
+    /// whose own structures cannot be read are listed but not read. Read once
+    /// ([`Settled`](fs_inspect_core::settled::Settled)).
     pub(crate) fn lookups(&self) -> Result<&Lookups> {
-        if let Some(l) = self.lookups.get() {
-            return l.as_ref().map_err(Clone::clone);
-        }
-        let l = self.read_lookups();
-        if let Err(e) = &l
-            && e.scope() != Scope::Unit
-        {
-            return Err(e.clone());
-        }
-        self.lookups.get_or_init(|| l).as_ref().map_err(Clone::clone)
+        self.lookups.get_or_try_init(|| self.read_lookups())
     }
 
     fn read_lookups(&self) -> Result<Lookups> {
@@ -749,9 +720,12 @@ impl ApfsFs {
             // One volume's object map or seal that cannot be read is that volume's damage.
             let Some(read) = map else { continue };
             match read {
-                Ok((seal, omap)) => {
-                    vols.push(LookupVolume { vol: (**v).clone(), omap, seal, snapshots: OnceLock::new() })
-                }
+                Ok((seal, omap)) => vols.push(LookupVolume {
+                    vol: (**v).clone(),
+                    omap,
+                    seal,
+                    snapshots: fs_inspect_core::settled::Settled::new(),
+                }),
                 Err(e) if e.scope() == Scope::Unit => {
                     info.access = RootAccess::Unreadable(e.kind());
                     unreadable.push((v.index, e.context(format_args!("apfs volume {}", v.sb.name))));

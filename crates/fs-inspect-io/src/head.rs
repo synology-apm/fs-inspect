@@ -1,5 +1,6 @@
 //! [`HeadSource`]: a source whose first bytes are answered from memory.
 
+use crate::ReadContext;
 use crate::SourceError;
 use crate::{BlockSource, ByteRange, DynSource, check_range};
 use std::sync::{Arc, RwLock};
@@ -26,7 +27,7 @@ impl HeadSource {
 }
 
 impl BlockSource for HeadSource {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         check_range(offset, buf.len(), self.inner.size())?;
         if let Some(head) = &*self.head.read().unwrap_or_else(|e| e.into_inner())
             && let Some(bytes) = usize::try_from(offset).ok().and_then(|s| head.get(s..s.checked_add(buf.len())?))
@@ -34,7 +35,7 @@ impl BlockSource for HeadSource {
             buf.copy_from_slice(bytes);
             return Ok(());
         }
-        self.inner.read_exact_at(offset, buf)
+        self.inner.read_exact_at(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.inner.size()
@@ -51,15 +52,22 @@ impl BlockSource for HeadSource {
     fn allocated_in(&self, range: ByteRange) -> Result<Option<Vec<ByteRange>>, SourceError> {
         self.inner.allocated_in(range)
     }
-    fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[std::ops::Range<usize>]) -> Result<(), SourceError> {
+    fn read_batch(&self, runs: &mut [crate::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
         let held = self.head.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| h.len() as u64);
-        match held {
-            // A run starting in the head: each part answered as `read_exact_at` answers it.
-            Some(head) if offset < head => {
-                crate::parts_of(offset, buf, parts).into_iter().try_for_each(|(o, b)| self.read_exact_at(o, b))
+        // A run starting in the head: each part answered as `read_exact_at` answers it; the
+        // rest handed on as one batch.
+        let head = held.unwrap_or(0);
+        let mut rest = Vec::with_capacity(runs.len());
+        for r in runs.iter_mut() {
+            if r.offset < head {
+                for (o, b) in crate::parts_of(r.offset, r.buf, r.parts) {
+                    self.read_exact_at(o, b, ctx)?;
+                }
+            } else {
+                rest.push(crate::RunBuf { offset: r.offset, buf: &mut *r.buf, parts: r.parts });
             }
-            _ => self.inner.read_parts(offset, buf, parts),
         }
+        if rest.is_empty() { Ok(()) } else { self.inner.read_batch(&mut rest, ctx) }
     }
 }
 
@@ -74,6 +82,7 @@ impl std::fmt::Debug for HeadSource {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::NO_CONTEXT;
     use crate::{CountingSource, MemSource};
 
     #[test]
@@ -82,17 +91,17 @@ mod tests {
         let head: Arc<[u8]> = (0u8..10).collect::<Vec<_>>().into();
         let src = HeadSource::new(counting.clone(), head);
         let mut b = [0u8; 4];
-        src.read_exact_at(6, &mut b).unwrap();
+        src.read_exact_at(6, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b, [6, 7, 8, 9]);
         assert_eq!(counting.stats().reads, 0);
         // Past the head, or straddling its end: the source.
-        src.read_exact_at(8, &mut b).unwrap();
+        src.read_exact_at(8, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b, [8, 9, 10, 11]);
         assert_eq!(counting.stats().reads, 1);
         src.release();
-        src.read_exact_at(0, &mut b).unwrap();
+        src.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b, [0, 1, 2, 3]);
         assert_eq!(counting.stats().reads, 2);
-        assert!(src.read_exact_at(98, &mut b).is_err());
+        assert!(src.read_exact_at(98, &mut b, NO_CONTEXT).is_err());
     }
 }

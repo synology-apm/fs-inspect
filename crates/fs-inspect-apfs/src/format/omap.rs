@@ -1,7 +1,9 @@
 //! Object maps (`omap_phys_t` and its B-tree of `omap_key_t` → `omap_val_t`): virtual object
 //! ids to physical addresses, as of a transaction.
 
-use crate::format::btree::{Physical, Reader, Resolve, Seal, SealHash, check_root, walk, walk_range};
+use crate::format::btree::{
+    Cmp, Physical, Reader, Resolve, Seal, SealHash, check_root, ranges_leaves, walk, walk_range,
+};
 use crate::format::layout::OBJECT_TYPE_MASK;
 use crate::format::records::{
     ApfsSuperblock, OBJ_PHYSICAL, OBJ_STORAGETYPE_MASK, OBJECT_TYPE_BTREE, OBJECT_TYPE_INTEGRITY_META,
@@ -71,6 +73,28 @@ impl ObjectMap {
         Ok(newest.filter(|(_, v)| v.flags & OMAP_VAL_DELETED == 0))
     }
 
+    /// Read the leaves holding the mappings of `oids` into the container's object-map nodes,
+    /// the nodes above them a level at a time, all of `oids`' together ([`ranges_leaves`]), so
+    /// their [`mapping`](Self::mapping)s read nothing more while the nodes are kept. A node that
+    /// does not read is left to the mapping that needs it. Fails only when cancelled.
+    pub fn prefetch(&self, oids: &[u64]) -> Result<()> {
+        let mut oids = oids.to_vec();
+        oids.sort_unstable();
+        oids.dedup();
+        let cmps: Vec<_> =
+            oids.iter().map(|&oid| move |k: &[u8]| -> Result<Ordering> { Ok(u64_at(k, 0)?.cmp(&oid)) }).collect();
+        let cmps: Vec<&Cmp<'_>> = cmps.iter().map(|c| c as &Cmp<'_>).collect();
+        let found = match ranges_leaves(&self.r, self.tree_oid, &Physical, OBJECT_TYPE_OMAP, self.what, &cmps) {
+            Ok(found) => found,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(()),
+        };
+        let mut leaves: Vec<u64> = found.into_iter().flatten().flatten().filter(|&a| !self.r.cached(a)).collect();
+        leaves.sort_unstable();
+        leaves.dedup();
+        self.r.prefetch(&leaves)
+    }
+
     /// `f(oid, xid, value)` of every version at or before the transaction (not only the
     /// newest: snapshots hold the older ones), deleted ones too, in key order.
     pub fn for_each_mapping(&self, f: &mut dyn FnMut(u64, u64, OmapVal) -> Result<()>) -> Result<()> {
@@ -137,6 +161,10 @@ impl Resolve for Virtual<'_> {
         Ok(v.paddr)
     }
 
+    fn prefetch(&self, oids: &[u64]) -> Result<()> {
+        self.omap.prefetch(oids)
+    }
+
     fn seal(&self) -> Option<Seal> {
         self.seal
     }
@@ -151,6 +179,7 @@ impl Resolve for Virtual<'_> {
 mod tests {
     use super::*;
     use fs_inspect_core::ErrorKind;
+    use fs_inspect_io::NO_CONTEXT;
     use std::sync::Arc;
 
     /// A mapping in a test map: oid, xid, flags, size, physical address.
@@ -218,6 +247,7 @@ mod tests {
             integrity: fs_inspect_core::Integrity::default(),
             omaps: Arc::default(),
             nodes: None,
+            leaves: None,
         }
     }
 
@@ -261,7 +291,7 @@ mod tests {
     #[test]
     fn a_mapping_that_does_not_read_is_an_error() {
         let (src, _) = two_level();
-        let mut img = src.read_vec(0, src.size() as usize).unwrap();
+        let mut img = src.read_vec(0, src.size() as usize, NO_CONTEXT).unwrap();
         img[5 * 4096 + 100] ^= 1;
         let src: fs_inspect_io::DynSource = Arc::new(fs_inspect_io::MemSource::new(img));
         let omap = open(&src, 100);
@@ -313,6 +343,24 @@ mod tests {
         assert_eq!(counting.stats().reads, 3, "the same leaf, kept");
         omap.mapping(0x30).unwrap();
         assert!(counting.stats().reads <= 5, "the two leaves its versions span");
+    }
+
+    /// Prefetching mappings reads every leaf they need together, once; their mappings then read
+    /// nothing.
+    #[test]
+    fn prefetched_mappings_read_their_leaves_together() {
+        let (src, _) = two_level();
+        let counting = fs_inspect_io::CountingSource::new(src);
+        let src: fs_inspect_io::DynSource = counting.clone();
+        let omap = open(&src, 100);
+        let before = counting.stats().reads;
+        omap.prefetch(&[0x48, 0x10, 0x30, 0x10]).unwrap();
+        assert_eq!(counting.stats().reads - before, 1, "leaves 3, 4 and 5 in one run");
+        for oid in [0x10, 0x30, 0x48] {
+            omap.mapping(oid).unwrap();
+        }
+        omap.prefetch(&[0x10, 0x30]).unwrap();
+        assert_eq!(counting.stats().reads - before, 1, "the mappings and a second prefetch read nothing");
     }
 
     /// A container reads each object-map node once, however it is read: every mapping after a

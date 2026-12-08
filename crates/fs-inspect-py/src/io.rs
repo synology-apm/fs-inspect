@@ -12,6 +12,7 @@ use crate::fs::WritableBuf;
 use crate::opts::options;
 use crate::source::py_source;
 use crate::values::{CancelToken, Held, cancellable, value};
+use fs_inspect::NO_CONTEXT;
 
 /// A source of bytes the library gives. `close()` (or leaving its `with` block) lets it go;
 /// using it again raises `ValueError`.
@@ -56,15 +57,15 @@ impl BlockSource {
         let b = WritableBuf::get(py, buf)?;
         b.fill(py, cancel, |out, c| -> fs_inspect::Result<usize> {
             c.map_or(Ok(()), fs_inspect::CancelToken::check)?;
-            s.read_exact_at(offset, out).map_err(fs_inspect::Error::from)?;
+            s.read_exact_at(offset, out, NO_CONTEXT).map_err(fs_inspect::Error::from)?;
             Ok(out.len())
-        })
+        })?
         .py_err(py)
     }
 
     /// Lets the source go now; what was opened from it keeps working.
     fn close(&self, py: Python<'_>) {
-        self.0.close(py);
+        self.0.close(py)
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -73,7 +74,7 @@ impl BlockSource {
 
     #[pyo3(signature = (*_args))]
     fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, pyo3::types::PyTuple>) {
-        self.close(py);
+        self.close(py)
     }
 
     fn __repr__(&self, py: Python<'_>) -> String {
@@ -245,7 +246,7 @@ fn disk_id(
     let id = cancellable(py, cancel, |c| {
         c.map_or(Ok(()), fs_inspect::CancelToken::check)?;
         fs_inspect::disk_id(s.as_ref(), sector_size)
-    })
+    })?
     .py_err(py)?;
     id.map(|i| crate::disks::DiskId::of(py, &i)).transpose()
 }

@@ -1,7 +1,8 @@
 use super::*;
 use fs_inspect_core::ErrorKind;
-use fs_inspect_testkit::regf::{HiveBuilder, ListKind};
+use fs_inspect_testkit::regf::{HiveBuilder, ListKind, lh_hash};
 use proptest::prelude::*;
+use std::collections::BTreeSet;
 
 fn names(keys: &[Key]) -> Vec<String> {
     keys.iter().map(|k| k.name().to_string()).collect()
@@ -27,7 +28,7 @@ fn cells(hive: &[u8], sig: &[u8; 2]) -> Vec<usize> {
 fn nk(hive: &[u8], name: &str) -> usize {
     let h = Hive::open(hive).unwrap();
     let found = cells(hive, b"nk").into_iter().find(|&p| {
-        let k = Key::read(h, (p - BASE_BLOCK) as u32).unwrap();
+        let k = Key::read(&h, (p - BASE_BLOCK) as u32).unwrap();
         k.name() == name
     });
     found.unwrap_or_else(|| panic!("no key {name}"))
@@ -156,6 +157,123 @@ fn every_subkey_list_kind_is_read() {
             assert_eq!(k.value("NAME").unwrap().unwrap().data, expect);
         }
     }
+}
+
+/// A hive in memory that records the pages read from it.
+struct Counting<'b> {
+    bytes: &'b [u8],
+    pages: Mutex<BTreeSet<u64>>,
+}
+
+impl<'b> Counting<'b> {
+    fn new(bytes: &'b [u8]) -> Counting<'b> {
+        Counting { bytes, pages: Mutex::default() }
+    }
+
+    /// The pages read since the last call.
+    fn take(&self) -> usize {
+        std::mem::take(&mut *self.pages.lock().unwrap()).len()
+    }
+}
+
+impl ConfigFile for &Counting<'_> {
+    fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let end = offset + buf.len() as u64;
+        self.pages.lock().unwrap().extend(offset / PAGE..end.div_ceil(PAGE));
+        (&self.bytes).read_exact_at(offset, buf)
+    }
+}
+
+/// 64 keys under `Parent` in a list of `kind`, each with a value big enough to put the next key
+/// on another page.
+fn spread(kind: ListKind) -> Vec<u8> {
+    let mut b = HiveBuilder::new().key("Parent").list_kind(kind);
+    for i in 0..64 {
+        b = b.key(&format!("Parent\\Item{i:02}")).value_binary("Data", &[0u8; 5000]);
+    }
+    b.build()
+}
+
+#[test]
+fn a_subkey_by_name_reads_only_the_keys_its_hint_fits() {
+    for (kind, hinted) in [(ListKind::Lh, true), (ListKind::Lf, false), (ListKind::Ri, true), (ListKind::Li, false)] {
+        let bytes = spread(kind);
+        let file = Counting::new(&bytes);
+        let hive = Hive::open(&file).unwrap();
+        let parent = hive.key("Parent").unwrap().unwrap();
+        file.take();
+        assert_eq!(parent.subkey("ITEM41").unwrap().unwrap().name(), "Item41", "{kind:?}");
+        let read = file.take();
+        // `lf` hints hold only `Item`, which every name shares: the keys are read in turn, as of
+        // `li`.
+        match hinted {
+            true => assert!(read <= 3, "{kind:?}: {read} pages for one key"),
+            false => assert!(read > 32, "{kind:?}: {read} pages"),
+        }
+        assert!(parent.subkey("Item64").unwrap().is_none(), "{kind:?}");
+    }
+    // An `lf` hint that tells names apart.
+    let mut b = HiveBuilder::new().key("P").list_kind(ListKind::Lf);
+    for i in 0..64 {
+        b = b.key(&format!("P\\{i:02}k")).value_binary("Data", &[0u8; 5000]);
+    }
+    let bytes = b.build();
+    let file = Counting::new(&bytes);
+    let hive = Hive::open(&file).unwrap();
+    let parent = hive.key("P").unwrap().unwrap();
+    file.take();
+    assert_eq!(parent.subkey("41K").unwrap().unwrap().name(), "41k");
+    assert!(file.take() <= 3);
+}
+
+#[test]
+fn keys_alike_by_hint_are_told_apart_by_name() {
+    // `AL` and `B'` hash alike (65 * 37 + 76 = 66 * 37 + 39); `Mount` and `Mounted` share their
+    // `lf` hint.
+    assert_eq!(lh_hash("AL"), lh_hash("B'"));
+    for (kind, names) in [(ListKind::Lh, ["AL", "B'"]), (ListKind::Lf, ["Mount", "Mounted"])] {
+        let bytes = HiveBuilder::new()
+            .key("P")
+            .list_kind(kind)
+            .key(&format!("P\\{}", names[0]))
+            .key(&format!("P\\{}", names[1]))
+            .build();
+        let hive = Hive::open(&bytes).unwrap();
+        let parent = hive.key("P").unwrap().unwrap();
+        for n in names {
+            assert_eq!(parent.subkey(&n.to_lowercase()).unwrap().unwrap().name(), n, "{kind:?}");
+        }
+        assert!(parent.subkey("Moun").unwrap().is_none());
+    }
+    // A name past ASCII: its hash is not checked (the upper case is the writer's).
+    let bytes = HiveBuilder::new().utf16_names().key("P\\Ärger").build();
+    let hive = Hive::open(&bytes).unwrap();
+    assert_eq!(hive.key("p\\ärger").unwrap().unwrap().name(), "Ärger");
+}
+
+#[test]
+fn a_value_s_data_is_read_only_when_kept() {
+    let mut b = HiveBuilder::new().key("MountedDevices");
+    for i in 0..32 {
+        // Data over two pages: each value's data has a page of its own.
+        b = b.value_binary(&format!("\\??\\Volume{{{i:02}}}"), &[0u8; 9000]);
+    }
+    let bytes = b.value_binary("\\DosDevices\\C:", &[1u8; 12]).build();
+    let file = Counting::new(&bytes);
+    let hive = Hive::open(&file).unwrap();
+    let key = hive.key("MountedDevices").unwrap().unwrap();
+    file.take();
+    let [c] = key.values_where(|n| n.starts_with("\\DosDevices\\")).unwrap().try_into().unwrap();
+    assert_eq!((c.name.as_str(), c.data.as_slice()), ("\\DosDevices\\C:", &[1u8; 12][..]));
+    let names_only = file.take();
+    assert_eq!(key.values().unwrap().len(), 33);
+    let all = file.take();
+    assert!(names_only <= 34 && all >= 32, "{names_only} pages for the names, {all} more for the data");
+    assert_eq!(key.value("\\dosdevices\\c:").unwrap(), Some(c));
 }
 
 #[test]
@@ -330,11 +448,13 @@ fn data_split_into_segments_is_refused() {
     let mut big = b"db".to_vec();
     big.resize(20_000, 0);
     let bytes = HiveBuilder::new().key("K").value_binary("Big", &big).value_binary("Plain", &[9; 20_000]).build();
-    let k = Hive::open(&bytes).unwrap().key("K").unwrap().unwrap();
+    let hive = Hive::open(&bytes).unwrap();
+    let k = hive.key("K").unwrap().unwrap();
     assert_eq!(k.values().unwrap_err().kind(), ErrorKind::Unsupported);
     // Without the signature, a large value in one cell is read.
     let bytes = HiveBuilder::new().key("K").value_binary("Plain", &[9; 20_000]).build();
-    let k = Hive::open(&bytes).unwrap().key("K").unwrap().unwrap();
+    let hive = Hive::open(&bytes).unwrap();
+    let k = hive.key("K").unwrap().unwrap();
     assert_eq!(k.values().unwrap()[0].data, vec![9; 20_000]);
 }
 
@@ -382,6 +502,7 @@ fn a_key_listed_as_its_own_subkey_does_not_loop() {
     let a = nk(&bytes, "A") + 4;
     let list = le32(&bytes, a + 28) as usize + BASE_BLOCK + 4;
     put32(&mut bytes, list + 4, (a - 4 - BASE_BLOCK) as u32);
+    put32(&mut bytes, list + 8, lh_hash("A"));
     let hive = Hive::open(&bytes).unwrap();
     assert_eq!(hive.key("A\\A\\A\\A").unwrap().unwrap().name(), "A");
     assert!(hive.key("A\\B").unwrap().is_none());

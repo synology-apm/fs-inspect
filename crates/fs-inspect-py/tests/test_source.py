@@ -1,11 +1,13 @@
 """Disks read from Python objects: reads go through `read_into`, `data_ranges` skips what
-holds no data, `read_parts` fills only what a merged read needs, what the source raises is
+holds no data, `read_batch` fills only what merged reads need, what the source raises is
 the error's cause, and a view or array kept past the call does not see later reads."""
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import threading
+from pathlib import Path
 
 import pytest
 
@@ -47,13 +49,17 @@ class Ranged(MemSource):
 class Parted(MemSource):
     calls = 0
 
-    def read_parts(self, offset: int, buf: memoryview, parts: list[tuple[int, int]], /) -> None:
+    def read_batch(self, runs: list[tuple[int, memoryview, list[tuple[int, int]]]], context: object, /) -> None:
         Parted.calls += 1
-        for start, n in parts:
-            buf[start : start + n] = self.data[offset + start : offset + start + n]
+        last = 0
+        for offset, buf, parts in runs:
+            assert offset >= last, "runs sorted and apart"
+            last = offset + len(buf)
+            for start, n in parts:
+                buf[start : start + n] = self.data[offset + start : offset + start + n]
 
 
-def test_data_ranges_and_read_parts(ntfs_image: Image) -> None:
+def test_data_ranges_and_read_batch(ntfs_image: Image) -> None:
     data, ranges = ntfs_image
     with fi.DiskSet.open([fi.DiskSpec.source(Ranged(data, ranges)).raw()]) as d:
         assert plain_sha(d.open_volume(0).browse()) == PLAIN_SHA
@@ -61,11 +67,7 @@ def test_data_ranges_and_read_parts(ntfs_image: Image) -> None:
         fs = d.open_volume(0).browse()
         r = root(fs)
         listing = fs.dir(r.node, fi.DirOptions(want=fi.Want.STAT)).collect()
-        files = [
-            listing[i].entry.node
-            for i in range(len(listing))
-            if listing[i].kind == fi.NodeKind.FILE
-        ]
+        files = [listing[i].entry.node for i in range(len(listing)) if listing[i].kind == fi.NodeKind.FILE]
         for node in files:
             with contextlib.suppress(fi.ContentUnavailableError):
                 read_all(fs.open(node))
@@ -78,10 +80,10 @@ class Failing(MemSource):
 
     failing = False
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
         if self.failing:
             raise ConnectionError(f"store down at {offset}")
-        return super().read_into(offset, buf)
+        return super().read_into(offset, buf, context)
 
 
 def test_what_the_source_raises_comes_out_as_it_is(ntfs_image: Image) -> None:
@@ -107,10 +109,10 @@ class Missing(MemSource):
 
     missing = False
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
         if self.missing:
             raise fi.DataMissingError(f"chunk at {offset} gone") from KeyError(offset)
-        return super().read_into(offset, buf)
+        return super().read_into(offset, buf, context)
 
 
 def test_a_source_says_what_failed_with_fs_inspects_exceptions(ntfs_image: Image) -> None:
@@ -138,7 +140,7 @@ def test_a_source_says_what_failed_with_fs_inspects_exceptions(ntfs_image: Image
 class Unreadable(MemSource):
     """Holds its bytes in a form it does not read: says so with `UnsupportedError`."""
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
         raise fi.UnsupportedError(f"a codec it does not read at {offset}")
 
 
@@ -157,8 +159,8 @@ class Keeper(MemSource):
         super().__init__(data)
         self.kept: list[memoryview] = []
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
-        n = super().read_into(offset, buf)
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
+        n = super().read_into(offset, buf, context)
         self.kept.append(buf)
         return n
 
@@ -178,21 +180,26 @@ def test_a_kept_view_is_released_and_later_reads_are_right(ntfs_image: Image) ->
 
 class ViewKeeper(MemSource):
     """Keeps a view of its own of the memory behind the first buffer it is handed, and what
-    that memory held then."""
+    that memory held then.
+
+    Reads come from several threads at once: without a GIL two could both find nothing
+    kept, and `kept` end as one read's memory while `held` is the other's bytes."""
 
     def __init__(self, data: bytes) -> None:
         super().__init__(data)
+        self.lock = threading.Lock()
         self.kept: memoryview | None = None
         self.held = b""
         self.handed: list[object] = []
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
-        n = super().read_into(offset, buf)
-        if self.kept is None:
-            self.kept = memoryview(buf.obj)
-            self.held = bytes(self.kept)
-        else:
-            self.handed.append(buf.obj)
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
+        n = super().read_into(offset, buf, context)
+        with self.lock:
+            if self.kept is None:
+                self.kept = memoryview(buf.obj)
+                self.held = bytes(self.kept)
+            else:
+                self.handed.append(buf.obj)
         return n
 
 
@@ -214,11 +221,23 @@ def test_a_source_is_a_source() -> None:
     class Duck:
         size = 10
 
-        def read_into(self, offset: int, buf: memoryview, /) -> int:
+        def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
             return len(buf)
 
     with pytest.raises(TypeError, match=r"fs_inspect\.Source"):
         fi.DiskSet.open([fi.DiskSpec.source(Duck()).raw()])  # type: ignore[arg-type]
+
+
+def test_a_source_whose_read_into_cannot_take_a_read_is_refused_when_given() -> None:
+    class NoContext(fi.Source):
+        size = 10
+
+        def read_into(self, offset: int, buf: memoryview, /) -> int:  # type: ignore[override]
+            return len(buf)
+
+    refused = r"NoContext\.read_into\(.* cannot be called as read_into\(offset, buf, context\)"
+    with pytest.raises(TypeError, match=refused):
+        fi.DiskSpec.source(NoContext())
 
 
 class Sized(MemSource):
@@ -252,8 +271,8 @@ class Short(MemSource):
     answer: object = None
     short = False
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
-        n = super().read_into(offset, buf)
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
+        n = super().read_into(offset, buf, context)
         if not self.short:
             return n
         if self.answer is not None:
@@ -299,10 +318,10 @@ class Raising(MemSource):
 
     error: BaseException | None = None
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
         if self.error is not None:
             raise self.error
-        return super().read_into(offset, buf)
+        return super().read_into(offset, buf, context)
 
 
 def test_what_a_read_raises_is_raised_again_as_it_is(ntfs_image: Image) -> None:
@@ -367,3 +386,61 @@ def test_a_shorter_volume_source_with_its_tail_from_the_device(ntfs_image: Image
         assert d2.reader(0).read_into(at, buf) == n
         assert bytes(buf) == short[at:] + data[len(short) : at + n]
         assert stats.counts.since(before).bytes == n, "each byte counted once"
+
+
+class Contexts(MemSource):
+    """Logs the context each read is handed, batches (`read_batch`) too."""
+
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self.seen: list[object] = []
+
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
+        self.seen.append(context)
+        return super().read_into(offset, buf, context)
+
+    def read_batch(self, runs: list[tuple[int, memoryview, list[tuple[int, int]]]], context: object, /) -> None:
+        self.seen.append(context)
+        for offset, buf, parts in runs:
+            for start, n in parts:
+                buf[start : start + n] = self.data[offset + start : offset + start + n]
+
+    def take(self) -> list[object]:
+        seen, self.seen = self.seen, []
+        return seen
+
+
+def test_a_file_handle_s_reads_hand_the_source_the_very_context_it_was_given(ntfs_image: Image, tmp_path: Path) -> None:
+    data, _ = ntfs_image
+    mine = object()
+    src = Contexts(data)
+    with fi.DiskSet.open([fi.DiskSpec.source(src).raw()], UNCACHED) as d:
+        vol = d.open_volume(0)
+        fs = vol.browse()
+        node = fs.resolve(root(fs).root, "/plain.bin").node
+        src.take()
+        plain = fs.open(node)
+        assert all(c is None for c in src.take()), "opening carries none"
+        f = plain.with_read_context(mine)
+        assert src.take() == [], "making a handle reads nothing"
+        assert (f.size, f.tell()) == (plain.size, 0)
+        assert hashlib.sha256(read_all(f)).hexdigest() == PLAIN_SHA
+        seen = src.take()
+        assert seen and all(c is mine for c in seen)
+        f.close()
+        read_all(plain)
+        assert all(c is None for c in src.take()), "the handle opened keeps none"
+
+        # Export, verify and read-ahead hand theirs to their reads of file data, and only theirs.
+        top = fs.resolve(root(fs).root, "/")
+        fs.export([top], fi.TarSink(tmp_path / "all.tar"), fi.ExportOptions(read_context=mine))
+        vol.verify(fi.VerifyOptions(data=True, read_context=mine))
+        listing = fs.dir(root(fs).node, fi.DirOptions(want=fi.Want.STAT)).collect()
+        with fs.read_ahead(fi.ReadAheadOptions(read_context=mine)) as ahead:
+            for i in range(len(listing)):
+                if listing[i].kind == fi.NodeKind.FILE:
+                    with contextlib.suppress(fi.ContentUnavailableError), ahead.open(listing, i) as f:
+                        read_all(f)
+        seen = src.take()
+        assert any(c is mine for c in seen)
+        assert all(c is mine or c is None for c in seen)

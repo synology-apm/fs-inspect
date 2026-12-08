@@ -33,6 +33,7 @@ use fs_inspect_core::DiagnosticExt;
 use fs_inspect_core::bytes::{u16_at, u32_at, u64_at};
 use fs_inspect_core::{ByteRange, DiagCode, Diagnostic, Error, Limits, Result};
 use fs_inspect_io::BlockSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::Prefetched;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -90,7 +91,7 @@ fn fold(sum: u64) -> u32 {
 
 /// The 4 KiB at `off` (`Err`: the read error).
 fn read_block(slot: &dyn BlockSource, off: u64) -> Result<Vec<u8>> {
-    slot.read_vec(off, 4096)
+    slot.read_vec(off, 4096, NO_CONTEXT)
 }
 
 /// Where a 0.90 superblock of `slot` is: 64 KiB-aligned, 64 KiB before its end.
@@ -284,7 +285,7 @@ fn unsupported_1x(feature: u32) -> Option<String> {
 /// chunks whose bit is set; all when it is older than the superblock (`events`), marked stale,
 /// too large or unreadable). `None`: no bitmap header there.
 fn read_bitmap(slot: &dyn BlockSource, at: u64, events: u64) -> Option<(u64, Vec<ByteRange>)> {
-    let h = slot.read_vec(at, 256).ok()?;
+    let h = slot.read_vec(at, 256, NO_CONTEXT).ok()?;
     if u32_at(&h, 0).ok()? != BITMAP_MAGIC {
         return None;
     }
@@ -298,7 +299,7 @@ fn read_bitmap(slot: &dyn BlockSource, at: u64, events: u64) -> Option<(u64, Vec
     let stale = u64_at(&h, 24).ok()? < events || u32_at(&h, 48).ok()? & 2 != 0;
     let nbytes = bits.div_ceil(8);
     let raw = match (stale, nbytes <= MAX_BITMAP_BYTES) {
-        (false, true) => slot.read_vec(at + 256, nbytes as usize).ok(),
+        (false, true) => slot.read_vec(at + 256, nbytes as usize, NO_CONTEXT).ok(),
         _ => None,
     };
     let Some(raw) = raw else { return Some((len, vec![ALL])) };
@@ -720,7 +721,7 @@ pub(crate) fn damaged_supers(slot: &dyn BlockSource) -> fs_inspect_core::Result<
         if off + 4096 > len {
             continue;
         }
-        let b = slot.read_vec(off, 4096)?;
+        let b = slot.read_vec(off, 4096, NO_CONTEXT)?;
         if u32_at(&b, 0).ok() != Some(MAGIC) || u32_at(&b, 4).ok() != Some(1) {
             continue;
         }
@@ -735,7 +736,7 @@ pub(crate) fn damaged_supers(slot: &dyn BlockSource) -> fs_inspect_core::Result<
     }
     if len >= 128 << 10 {
         let off = (len & !(64 * 1024 - 1)) - 64 * 1024;
-        let b = slot.read_vec(off, 4096)?;
+        let b = slot.read_vec(off, 4096, NO_CONTEXT)?;
         let w = |i: usize| u32_at(&b, i * 4).unwrap_or(0);
         if w(0) == MAGIC && w(1) == 0 && w(2) == 90 {
             let sum: u64 = (0..1024).filter(|&i| i != 38).map(|i| u64::from(w(i))).sum();
@@ -831,7 +832,7 @@ mod tests {
             .collect();
         let src = LogicalSource::new(c.volumes[0].map.clone(), srcs);
         let mut out = vec![0u8; src.map().len as usize];
-        fs_inspect_io::BlockSource::read_exact_at(&src, 0, &mut out).unwrap();
+        fs_inspect_io::BlockSource::read_exact_at(&src, 0, &mut out, NO_CONTEXT).unwrap();
         out
     }
 

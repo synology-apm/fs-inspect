@@ -1,6 +1,7 @@
 //! A verification's findings collected in a test ([`verifying`]).
 
 use fs_inspect_core::{DriverContext, Finding, FindingSink, Outcome, StructureKind};
+use fs_inspect_io::ReadContext;
 use fs_inspect_io::SourceError;
 use fs_inspect_io::{BlockSource, DynSource};
 use std::collections::BTreeMap;
@@ -75,8 +76,8 @@ impl Flipped {
 }
 
 impl BlockSource for Flipped {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-        self.inner.read_exact_at(offset, buf)?;
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+        self.inner.read_exact_at(offset, buf, ctx)?;
         for &(at, mask) in &self.flips {
             if let Some(b) = at.checked_sub(offset).and_then(|i| buf.get_mut(usize::try_from(i).ok()?)) {
                 *b ^= mask;

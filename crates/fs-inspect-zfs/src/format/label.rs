@@ -22,6 +22,7 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::bytes::u64_at;
 use fs_inspect_core::{DiagCode, Diagnostics, Error, Result};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 
 pub const LABEL_SIZE: u64 = 256 << 10;
 pub const LABELS: usize = 4;
@@ -181,7 +182,7 @@ fn read_labels(src: &DynSource) -> Result<Labels> {
     let mut big_endian = false;
     let mut rings = vec![Vec::new(); LABELS];
     let read = |at: u64, n: usize| -> Result<Option<Vec<u8>>> {
-        match src.read_vec(at, n) {
+        match src.read_vec(at, n, NO_CONTEXT) {
             Ok(v) => Ok(Some(v)),
             Err(e) => match e {
                 e if e.scope() == Scope::Unit => Ok(None),
@@ -198,7 +199,7 @@ fn read_labels(src: &DynSource) -> Result<Labels> {
         let start = lo + PHYS_OFFSET;
         let whole = match labels.len() {
             1 => None,
-            _ => match src.read_vec(start, (hi + LABEL_SIZE - start) as usize) {
+            _ => match src.read_vec(start, (hi + LABEL_SIZE - start) as usize, NO_CONTEXT) {
                 Err(e) if e.is_cancelled() => return Err(Error::cancelled()),
                 r => r.ok(),
             },

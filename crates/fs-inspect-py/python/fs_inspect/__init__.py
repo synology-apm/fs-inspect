@@ -1,7 +1,7 @@
 """fs-inspect for Python: read the file systems inside disk images, snapshot devices and backups.
 
-Open disks as one set (``DiskSet.open``), list their volumes named as the guest systems
-know them (``DiskSet.catalog``), browse a volume's file system (``Volume.browse``: ``Fs``),
+Open disks as one set (``DiskSet.open``), list and name their volumes (``DiskSet.catalog``)
+and where the guest systems mount them (``DiskSet.mounts``), browse a volume's file system (``Volume.browse``: ``Fs``),
 read its files (``File``), map and verify its blocks (``Volume.map``, ``Volume.verify``).
 Calls that read release the GIL while they run; a caller's ``Source`` is called from
 fs-inspect's own threads. ``fs_inspect.aio`` has the same API for asyncio.
@@ -45,11 +45,9 @@ from fs_inspect._errors import (
 )
 from fs_inspect._file import File
 from fs_inspect._kinds import (
-    AnswerKind,
     AreaContentKind,
     BlockClass,
     Bound,
-    CatalogProblemKind,
     CatalogStateKind,
     Checksums,
     CloudPolicy,
@@ -77,6 +75,7 @@ from fs_inspect._kinds import (
     MetaFacets,
     MountByKind,
     MountPointKind,
+    MountsProblemKind,
     NamePolicy,
     NodeFlags,
     NodeKind,
@@ -116,8 +115,8 @@ from fs_inspect._kinds import (
     ZipCompression,
 )
 from fs_inspect._native import (
+    DEFAULT_QUEUE_DEPTH,
     AclEntry,
-    Answer,
     Area,
     AreaContent,
     Bitmap,
@@ -131,7 +130,7 @@ from fs_inspect._native import (
     CatalogDisk,
     CatalogGroup,
     CatalogMount,
-    CatalogProblem,
+    CatalogMounts,
     CatalogRoot,
     CatalogState,
     CatalogVolume,
@@ -154,6 +153,7 @@ from fs_inspect._native import (
     DiskLayout,
     DiskSet,
     DiskSpec,
+    EntryStat,
     ExcludePattern,
     ExportOptions,
     ExportReport,
@@ -183,6 +183,7 @@ from fs_inspect._native import (
     MetadataReport,
     MountBy,
     MountPoint,
+    MountsProblem,
     Name,
     NodeId,
     NodeInfo,
@@ -242,9 +243,8 @@ from fs_inspect._native import (
 from fs_inspect._source import Source
 
 __all__ = [
+    "DEFAULT_QUEUE_DEPTH",
     "AclEntry",
-    "Answer",
-    "AnswerKind",
     "Area",
     "AreaContent",
     "AreaContentKind",
@@ -262,8 +262,7 @@ __all__ = [
     "CatalogDisk",
     "CatalogGroup",
     "CatalogMount",
-    "CatalogProblem",
-    "CatalogProblemKind",
+    "CatalogMounts",
     "CatalogRoot",
     "CatalogState",
     "CatalogStateKind",
@@ -301,6 +300,7 @@ __all__ = [
     "DiskProblem",
     "DiskSet",
     "DiskSpec",
+    "EntryStat",
     "ErrorKind",
     "ExcludePattern",
     "ExportOptions",
@@ -353,6 +353,8 @@ __all__ = [
     "MountByKind",
     "MountPoint",
     "MountPointKind",
+    "MountsProblem",
+    "MountsProblemKind",
     "Name",
     "NamePolicy",
     "NoSpaceError",

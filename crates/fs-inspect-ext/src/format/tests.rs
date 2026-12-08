@@ -10,6 +10,7 @@ use fs_inspect_core::range::coalesce;
 use fs_inspect_core::{ByteRange, Confidence, CursorIter, DriverContext, Filesystem, FsKind, Sniff};
 use fs_inspect_io::MemSource;
 use fs_inspect_io::SourceError;
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use proptest::prelude::*;
 use std::sync::Arc;
 
@@ -1211,11 +1212,11 @@ fn device_errors_are_errors() {
     #[derive(Debug)]
     struct BadBlock(MemSource, u64);
     impl fs_inspect_io::BlockSource for BadBlock {
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
             if offset <= self.1 && self.1 < offset + buf.len() as u64 {
                 return Err(SourceError::os(offset, buf.len(), std::io::Error::other("bad sector")));
             }
-            self.0.read_exact_at(offset, buf)
+            self.0.read_exact_at(offset, buf, ctx)
         }
         fn size(&self) -> u64 {
             self.0.size()
@@ -1357,7 +1358,7 @@ fn a_damaged_primary_superblock_falls_back_to_the_backup() {
 fn fixture_image(path: &str) -> Vec<u8> {
     use fs_inspect_io::BlockSource;
     let src = fs_inspect_testkit::sparse::SparseSource::open(fs_inspect_testkit::fixture(path));
-    src.read_vec(0, src.size() as usize).unwrap()
+    src.read_vec(0, src.size() as usize, NO_CONTEXT).unwrap()
 }
 
 /// `img` opened to verify, its own checks run: what they found.
@@ -1754,7 +1755,7 @@ fn the_namespace_refuses_what_is_not_there() {
     assert_eq!(ns.exclusion_ranges(root).unwrap(), Vec::<ByteRange>::new());
     // A regular file of the root: nothing is looked up in it, its main stream opens.
     let mut file = None;
-    ns.read_dir(root, &mut |e| {
+    ns.read_dir(root, &mut |e, _| {
         if e.kind == Some(fs_inspect_core::NodeKind::File) && file.is_none() {
             file = Some(e.node);
         }
@@ -1766,7 +1767,7 @@ fn the_namespace_refuses_what_is_not_there() {
     assert!(ns.clone().open(file, StreamId::MAIN).is_ok());
     assert_eq!(ns.clone().open(file, StreamId::new(2)).err().unwrap().kind(), ErrorKind::NotFound);
     assert_eq!(
-        ns.read_dir(file, &mut |_| std::ops::ControlFlow::Continue(())).unwrap_err().kind(),
+        ns.read_dir(file, &mut |_, _| std::ops::ControlFlow::Continue(())).unwrap_err().kind(),
         ErrorKind::InvalidArgument
     );
 }

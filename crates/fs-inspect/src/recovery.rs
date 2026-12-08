@@ -17,7 +17,7 @@ use fs_inspect_core::{
 };
 use fs_inspect_io::DynSource;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub use fs_inspect_core::ReplaySummary;
 pub use fs_inspect_core::store::StoreKind;
@@ -114,7 +114,7 @@ pub(crate) struct Instances {
     /// Relaxes `shared`'s policy: `Some` when it serves [`Checksums::Trust`].
     relaxer: Option<Relaxer>,
     /// `shared`'s consistency, read once, verifying.
-    consistency: OnceLock<Consistency>,
+    consistency: fs_inspect_core::settled::Settled<Consistency>,
     recovery: Mutex<Option<Recovery>>,
     opened: Mutex<HashMap<(View, Checksums), Arc<dyn Filesystem>>>,
 }
@@ -137,7 +137,7 @@ impl Instances {
             replay,
             serves: if relaxer.is_some() { Checksums::Trust } else { Checksums::Verify },
             relaxer,
-            consistency: OnceLock::new(),
+            consistency: fs_inspect_core::settled::Settled::new(),
             recovery: Mutex::new(None),
             opened: Mutex::default(),
         }
@@ -150,8 +150,8 @@ impl Instances {
     }
 
     /// Whether the volume's metadata is consistent on disk, read once, verifying.
-    pub(crate) fn consistency(&self) -> Consistency {
-        self.consistency.get_or_init(|| self.shared.consistency()).clone()
+    pub(crate) fn consistency(&self) -> Result<Consistency> {
+        self.consistency.get_or_try_init(|| self.shared.consistency()).cloned()
     }
 
     /// The volume's replay, made the first time (see [`Recovery`]), verifying: `shared` relaxes
@@ -161,7 +161,7 @@ impl Instances {
         if let Some(r) = &*kept {
             return Ok(r.clone());
         }
-        let r = match self.consistency() {
+        let r = match self.consistency()? {
             Consistency::Inconsistent { .. } if !self.replay => Recovery::NotReplayed(NotReplayed::Disabled),
             Consistency::Inconsistent { .. } => {
                 let started = std::time::Instant::now();
@@ -191,7 +191,7 @@ impl Instances {
 
     /// The state [`Volume::state`](crate::Volume::state) reports.
     pub(crate) fn state(&self) -> Result<VolumeState> {
-        Ok(match self.consistency() {
+        Ok(match self.consistency()? {
             Consistency::Clean => VolumeState::Clean,
             Consistency::Inconsistent { why, allocation_covered, .. } => match self.recovery()? {
                 Recovery::Done(r) => VolumeState::Recovered(r.summary()),

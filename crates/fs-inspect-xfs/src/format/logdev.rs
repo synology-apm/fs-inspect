@@ -12,6 +12,7 @@ use fs_inspect_core::{
     Result, Sniff,
 };
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use std::sync::{Arc, OnceLock};
 
 /// `Low`: the start of a log has no magic of its own at sector 0, so any file system or
@@ -40,7 +41,7 @@ impl XfsLogFs {
         let uuid = device_uuid(&src).ok_or_else(|| Error::format("xfs log: no record header at its start"))?;
         // The data device: an XFS volume whose external log names it.
         let sb = ctx.peers.iter().flat_map(|p| p.volumes(FsKind::Xfs)).find_map(|v| {
-            let sb = Superblock::parse(&v.read_vec(0, SB_MIN_BYTES).ok()?).ok()?;
+            let sb = Superblock::parse(&v.read_vec(0, SB_MIN_BYTES, NO_CONTEXT).ok()?).ok()?;
             (sb.validate().is_ok() && sb.logstart == 0 && sb.uuid == uuid).then_some(sb)
         });
         let area = sb
@@ -68,9 +69,14 @@ impl XfsLogFs {
         self.area.as_ref()
     }
 
-    /// The state of the log, when its file system was given (read once).
-    pub fn log_state(&self) -> Option<&LogState> {
-        self.state.get_or_init(|| self.area.as_ref().map(LogArea::inspect)).as_ref()
+    /// The state of the log, when its file system was given, read once. `Err`: as
+    /// `LogArea::inspect` fails, not kept (the next call reads again).
+    pub fn log_state(&self) -> Result<Option<&LogState>> {
+        if let Some(s) = self.state.get() {
+            return Ok(s.as_ref());
+        }
+        let state = self.area.as_ref().map(LogArea::inspect).transpose()?;
+        Ok(self.state.get_or_init(|| state).as_ref())
     }
 }
 
@@ -82,8 +88,8 @@ impl Filesystem for XfsLogFs {
     }
 
     /// The log's, as its file system reports it.
-    fn consistency(&self) -> Consistency {
-        match self.log_state() {
+    fn consistency(&self) -> Result<Consistency> {
+        Ok(match self.log_state()? {
             Some(LogState::Clean { .. }) => Consistency::Clean,
             Some(LogState::Dirty { why, .. }) => Consistency::Inconsistent {
                 why: format!("the log holds changes to replay ({why})"),
@@ -91,7 +97,7 @@ impl Filesystem for XfsLogFs {
                 notes: Vec::new(),
             },
             Some(LogState::Missing) | None => Consistency::Unknown("the file system of this log was not given".into()),
-        }
+        })
     }
 
     fn allocated(self: Arc<Self>) -> Result<Box<dyn RangeCursor>> {

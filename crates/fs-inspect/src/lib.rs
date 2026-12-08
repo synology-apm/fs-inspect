@@ -105,7 +105,7 @@ pub use fs_inspect_core::{
     MemberRoleKind, Result, Scope, Severity, Space,
 };
 pub use fs_inspect_disk::{ContainerFormat, DiskId, DiskIdKind, PartitionScheme, disk_id};
-pub use fs_inspect_io::{BlockSource, CancelToken, DynSource, IoCounts, IoStats};
+pub use fs_inspect_io::{BlockSource, CancelToken, DynSource, IoCounts, IoStats, NO_CONTEXT, ReadContext};
 pub use map::{Bitmap, BitmapShape, BlockClass, Blocks, DeviceMapOptions, Map, VolumeMapOptions};
 pub use recovery::{NotReplayed, NotReplayedKind, ReplaySummary, StoreKind, VolumeState, VolumeStateKind};
 pub use set::{
@@ -147,11 +147,12 @@ pub mod range {
 /// Sources of bytes: the read interface a caller implements to read what fs-inspect cannot
 /// open itself, and the sources fs-inspect builds on.
 pub mod io {
+    pub use fs_inspect_io::batch::read_each;
     pub use fs_inspect_io::error::OutOfRange;
     /// Sparse images (`.fsbs`: what `fs-inspect capture` writes, the test fixtures).
     pub use fs_inspect_io::sparse;
     pub use fs_inspect_io::{
-        Caching, FileSource, MemSource, ReadEvent, SourceError, SourceErrorKind, checked, parts_of,
+        Caching, FileSource, MemSource, ReadEvent, RunBuf, SourceError, SourceErrorKind, checked, parts_of,
     };
 }
 
@@ -192,7 +193,8 @@ pub mod unstable {
     pub mod driver {
         pub use crate::registry::{Probe, driver_for, drivers, probe_fs, probe_volume};
         pub use fs_inspect_core::{
-            Confidence, Driver, DriverContext, Filesystem, Namespace, RangeCursor, SNIFF_BYTES, Sniff, VolumePath,
+            Confidence, Driver, DriverContext, Filesystem, InfoSink, Namespace, RangeCursor, SNIFF_BYTES, Sniff,
+            VolumePath,
         };
 
         /// The change tracker of a file system opened through this layer (feature `change`):
@@ -219,8 +221,11 @@ pub mod unstable {
 
     /// Sources that wrap other sources, and the tools a source or a reader uses.
     pub mod io {
+        pub use fs_inspect_io::batch::{BackingFn, Place, PlaceFn, read_mapped};
         pub use fs_inspect_io::cancel::check_call;
-        pub use fs_inspect_io::{AlignedSource, CancelSource, CountingSource, OffsetSource, ReadEventExt, thread_slot};
+        pub use fs_inspect_io::{
+            AlignedSource, CallGate, CallPass, CancelSource, CountingSource, OffsetSource, ReadEventExt, thread_slot,
+        };
 
         /// Reading many small ranges in merged runs: [`plan`](batch::plan) groups them,
         /// [`read_runs`](batch::read_runs) reads the runs with a bounded queue depth.

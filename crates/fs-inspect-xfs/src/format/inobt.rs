@@ -6,6 +6,7 @@ use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::{be_u16_at, be_u32_at, be_u64_at};
 use fs_inspect_core::{Error, Result, Role};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
 
 const AGI: AgHeaderKind =
@@ -62,7 +63,7 @@ pub struct Agi {
 pub fn read_agi(src: &DynSource, g: &Geom, agno: u32) -> Result<Agi> {
     let ss = u64::from(g.sb().sectsize);
     let off = g.ag_byte(agno, 0).ok_or_else(|| Error::corrupt("AG outside the file system"))? + 2 * ss;
-    let b = src.read_vec(off, ss as usize)?;
+    let b = src.read_vec(off, ss as usize, NO_CONTEXT)?;
     btree::check_ag_header(&b, g, agno, AGI)?;
     let len = g.sb().ag_len(agno);
     let agi = Agi { root: be_u32_at(&b, 20)?, level: be_u32_at(&b, 24)? };
@@ -115,14 +116,14 @@ pub fn walk(
                 .collect::<Result<Vec<_>>>()?;
             let mut blocks: Vec<Option<Vec<u8>>> = vec![None; group.len()];
             let items = at.iter().enumerate().map(|(i, &off)| (off, bs, i)).collect();
-            read_runs::<_, Error>(&**src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
+            read_runs::<_, Error>(&**src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
                 blocks[i] = b.map(<[u8]>::to_vec);
                 Ok(())
             })?;
             for ((&bno, &off), b) in group.iter().zip(&at).zip(blocks) {
                 let b = match b {
                     Some(b) => b,
-                    None => src.read_vec(off, bs as usize)?,
+                    None => src.read_vec(off, bs as usize, NO_CONTEXT)?,
                 };
                 w.block(bno, &b, level, &mut prev, &mut below, on_rec)?;
             }

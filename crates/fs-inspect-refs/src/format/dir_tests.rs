@@ -6,7 +6,9 @@ use crate::format::dirkey::{Key, collate};
 use crate::format::files::object;
 use crate::format::fs::RefsFs;
 use crate::synth::{Synth, Version};
+use fs_inspect_core::InfoSink;
 use fs_inspect_core::Scope;
+use fs_inspect_core::WantExt;
 use fs_inspect_core::{DirEntry, DriverContext, Name, Namespace, NodeId, NodeInfo, NodeKind, Want, ns};
 use fs_inspect_io::{CountingSource, DynSource, OffsetSource};
 use std::cmp::Ordering;
@@ -65,11 +67,11 @@ fn agree(label: &str, fs: &RefsFs, every: usize) -> usize {
         }
         probes.extend(ABSENT.iter().map(|s| Name::new(s)));
         for p in &probes {
-            let (got, want) = (fs.lookup(dir, p).unwrap(), fs.lookup_scan(dir, p).unwrap());
+            let (got, want) = (fs.lookup(dir, p).unwrap().map(|f| f.0), fs.lookup_scan(dir, p).unwrap());
             assert_eq!(got, want, "{label}: {dir} {}", p.escape());
         }
         for (i, (e, n)) in entries.iter().zip(&names).enumerate() {
-            assert_eq!(fs.lookup(dir, &e.name).unwrap().map(|f| f.node), Some(e.node), "{label}: {n}");
+            assert_eq!(fs.lookup(dir, &e.name).unwrap().map(|f| f.0.node), Some(e.node), "{label}: {n}");
             if i % every != 0 {
                 continue;
             }
@@ -175,7 +177,7 @@ fn a_listing_reads_the_object_id_table_along_one_path() {
     // The 16 KiB pages a lookup of a subdirectory in the root and its listing read.
     let pages = |name: &str| {
         let before = counting.stats().bytes;
-        let dir = fs.lookup(root, &Name::new(name)).unwrap().unwrap().node;
+        let dir = fs.lookup(root, &Name::new(name)).unwrap().unwrap().0.node;
         ns::list(&*fs, dir).unwrap();
         (counting.stats().bytes - before) / 16384
     };
@@ -240,7 +242,7 @@ fn deep_tables_agree_and_lookups_read_one_path() {
     let full = bytes() - before;
     let before = bytes();
     let mut first = None;
-    fs.read_dir(root, &mut |e| {
+    fs.read_dir(root, &mut |e, _| {
         first = Some(e);
         ControlFlow::Break(())
     })
@@ -270,16 +272,41 @@ fn node_infos_share_the_pages_of_a_batch() {
     let before = bytes();
     let mut batched = vec![String::new(); nodes.len()];
     fs.clone()
-        .node_infos(&nodes, want, &mut |i, info| {
-            batched[i] = show(&info.unwrap());
-            ControlFlow::Continue(())
-        })
+        .node_infos(
+            &nodes,
+            want,
+            &mut InfoSink::new(&mut |i, info| {
+                batched[i] = show(&info.unwrap());
+                ControlFlow::Continue(())
+            }),
+        )
         .unwrap();
     let together = bytes() - before;
     assert_eq!(batched, alone);
     println!("{} nodes: {one_by_one} bytes one by one, {together} in a batch", nodes.len());
     assert!(together * 5 < one_by_one, "batch {together} bytes, one by one {one_by_one}");
     assert!(fs.warnings().is_empty(), "{:?}", fs.warnings());
+}
+
+/// A cancel while the records are read ends the call.
+#[test]
+fn a_cancel_ends_node_infos() {
+    use fs_inspect_io::cancel::{CancelSource, CancelToken};
+    let token = CancelToken::new();
+    let src: DynSource = Arc::new(CancelSource::new(Arc::new(many(300, 3).build()), token.clone()));
+    let fs = Arc::new(RefsFs::open(src, &DriverContext::default()).unwrap());
+    let root = fs.roots().unwrap()[0].node;
+    let nodes: Vec<NodeId> = ns::list(&*fs, root).unwrap().iter().map(|e| e.node).collect();
+    token.cancel();
+    let got = fs.node_infos(
+        &nodes,
+        Want::ALL | Want::OPEN,
+        &mut InfoSink::new(&mut |_, info| {
+            assert!(!info.is_err_and(|e| e.is_cancelled()), "a cancel handed as a node's error");
+            ControlFlow::Continue(())
+        }),
+    );
+    assert!(got.unwrap_err().is_cancelled());
 }
 
 /// Under a hold, the infos of the entries just listed take their records from the listing:
@@ -302,16 +329,22 @@ fn infos_under_a_hold_take_the_records_listed() {
     let before = counting.stats().bytes;
     let mut batched = vec![String::new(); nodes.len()];
     fs.clone()
-        .node_infos(&nodes, want, &mut |i, info| {
-            batched[i] = show(&info.unwrap());
-            ControlFlow::Continue(())
-        })
+        .node_infos(
+            &nodes,
+            want,
+            &mut InfoSink::new(&mut |i, info| {
+                batched[i] = show(&info.unwrap());
+                ControlFlow::Continue(())
+            }),
+        )
         .unwrap();
     assert_eq!(counting.stats().bytes - before, 0, "infos of entries just listed read again");
     assert_eq!(batched, alone);
     // Taken once: asked again, they are read from the table.
     let before = counting.stats().bytes;
-    fs.clone().node_infos(&nodes, want, &mut |_, info| info.map(|_| ControlFlow::Continue(())).unwrap()).unwrap();
+    fs.clone()
+        .node_infos(&nodes, want, &mut InfoSink::new(&mut |_, info| info.map(|_| ControlFlow::Continue(())).unwrap()))
+        .unwrap();
     assert!(counting.stats().bytes > before);
     drop(hold);
     assert!(fs.warnings().is_empty(), "{:?}", fs.warnings());
@@ -340,7 +373,7 @@ fn keys_out_of_order_fall_back_to_the_rows() {
 /// What `fs` lists of `dir` after the entry named `after`.
 fn after(fs: &RefsFs, dir: NodeId, after: &Name) -> Vec<Name> {
     let mut got = Vec::new();
-    fs.read_dir_after(dir, after, &mut |e| {
+    fs.read_dir_after(dir, after, &mut |e, _| {
         got.push(e.name);
         ControlFlow::Continue(())
     })
@@ -368,14 +401,14 @@ fn a_listing_resumes_after_any_entry() {
     fs.directories().unwrap();
     let before = counting.stats().reads;
     let mut n = 0;
-    fs.read_dir_after(root, &all[150], &mut |_| {
+    fs.read_dir_after(root, &all[150], &mut |_, _| {
         n += 1;
         if n == 1 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     })
     .unwrap();
     let resumed = counting.stats().reads - before;
     assert!(resumed * 4 < whole, "{resumed} of {whole}");
-    let e = fs.read_dir_after(root, &Name::new("a0"), &mut |_| ControlFlow::Continue(())).unwrap_err();
+    let e = fs.read_dir_after(root, &Name::new("a0"), &mut |_, _| ControlFlow::Continue(())).unwrap_err();
     assert_eq!(e.kind(), fs_inspect_core::ErrorKind::InvalidArgument);
 }
 
@@ -445,7 +478,7 @@ fn a_listing_taken_up_where_it_stopped_goes_on_with_its_walk() {
         let mut got: Vec<Name> = Vec::new();
         loop {
             let mut piece = Vec::new();
-            let mut take = |e: DirEntry| {
+            let mut take = |e: DirEntry, _| {
                 piece.push(e.name);
                 if piece.len() == 100 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
             };
@@ -472,7 +505,7 @@ fn a_listing_taken_up_where_it_stopped_goes_on_with_its_walk() {
     let _hold = fs.hold();
     let stop = |n: usize| {
         let mut i = 0;
-        fs.read_dir(root, &mut |_| {
+        fs.read_dir(root, &mut |_, _| {
             i += 1;
             if i == n { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         })
@@ -504,7 +537,7 @@ fn a_damaged_level_one_node_read_ahead_fails_where_the_walk_reaches_it() {
     let fs = RefsFs::open(Arc::new(img), &DriverContext::default()).unwrap();
     let mut got = Vec::new();
     let e = fs
-        .read_dir(root, &mut |e| {
+        .read_dir(root, &mut |e, _| {
             got.push(e.name);
             ControlFlow::Continue(())
         })

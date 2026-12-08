@@ -10,6 +10,7 @@ use fs_inspect_core::{
 };
 use fs_inspect_io::SourceError;
 use fs_inspect_io::{DynSource, OffsetSource};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use fs_inspect_refs::RefsFs;
 use fs_inspect_testkit::SparseSource;
 use std::ops::ControlFlow;
@@ -64,7 +65,7 @@ fn check(image: &str) {
     let disk: DynSource = SparseSource::open(dir().join(format!("{image}.fsbs")));
     for v in expected(image) {
         let src: DynSource = Arc::new(OffsetSource::new(disk.clone(), v.offset, v.clusters * v.cluster).unwrap());
-        let head = src.read_vec(0, 65536).unwrap();
+        let head = src.read_vec(0, 65536, NO_CONTEXT).unwrap();
         let p = fs_inspect_refs::probe(&Sniff { head: &head, volume_size: src.size() });
         assert_eq!(p, Some((FsKind::Refs, Confidence::High)), "{image} at {:#x}", v.offset);
         let ctx = DriverContext::default();
@@ -72,7 +73,7 @@ fn check(image: &str) {
         assert!(ctx.diagnostics.all().is_empty(), "{image}: {:?}", ctx.diagnostics.all());
         assert_eq!(fs.info().unit, v.cluster);
         assert_eq!(fs.info().size, v.clusters * v.cluster);
-        assert!(fs.consistency().is_clean(), "{image} at {:#x}: {:?}", v.offset, fs.consistency());
+        assert!(fs.consistency().unwrap().is_clean(), "{image} at {:#x}: {:?}", v.offset, fs.consistency().unwrap());
         let b = fs.boot_sector();
         assert_eq!(format!("{}.{}", b.major, b.minor), v.version, "{image} at {:#x}", v.offset);
         let used: Vec<ByteRange> = CursorIter::new(fs.clone().allocated().unwrap()).map(|r| r.unwrap()).collect();
@@ -103,8 +104,8 @@ struct Patched {
 }
 
 impl fs_inspect_io::BlockSource for Patched {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-        self.inner.read_exact_at(offset, buf)?;
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+        self.inner.read_exact_at(offset, buf, ctx)?;
         let (a, b) = (offset.max(self.at), (offset + buf.len() as u64).min(self.at + self.bytes.len() as u64));
         if a < b {
             buf[(a - offset) as usize..(b - offset) as usize]
@@ -138,7 +139,11 @@ fn log_past_the_checkpoint_is_not_known_clean() {
     let at = v.offset + log.info.start * v.cluster + (q & 0xFFFF_FFFF) * 4096;
     let fs = open(Arc::new(Patched { inner: disk, at, bytes: page }));
     assert_eq!(fs.log_state().unwrap().unwrap().last, q);
-    assert!(matches!(fs.consistency(), fs_inspect_core::Consistency::Unknown(_)), "{:?}", fs.consistency());
+    assert!(
+        matches!(fs.consistency().unwrap(), fs_inspect_core::Consistency::Unknown(_)),
+        "{:?}",
+        fs.consistency().unwrap()
+    );
     assert!(fs.log_pending());
 }
 
@@ -215,7 +220,7 @@ fn check_files(image: &str) {
             let st = ns::stat(&*ns, e.node).unwrap();
             let r = ns.clone().open(e.node, StreamId::MAIN).unwrap();
             let mut data = vec![0u8; r.len() as usize];
-            r.read_exact_at(0, &mut data).unwrap();
+            r.read_exact_at(0, &mut data, NO_CONTEXT).unwrap();
             assert_eq!(data.len() as u64, st.size, "{image}: {path}");
             let got: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(&got, sha, "{image}: {path}");
@@ -229,7 +234,7 @@ fn check_files(image: &str) {
         }
         let f = at(&VolumePath::parse(&files[0].0, 64).unwrap()).unwrap();
         assert_eq!(
-            ns.read_dir(f.node, &mut |_| ControlFlow::Continue(())).unwrap_err().kind(),
+            ns.read_dir(f.node, &mut |_, _| ControlFlow::Continue(())).unwrap_err().kind(),
             ErrorKind::InvalidArgument,
             "a file lists nothing"
         );

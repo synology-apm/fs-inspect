@@ -1,6 +1,7 @@
-//! A set's catalog ([`DiskSet::catalog`]): the groups and volume names of the guest fixtures
-//! (Linux on LVM over two disks, btrfs subvolumes, Ubuntu on ZFS, a macOS container) and of a
-//! ZFS mirror, a leg of it, and a stripe's member alone.
+//! A set's catalog ([`DiskSet::catalog`]) and its guest systems' mounts ([`DiskSet::mounts`]):
+//! the groups, volume names and mounts of the guest fixtures (Linux on LVM over two disks, btrfs
+//! subvolumes, Ubuntu on ZFS, a macOS container) and of a ZFS mirror, a leg of it, and a stripe's
+//! member alone.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use fs_inspect::io::SourceError;
@@ -10,10 +11,11 @@ use std::sync::Arc;
 use fs_inspect::BlockSource;
 use fs_inspect::{
     ContainerKind, DeviceRef, DiskIndex, DiskProblem, DiskSet, DiskSpec, ErrorKind, FsKind, OpenOptions, Readability,
-    VolumeLocation, catalog::Catalog, catalog::CatalogProblem, catalog::CatalogRoot, catalog::CatalogState,
-    catalog::CatalogVolume, catalog::CatalogVolumeId, catalog::GroupOf, catalog::MountBy, fs::BrowseOptions,
+    VolumeLocation, catalog::Catalog, catalog::CatalogRoot, catalog::CatalogState, catalog::CatalogVolume,
+    catalog::CatalogVolumeId, catalog::GroupOf, catalog::MountBy, catalog::MountsProblem, fs::BrowseOptions,
     guest::GuestOs,
 };
+use fs_inspect::{NO_CONTEXT, ReadContext};
 use fs_inspect_testkit::sparse::SparseSource;
 
 fn open(fixtures: &[&str]) -> DiskSet {
@@ -66,25 +68,28 @@ fn why(v: &CatalogVolume) -> Option<DiskProblem> {
     }
 }
 
+/// Where the guest systems of `set` mount each volume of its catalog `c`, by name: who and where.
+fn mounts(set: &DiskSet, c: &Catalog) -> Vec<(String, MountBy, String)> {
+    let mounts = set.mounts(None).unwrap();
+    c.volumes
+        .iter()
+        .filter_map(|v| {
+            let m = mounts.mounts.iter().find(|m| m.volume == v.id)?;
+            Some((v.name.clone(), m.by, m.at.to_string()))
+        })
+        .collect()
+}
+
 /// Whether `v` reads through redundancy, members missing.
 fn degraded(v: &CatalogVolume) -> bool {
     matches!(v.state, CatalogState::Readable { readability: Readability::Degraded, .. })
 }
 
 #[test]
-fn volumes_are_named_as_their_guest_systems_name_them() {
+fn volumes_are_named_from_what_the_disks_hold() {
     let linux_set = open(&["guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs"]);
     let linux = linux_set.catalog(None).unwrap();
-    assert_eq!(
-        names(&linux),
-        owned(&[
-            ("Disk 1", &["boot (/boot)", "EFI (/boot/efi)"]),
-            ("vg0", &["root (/)", "home (/home)", "data (/srv/my data)"]),
-        ])
-    );
-    let root = named(&linux, "root (/)");
-    let m = root.mount.as_ref().unwrap();
-    assert_eq!((m.by, m.at.to_string().as_str()), (MountBy::System(GuestOs::Linux), "/"));
+    assert_eq!(names(&linux), owned(&[("Disk 1", &["EFI", "boot"]), ("vg0", &["root", "home", "data"])]));
     assert!(matches!(linux.groups[1].of, GroupOf::Container { kind: ContainerKind::Lvm, .. }));
     assert_eq!(linux.groups[0].of, GroupOf::Disk(DiskIndex(0)));
     // A group's key: the disk's number, a container's kind and UUID (lowercase).
@@ -98,7 +103,7 @@ fn volumes_are_named_as_their_guest_systems_name_them() {
         (linux.groups[0].disks.as_slice(), linux.groups[1].disks.as_slice()),
         (&[DiskIndex(0)][..], &[DiskIndex(0), DiskIndex(1)][..])
     );
-    assert_eq!(named(&linux, "boot (/boot)").disks, [DiskIndex(0)]);
+    assert_eq!(named(&linux, "boot").disks, [DiskIndex(0)]);
     // A volume's group is the one listing it.
     for (i, v) in linux.volumes.iter().enumerate() {
         assert!(
@@ -107,8 +112,6 @@ fn volumes_are_named_as_their_guest_systems_name_them() {
             v.name
         );
     }
-    // Every system's files read: no problem (its swap holds none to read).
-    assert_eq!(linux.problems, []);
     // Every volume browses as the catalog says, its root ready to list.
     for v in &linux.volumes {
         let root = opened(&linux_set, v).unwrap();
@@ -116,10 +119,10 @@ fn volumes_are_named_as_their_guest_systems_name_them() {
     }
 
     let fedora = catalog(&["guest/btrfs/fedora.fsbs"]);
-    assert_eq!(names(&fedora), owned(&[("Disk 1", &["fedora (/)", "boot (/boot)", "EFI (/boot/efi)"])]));
+    assert_eq!(names(&fedora), owned(&[("Disk 1", &["EFI", "boot", "fedora"])]));
 
     let zfs = catalog(&["guest/zfs/ubuntu-zfs.fsbs"]);
-    assert_eq!(names(&zfs), owned(&[("Disk 1", &["EFI (/boot/efi)"]), ("rpool", &["rpool (/)"])]));
+    assert_eq!(names(&zfs), owned(&[("Disk 1", &["EFI"]), ("rpool", &["rpool"])]));
 
     let mac = catalog(&["guest/apfs/macos.fsbs"]);
     // An encrypted volume is listed by its own name, why it cannot be read beside it.
@@ -164,25 +167,75 @@ fn in_order(c: &Catalog) -> Vec<&str> {
 }
 
 #[test]
-fn volumes_come_in_the_order_a_guest_shows_them() {
+fn volumes_come_by_place() {
     let linux = catalog(&["guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs"]);
-    assert_eq!(
-        in_order(&linux),
-        ["root (/)", "boot (/boot)", "home (/home)", "EFI (/boot/efi)", "data (/srv/my data)"]
-    );
+    assert_eq!(in_order(&linux), ["EFI", "boot", "root", "home", "data"]);
     let groups: Vec<&str> = linux.volumes.iter().map(|v| linux.groups[v.group.0 as usize].name.as_str()).collect();
-    assert_eq!(groups, ["vg0", "Disk 1", "vg0", "Disk 1", "vg0"]);
+    assert_eq!(groups, ["Disk 1", "Disk 1", "vg0", "vg0", "vg0"]);
     let fedora = catalog(&["guest/btrfs/fedora.fsbs"]);
-    assert_eq!(in_order(&fedora), ["fedora (/)", "boot (/boot)", "EFI (/boot/efi)"]);
+    assert_eq!(in_order(&fedora), ["EFI", "boot", "fedora"]);
     let zfs = catalog(&["guest/zfs/ubuntu-zfs.fsbs"]);
-    assert_eq!(in_order(&zfs), ["rpool (/)", "EFI (/boot/efi)"]);
+    assert_eq!(in_order(&zfs), ["EFI", "rpool"]);
     let mac = catalog(&["guest/apfs/macos.fsbs"]);
-    // The volumes macOS does not mount by place; a volume that cannot be read keeps its own.
-    assert_eq!(in_order(&mac), ["Macintosh HD", "Macintosh HD (System)", "Preboot", "Recovery", "VM", "Vault", "EFI"]);
+    assert_eq!(in_order(&mac), ["EFI", "Macintosh HD", "Macintosh HD (System)", "Preboot", "Recovery", "VM", "Vault"]);
 }
 
-/// A pool on two disks is one group by its name, its volume named after the mount point its
-/// dataset sets (which no system claims); one leg of the mirror is degraded and still opens;
+/// Each volume a guest system mounts is at the one mount it is shown at; a catalog reads none of
+/// the systems' configuration, which only the mounts read.
+#[test]
+fn mounts_are_where_the_guest_systems_show_each_volume() {
+    let linux_os = MountBy::System(GuestOs::Linux);
+    let at = |list: &[(&str, MountBy, &str)]| -> Vec<(String, MountBy, String)> {
+        list.iter().map(|(n, by, at)| ((*n).to_owned(), *by, (*at).to_owned())).collect()
+    };
+    let linux_set = open(&["guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs"]);
+    let linux = linux_set.catalog(None).unwrap();
+    assert_eq!(
+        mounts(&linux_set, &linux),
+        at(&[
+            ("EFI", linux_os, "/boot/efi"),
+            ("boot", linux_os, "/boot"),
+            ("root", linux_os, "/"),
+            ("home", linux_os, "/home"),
+            ("data", linux_os, "/srv/my data"),
+        ])
+    );
+    // Every system's files read: no problem (its swap holds none to read).
+    assert_eq!(linux_set.mounts(None).unwrap().problems, []);
+    let fedora_set = open(&["guest/btrfs/fedora.fsbs"]);
+    let fedora = fedora_set.catalog(None).unwrap();
+    // `/` is the btrfs subvolume `root`: a mount of any root of the volume counts.
+    assert_eq!(
+        mounts(&fedora_set, &fedora),
+        at(&[("EFI", linux_os, "/boot/efi"), ("boot", linux_os, "/boot"), ("fedora", linux_os, "/")])
+    );
+    let zfs_set = open(&["guest/zfs/ubuntu-zfs.fsbs"]);
+    let zfs = zfs_set.catalog(None).unwrap();
+    assert_eq!(mounts(&zfs_set, &zfs), at(&[("EFI", linux_os, "/boot/efi"), ("rpool", linux_os, "/")]));
+    // An APFS volume is at its own root's mount.
+    let mac_set = open(&["guest/apfs/macos.fsbs"]);
+    let mac = mac_set.catalog(None).unwrap();
+    let mac_os = MountBy::System(GuestOs::MacOs);
+    assert_eq!(
+        mounts(&mac_set, &mac),
+        at(&[("Macintosh HD", mac_os, "/System/Volumes/Data"), ("Macintosh HD (System)", mac_os, "/")])
+    );
+
+    // The catalog searched no guest system: the mounts' search reads after it.
+    let stats = fs_inspect::IoStats::traced();
+    let specs: Vec<DiskSpec> = ["guest/btrfs/fedora.fsbs"]
+        .iter()
+        .map(|f| DiskSpec::source(Arc::new(SparseSource::open(fs_inspect_testkit::fixture(f)))).raw())
+        .collect();
+    let set = DiskSet::open(&specs, &OpenOptions::default().with_io_stats(Some(stats.clone())), None).unwrap();
+    set.catalog(None).unwrap();
+    let before = stats.counts().reads;
+    set.guest(None).unwrap();
+    assert!(stats.counts().reads > before, "the fstab is read only for the guest");
+}
+
+/// A pool on two disks is one group by its name, its volume mounted where its dataset says
+/// (which no system claims); one leg of the mirror is degraded and still opens;
 /// a stripe's member alone is listed, its members missing.
 #[test]
 fn a_container_is_one_group_or_says_it_cannot_be_read() {
@@ -196,11 +249,7 @@ fn a_container_is_one_group_or_says_it_cannot_be_read() {
     assert_eq!((v.fs_kind, degraded(v), opened(&both_set, v).is_some()), (Some(FsKind::Zfs), false, true));
     assert_eq!(v.disks, [DiskIndex(0), DiskIndex(1)]);
     assert!(v.id.as_str().starts_with("zfs-"), "{}", v.id.as_str());
-    let m = v.mount.as_ref().unwrap();
-    assert_eq!(
-        (v.name.as_str(), m.by, m.at.to_string().as_str()),
-        ("mpool (/tmp/mnt/mpool)", MountBy::Unclaimed, "/tmp/mnt/mpool")
-    );
+    assert_eq!(mounts(&both_set, &both), [("mpool".to_owned(), MountBy::Unclaimed, "/tmp/mnt/mpool".to_owned())]);
 
     let leg_set = open(&["zfs/linux/mirror-a.fsbs"]);
     let leg = leg_set.catalog(None).unwrap();
@@ -258,7 +307,7 @@ struct Failing {
 }
 
 impl BlockSource for Failing {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         use std::sync::atomic::Ordering::Relaxed;
         if offset < self.to
             && offset + buf.len() as u64 > self.from
@@ -271,7 +320,7 @@ impl BlockSource for Failing {
                 fs_inspect::io::SourceError::caused_by(fs_inspect::io::SourceErrorKind::Io, why)
             });
         }
-        self.inner.read_exact_at(offset, buf)
+        self.inner.read_exact_at(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.inner.size()
@@ -332,15 +381,16 @@ fn missing_data_leaves_out_only_what_it_belongs_to() {
     let c = with_source(FEDORA, offset + 1024 * 1024, offset + length, true).catalog(None);
     let c = c.unwrap();
     // The root file system's bytes missing, it is listed so, by its partition (its label is in
-    // those bytes), and its fstab is not known: the volumes are named without their mounts,
-    // in their order on the disk.
+    // those bytes).
     assert_eq!(in_order(&c), ["EFI", "boot", "Partition 3"], "of {all:?}");
     let root = named(&c, "Partition 3");
     assert_eq!(why(root), Some(DiskProblem::DataMissing));
     assert!(c.disks.iter().all(|d| d.problem.is_none()));
-    // The catalog says what of the guest systems it could not read: the root's.
-    assert_eq!(c.problems, [CatalogProblem::GuestUnread { volume: root.volume, why: DiskProblem::DataMissing }]);
-    assert!(catalog(&[FEDORA]).problems.is_empty());
+    // Its fstab is not known: the mounts say what of the guest systems could not be read.
+    let set = with_source(FEDORA, offset + 1024 * 1024, offset + length, true);
+    let problems = set.mounts(None).unwrap().problems;
+    assert_eq!(problems, [MountsProblem::GuestUnread { volume: root.volume, why: DiskProblem::DataMissing }]);
+    assert!(open(&[FEDORA]).mounts(None).unwrap().problems.is_empty());
     // The whole disk missing: none of its volumes is known, and the disk says why.
     let c = with_source(FEDORA, 0, u64::MAX, true).catalog(None).unwrap();
     assert!(in_order(&c).is_empty());
@@ -366,8 +416,13 @@ fn a_failing_source_fails_the_catalog() {
     let e = failing(FEDORA, offset + 1024 * 1024, offset + length).catalog(None).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io, "{e}");
     assert!(e.to_string().contains("container metadata"), "{e}");
-    // Only the file system's own reads failing: the guest search's first.
-    let e = failing(FEDORA, offset + 1024 * 1024, offset + length - 1024 * 1024).catalog(None).unwrap_err();
+    // Only the file system's own reads failing: opening it, for the catalog; the guest search
+    // first, for the mounts.
+    let set = failing(FEDORA, offset + 1024 * 1024, offset + length - 1024 * 1024);
+    let e = set.catalog(None).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Io, "{e}");
+    assert!(e.to_string().contains("volume"), "{e}");
+    let e = set.mounts(None).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io, "{e}");
     assert!(e.to_string().contains("guest systems"), "{e}");
 }
@@ -398,20 +453,20 @@ fn keys(c: &Catalog) -> Vec<(u32, String)> {
 }
 
 /// A volume's key is made of what the disks record outside it: it stays when its bytes are
-/// missing, its label damaged, or the guest systems cannot be read (all three change names).
+/// missing or its label damaged (which changes its name).
 #[test]
 fn keys_stay_whatever_can_be_read() {
     const FEDORA: &str = "guest/btrfs/fedora.fsbs";
     let all = catalog(&[FEDORA]);
     let (offset, length) = last_volume(FEDORA);
-    // A chunk of the root file system missing: the guest systems (its fstab) are not known.
+    // A chunk of the root file system missing.
     let missing = with_source(FEDORA, offset + 1024 * 1024, offset + length, true).catalog(None).unwrap();
     // Its superblock (and label) missing: what it holds is not known, it is listed all the same.
     let label = with_source(FEDORA, offset + 64 * 1024, offset + 68 * 1024, true).catalog(None).unwrap();
     for c in [&missing, &label] {
         assert_eq!(keys(c), keys(&all));
-        assert_ne!(in_order(c), in_order(&all), "the names change");
     }
+    assert_ne!(in_order(&label), in_order(&all), "the names change");
     assert_eq!(why(named(&label, "Partition 3")), Some(DiskProblem::DataMissing));
 }
 
@@ -423,13 +478,13 @@ struct Holes {
 }
 
 impl BlockSource for Holes {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         let end = offset + buf.len() as u64;
         if self.bad.iter().any(|&b| b < end && b + 4096 > offset) {
             let why = std::io::Error::other("not in the backup");
             return Err(SourceError::caused_by(fs_inspect::io::SourceErrorKind::DataMissing, why));
         }
-        self.inner.read_exact_at(offset, buf)
+        self.inner.read_exact_at(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.inner.size()
@@ -447,7 +502,7 @@ fn an_apfs_volume_whose_superblock_is_missing_is_listed() {
     for (at, len) in inner.file().runs().collect::<Vec<_>>() {
         let mut b = vec![0; 4096];
         for block in (at.next_multiple_of(4096)..at + len).step_by(4096) {
-            inner.read_exact_at(block, &mut b).unwrap();
+            inner.read_exact_at(block, &mut b, NO_CONTEXT).unwrap();
             if &b[32..36] == b"APSB" && b[704..707] == *b"VM\0" {
                 bad.push(block);
             }
@@ -519,7 +574,14 @@ fn a_catalog_reads_no_volume_the_guest_search_opened_again() {
             let before = stats.counts().reads;
             let root = set.browse(&id, &BrowseOptions::default(), None).unwrap();
             assert_eq!(stats.counts().reads, before, "{fixtures:?} {}", v.name);
+            assert_eq!(Some(root.fs_kind), v.fs_kind, "{fixtures:?} {}", v.name);
             root.fs.stat(root.node, None).unwrap();
+        }
+        // A volume of the set without a file system to browse (a swap) is not the catalog's.
+        let ids: Vec<&str> = c.volumes.iter().map(|v| v.id.as_str()).collect();
+        for v in set.volumes(None).unwrap().iter().filter(|v| !ids.iter().any(|id| id.starts_with(v.key.as_str()))) {
+            let e = set.browse(&v.key.parse().unwrap(), &BrowseOptions::default(), None).map(|_| ()).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::NotFound, "{fixtures:?} {}: {e}", v.key);
         }
         let none = set.browse(&"no-such-volume".parse().unwrap(), &BrowseOptions::default(), None);
         assert_eq!(none.map(|_| ()).unwrap_err().kind(), ErrorKind::NotFound);
@@ -549,9 +611,9 @@ struct Logged {
 }
 
 impl BlockSource for Logged {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         self.reads.lock().unwrap().push((self.disk, offset, buf.len() as u64));
-        self.inner.read_exact_at(offset, buf)
+        self.inner.read_exact_at(offset, buf, ctx)
     }
 
     fn size(&self) -> u64 {

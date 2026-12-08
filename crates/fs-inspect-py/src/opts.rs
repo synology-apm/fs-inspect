@@ -6,6 +6,7 @@ use std::time::Duration;
 use pyo3::prelude::*;
 
 use crate::kinds::{F, Flagged, K, Registered};
+use fs_inspect::ReadContext;
 
 /// A field of an option as Python passes and reads it.
 pub trait Field<R> {
@@ -84,6 +85,56 @@ impl Field<Option<std::path::PathBuf>> for Option<std::path::PathBuf> {
     }
     fn from_rust(r: &Option<std::path::PathBuf>) -> Self {
         r.clone()
+    }
+}
+
+/// A read context as Python gives it ([`ReadContext`]): any object, `None` for none. A source
+/// gets back the very object.
+#[derive(Debug)]
+pub struct Context(pub Option<Py<PyAny>>);
+
+/// The object a [`Context`] holds, inside the library's [`ReadContext`].
+#[derive(Debug)]
+struct Held(Py<PyAny>);
+
+impl Context {
+    /// `ctx`'s object, `None` when it holds none (or one not given from Python).
+    pub fn of(py: Python<'_>, ctx: &ReadContext) -> Py<PyAny> {
+        ctx.get::<Held>().map_or_else(|| py.None(), |h| h.0.clone_ref(py))
+    }
+
+    pub fn into_rust(self) -> ReadContext {
+        self.0.map_or_else(ReadContext::default, |o| ReadContext::new(Held(o)))
+    }
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Context {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        Ok(Context((!ob.is_none()).then(|| ob.to_owned().unbind())))
+    }
+}
+
+impl<'py> IntoPyObject<'py> for Context {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        Ok(self.0.map_or_else(|| py.None().into_bound(py), |o| o.into_bound(py)))
+    }
+}
+
+impl Field<ReadContext> for Context {
+    fn into_rust(self) -> ReadContext {
+        Context::into_rust(self)
+    }
+    fn from_rust(r: &ReadContext) -> Self {
+        Python::attach(|py| {
+            let o = Context::of(py, r);
+            Context((!o.is_none(py)).then_some(o))
+        })
     }
 }
 

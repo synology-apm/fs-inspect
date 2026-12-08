@@ -11,6 +11,7 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::{ByteRange, Limits};
 use fs_inspect_core::{DiagCode, Diagnostics};
 use fs_inspect_io::BlockSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{self, BATCH_BYTES, GAP_BYTES};
 use std::collections::BTreeMap;
 
@@ -146,14 +147,14 @@ impl NtfsVolume {
             }
             f(p.chunk, Some((&pieces, &asm)))
         };
-        batch::read_runs(&*self.source, batch::runs(items, BATCH_BYTES, GAP_BYTES), &mut each)
+        batch::read_runs(&*self.source, NO_CONTEXT, batch::runs(items, BATCH_BYTES, GAP_BYTES), &mut each)
     }
 
     /// Read `pieces` (of the volume) into `buf` one after the other.
     fn read_all(&self, pieces: &[ByteRange], buf: &mut [u8]) -> Result<()> {
         let mut at = 0usize;
         for p in pieces {
-            self.source.read_exact_at(p.offset, &mut buf[at..at + p.length as usize])?;
+            self.source.read_exact_at(p.offset, &mut buf[at..at + p.length as usize], NO_CONTEXT)?;
             at += p.length as usize;
         }
         Ok(())
@@ -211,7 +212,7 @@ pub(super) fn bootstrap_mft(
 ) -> Result<MftLayout> {
     let rs = g.record_size as u64;
     let mut buf = vec![0u8; rs as usize];
-    src.read_exact_at(g.mft_lcn * g.cluster_size as u64, &mut buf)?;
+    src.read_exact_at(g.mft_lcn * g.cluster_size as u64, &mut buf, NO_CONTEXT)?;
     let rec0 = match parse_record(0, &mut buf, g.cluster_count, limits) {
         RecordParse::Ok(r) if r.header.in_use() => r,
         RecordParse::Ok(_) => return Err(bad("record 0 is not in use")),
@@ -263,7 +264,7 @@ fn bad(msg: impl std::fmt::Display) -> Error {
 fn read_mapped(src: &dyn BlockSource, pieces: &[ByteRange], out: &mut [u8]) -> Result<()> {
     let mut pos = 0usize;
     for p in pieces {
-        src.read_exact_at(p.offset, &mut out[pos..pos + p.length as usize])?;
+        src.read_exact_at(p.offset, &mut out[pos..pos + p.length as usize], NO_CONTEXT)?;
         pos += p.length as usize;
     }
     Ok(())

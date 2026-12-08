@@ -39,7 +39,8 @@ returns an `FsScanner`. The on-disk details are in the module docs of `src/forma
   reports them (`VolumeMapOptions::file_zero`), and so does `FileState.zero`. FAT12/16/32 have
   no such state.
 - **Consistency**: `Filesystem::consistency()` is `Inconsistent { allocation_covered: false, .. }`
-  when the dirty flag is set or cannot be read, else `Clean`.
+  when the dirty flag is set or is damaged, else `Clean`; a failing source or a cancel is an
+  error ([overview](../design/overview.md#boundaries)).
 - The dirty flag on FAT is the boot sector state flag (Linux) or a cleared clean-shutdown bit
   of FAT entry 1 (Windows, FAT16/32). On exFAT it is VolumeDirty.
 - A dirty volume reports no zero ranges, and the map reports `journal_recovery`.
@@ -52,7 +53,7 @@ The contract is in [design/browse.md](../design/browse.md#browsing); the code in
   directory entry (the 8.3 entry on FAT, the File entry of the entry set on exFAT; on exFAT,
   bit 63 says the parent directory is NoFatChain). An id is checked on use.
 - **Directories**: long names (the 8.3 name where there is none), as UTF-16; the kind comes
-  from the attributes.
+  from the attributes. The directory entry is also the entry's `EntryStat`, exact.
 - **Stat**: attributes (`windows`), creation, modification and access times. FAT times are
   local time with no zone and are reported as if UTC; exFAT times with a valid UTC offset are
   converted to UTC.

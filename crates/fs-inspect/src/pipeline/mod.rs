@@ -247,7 +247,7 @@ fn journal_recovery(vol: &Volume) -> Result<()> {
         NotReplayed::Unsupported => "its log is not replayed by this library".to_owned(),
         NotReplayed::Failed { error } => format!("its replay failed: {error}"),
     };
-    if let fs_inspect_core::Consistency::Inconsistent { notes, .. } = vol.consistency() {
+    if let fs_inspect_core::Consistency::Inconsistent { notes, .. } = vol.consistency()? {
         for n in notes {
             vol.diag().report(n.severity, n.code, n.message);
         }

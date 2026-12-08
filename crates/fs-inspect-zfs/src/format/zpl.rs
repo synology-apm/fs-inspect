@@ -23,6 +23,7 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::bytes::{u16_at, u32_at, u64_at};
 use fs_inspect_core::range::sort_coalesce;
 use fs_inspect_core::{ByteRange, DiagCode, Error, FileExtent, FileInfo, FileMap, NameMatch, Result};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
@@ -239,18 +240,25 @@ impl ZfsFs {
         Ok(())
     }
 
-    /// The level-0 block pointers of a file with their logical offsets.
-    pub fn file_blocks(&self, d: &Dnode) -> Result<Vec<(u64, BlkPtr)>> {
+    /// The level-0 block pointers of a file with their logical offsets (holes left out); the
+    /// indirect blocks read carry `ctx`.
+    pub fn file_blocks(&self, d: &Dnode, ctx: &ReadContext) -> Result<Vec<(u64, BlkPtr)>> {
         let mut budget = self.limits().max_tree_nodes;
         let max = self.limits().max_file_extents;
         let mut v = Vec::new();
-        for_each_l0(self.reader(), d, &mut budget, &mut |blkid, bp| {
-            if v.len() >= max {
-                return Err(Error::limit(format!("more than {max} blocks in one file")));
-            }
-            v.push((blkid.saturating_mul(d.datablksz), *bp));
-            Ok(())
-        })?;
+        for_each_l0(
+            self.reader(),
+            d,
+            &mut budget,
+            &mut |blkid, bp| {
+                if v.len() >= max {
+                    return Err(Error::limit(format!("more than {max} blocks in one file")));
+                }
+                v.push((blkid.saturating_mul(d.datablksz), *bp));
+                Ok(())
+            },
+            ctx,
+        )?;
         Ok(v)
     }
 
@@ -302,7 +310,7 @@ impl ZfsFs {
     /// ruled out: `what` names the file in the warning). The snapshots' versions of the file
     /// lose them too.
     pub(crate) fn file_ranges(&self, z: &Zpl, d: &Dnode, what: &dyn std::fmt::Display) -> Result<Vec<ByteRange>> {
-        let blocks = self.file_blocks(d)?;
+        let blocks = self.file_blocks(d, NO_CONTEXT)?;
         let cloning = self.features().contains_key("com.fudosecurity:block_cloning");
         if cloning {
             self.diagnostics().warn(
@@ -462,7 +470,7 @@ impl Zpl {
                 sa_attrs(t, &d.bonus, &mut m)?;
                 let spill;
                 if let Some(sp) = d.spill.filter(|s| !s.is_hole()) {
-                    spill = r.read(&sp)?;
+                    spill = r.read(&sp, NO_CONTEXT)?;
                     sa_attrs(t, &spill, &mut m)?;
                 }
                 Ok((znode_sa(&m)?, extra_sa(&m)))
@@ -484,7 +492,7 @@ impl Zpl {
                 if (!m.contains_key("ZPL_SIZE") || !m.contains_key("ZPL_MODE"))
                     && let Some(sp) = d.spill.filter(|s| !s.is_hole())
                 {
-                    spill = r.read(&sp)?;
+                    spill = r.read(&sp, NO_CONTEXT)?;
                     sa_attrs(t, &spill, &mut m)?;
                 }
                 znode_sa(&m)
@@ -584,7 +592,7 @@ impl FileMap for ZfsFs {
             self.diagnostics().warn(DiagCode::CountedAsUsed, format!("dataset {why}: its files are not listed"));
         }
         self.walk_files(&sets, &mut |_| {}, &mut |file| {
-            let Ok(blocks) = self.file_blocks(&file.dnode) else { return Ok(()) };
+            let Ok(blocks) = self.file_blocks(&file.dnode, NO_CONTEXT) else { return Ok(()) };
             let extents = self.build_extents(file.znode.size, &blocks);
             f(FileInfo {
                 key: file_key(sets[file.set].dataset.obj, file.obj),

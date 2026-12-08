@@ -777,6 +777,7 @@ mod tests {
     use crate::synth::{File, Img, Subvol};
     use fs_inspect_core::fs::open_recovered;
     use fs_inspect_core::{DriverContext, Name, Namespace, NodeId, Want};
+    use fs_inspect_io::NO_CONTEXT;
     use fs_inspect_io::{DynSource, MemSource};
 
     /// A directory's inode item: `mode`, link count, size.
@@ -800,10 +801,10 @@ mod tests {
         let on_disk = crate::open(src.clone(), &ctx).unwrap();
         let r = on_disk.replay().unwrap().unwrap();
         let fs = open_recovered(crate::open, src, &ctx, r).unwrap();
-        assert!(matches!(fs.consistency(), fs_inspect_core::Consistency::Clean));
+        assert!(matches!(fs.consistency().unwrap(), fs_inspect_core::Consistency::Clean));
         let ns = fs.namespace().unwrap();
         let mut names = Vec::new();
-        ns.read_dir(NodeId::new(5, 256), &mut |e| {
+        ns.read_dir(NodeId::new(5, 256), &mut |e, _| {
             if let Name::Bytes(n) = &e.name {
                 names.push((n.clone(), e.node.id));
             }
@@ -832,7 +833,7 @@ mod tests {
         ];
         let (ns, names) = replayed(&img);
         assert_eq!(names, [(b"b".to_vec(), 258)]);
-        let found = ns.lookup(NodeId::new(5, 256), &Name::new("b")).unwrap().unwrap();
+        let (found, _) = ns.lookup(NodeId::new(5, 256), &Name::new("b")).unwrap().unwrap();
         assert_eq!(found.node, NodeId::new(5, 258));
         let info = ns.node_info(NodeId::new(5, 258), Want::NAMES).unwrap();
         assert_eq!(info.stat.nlink, Some(1));
@@ -894,7 +895,7 @@ mod tests {
         let segments: Vec<(u64, u64, Option<u64>)> = ns
             .open(NodeId::new(5, 257), StreamId::MAIN)
             .unwrap()
-            .segments()
+            .segments(NO_CONTEXT)
             .unwrap()
             .iter()
             .map(|s| (s.logical, s.length, s.physical()))

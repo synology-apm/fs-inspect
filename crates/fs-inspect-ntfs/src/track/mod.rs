@@ -131,7 +131,7 @@ impl NtfsScanner {
                 }
             }
         };
-        let log_clean = fs.consistency().is_clean();
+        let log_clean = fs.consistency()?.is_clean();
         let restart = crate::format::lfs::restart::restart_info(vol)?;
         Ok(NtfsScanner { fs, journal, log_clean, restart })
     }

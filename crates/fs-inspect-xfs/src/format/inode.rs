@@ -8,6 +8,7 @@ use fs_inspect_core::bytes::{slice, u8_at};
 use fs_inspect_core::{Error, ExtentBuilder, ExtentOrder, Result};
 use fs_inspect_core::{Role, Site};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
 
 pub const DINODE_MAGIC: u16 = 0x494e;
@@ -292,14 +293,14 @@ impl Bmbt<'_> {
                 .collect::<Result<Vec<_>>>()?;
             let mut blocks: Vec<Option<Vec<u8>>> = vec![None; group.len()];
             let items = at.iter().enumerate().map(|(i, &(off, len))| (off, len, i)).collect();
-            read_runs::<_, Error>(&**self.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
+            read_runs::<_, Error>(&**self.src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
                 blocks[i] = b.map(<[u8]>::to_vec);
                 Ok(())
             })?;
             for ((&fsb, &(off, len)), blk) in group.iter().zip(&at).zip(blocks) {
                 let blk = match blk {
                     Some(b) => b,
-                    None => self.src.read_vec(off, len as usize)?,
+                    None => self.src.read_vec(off, len as usize, NO_CONTEXT)?,
                 };
                 self.node(fsb, off, &blk, level)?;
             }

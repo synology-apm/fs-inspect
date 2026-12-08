@@ -5,12 +5,14 @@ use crate::format::csum::CsumType;
 use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::{bytes_at, slice, u8_at, u32_at, u64_at};
 use fs_inspect_core::checksum::Verdict;
+use fs_inspect_core::descend::descend;
 use fs_inspect_core::memo::Lru;
 use fs_inspect_core::{DiagCode, Diagnostics, Integrity, Role, Site};
 use fs_inspect_core::{Error, Result};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,7 +28,7 @@ pub const MAX_LEVEL: u8 = 7;
 /// Nodes kept in the cache.
 const CACHE_NODES: usize = 512;
 /// Most leaves a walk reads ahead at once: half the cache, so the nodes above them stay.
-const LEAF_BATCH: u32 = CACHE_NODES as u32 / 2;
+const WALK_LEAVES: u32 = CACHE_NODES as u32 / 2;
 
 /// A btrfs key. The derived ordering (objectid, type, offset) is the on-disk order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -175,6 +177,8 @@ pub struct TreeReader {
     warned_copy: AtomicBool,
     /// Leaves (first copies) a read ahead failed over: they are read alone.
     ahead_failed: Mutex<HashSet<u64>>,
+    /// The nodes [`HeldNodes`] hold, with how many hold each: found before the cache.
+    held: Mutex<HashMap<u64, (Arc<Node>, usize)>>,
 }
 
 impl fmt::Debug for TreeReader {
@@ -209,6 +213,7 @@ impl TreeReader {
             integrity,
             warned_copy: AtomicBool::new(false),
             ahead_failed: Mutex::new(HashSet::new()),
+            held: Mutex::new(HashMap::new()),
         }
     }
 
@@ -244,7 +249,14 @@ impl TreeReader {
     }
 
     fn cached(&self, logical: u64) -> Option<Arc<Node>> {
+        if let Some((n, _)) = self.held().get(&logical) {
+            return Some(n.clone());
+        }
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&logical)
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<u64, (Arc<Node>, usize)>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn remember(&self, n: Arc<Node>) {
@@ -253,7 +265,7 @@ impl TreeReader {
     }
 
     fn is_cached(&self, logical: u64) -> bool {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).contains(&logical)
+        self.held().contains_key(&logical) || self.cache.lock().unwrap_or_else(|e| e.into_inner()).contains(&logical)
     }
 
     /// [`read_child`](Self::read_child) for a walk going through the children of `parent` in
@@ -271,43 +283,81 @@ impl TreeReader {
     }
 
     /// Cache the leaves `slot..` of `parent` (up to the last starting at or before `end`) not
-    /// cached yet, up to [`LEAF_BATCH`], their first copies read in offset order, close ones
-    /// together ([`plan`]): the leaves of a tree lie near each other but seldom next to each
-    /// other, and a walk would read them one at a time. Nothing is reported here: a leaf that
-    /// cannot be read or does not verify is left to [`read`](Self::read), which tries its
-    /// other copies and reports the error (a cancel too); one whose request failed is not read
-    /// ahead again.
+    /// cached yet, up to [`WALK_LEAVES`] ([`read_ahead`](Self::read_ahead)): the leaves of a
+    /// tree lie near each other but seldom next to each other, and a walk would read them one
+    /// at a time.
     fn read_leaves_ahead(&self, parent: &Node, slot: u32, end: Option<Key>) {
-        let ns = u64::from(self.nodesize);
-        let failed = || self.ahead_failed.lock().unwrap_or_else(|e| e.into_inner());
-        let mut items = Vec::new();
-        for k in slot..parent.nritems.min(slot.saturating_add(LEAF_BATCH)) {
+        let mut want = Vec::new();
+        for k in slot..parent.nritems.min(slot.saturating_add(WALK_LEAVES)) {
             let Ok((ptr, generation)) = parent.child(k) else { break };
             if end.is_some_and(|e| parent.key(k).is_ok_and(|first| first > e)) {
                 break;
             }
+            want.push((ptr, 0, generation));
+        }
+        // Only a cancel stops it, and the read that follows reports that.
+        let _ = self.read_ahead(&want);
+    }
+
+    /// Cache the nodes `want` not cached yet, their first copies read in offset order, close
+    /// ones together ([`plan`]). Nothing is reported here: a
+    /// node that cannot be read or does not check out is left to [`read`](Self::read), which
+    /// tries its other copies and reports the error; one whose request failed is not read ahead
+    /// again. Fails only on a cancel.
+    pub fn read_ahead(&self, want: &[NodeRef]) -> Result<()> {
+        self.read_fresh(want, 2, &mut |_| {})
+    }
+
+    /// The nodes `want` held until the returned guard is dropped: [`read`](Self::read) finds
+    /// them whatever the cache lets go. Those cached are taken, the others read as
+    /// [`read_ahead`](Self::read_ahead) reads them; one that does not read is left out (its read
+    /// meets the error). Fails only on a cancel.
+    pub fn hold(&self, want: &[NodeRef]) -> Result<HeldNodes<'_>> {
+        let mut got: Vec<Arc<Node>> = want
+            .iter()
+            .filter_map(|&(ptr, level, generation)| {
+                self.cached(ptr).filter(|n| n.level == level && n.generation == generation)
+            })
+            .collect();
+        self.read_fresh(want, 1, &mut |n| got.push(n))?;
+        let mut held = self.held();
+        for n in &got {
+            held.entry(n.logical).or_insert_with(|| (n.clone(), 0)).1 += 1;
+        }
+        Ok(HeldNodes { reader: self, nodes: got.iter().map(|n| n.logical).collect() })
+    }
+
+    /// Read the nodes `want` not cached yet (when there are at least `min`) as
+    /// [`read_ahead`](Self::read_ahead) does, caching each and handing it to `take`.
+    fn read_fresh(&self, want: &[NodeRef], min: usize, take: &mut dyn FnMut(Arc<Node>)) -> Result<()> {
+        let ns = u64::from(self.nodesize);
+        let failed = || self.ahead_failed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items = Vec::new();
+        for &(ptr, level, generation) in want {
             let Some((p, n)) = self.map.map(ptr, ns).ok().and_then(|c| Some((*c.first()?, c.len()))) else {
                 continue;
             };
             if !self.is_cached(ptr) && !failed().contains(&p) {
-                items.push((p, ns, (p, ptr, generation, n)));
+                items.push((p, ns, (p, ptr, level, generation, n)));
             }
         }
-        if items.len() < 2 {
-            return;
+        if items.len() < min {
+            return Ok(());
         }
-        // Only a cancel stops it, and the read that follows reports that.
-        let _ = read_runs::<_, Error>(
+        read_runs::<_, Error>(
             &*self.src,
+            NO_CONTEXT,
             plan(items, BATCH_BYTES, GAP_BYTES),
-            &mut |(p, ptr, generation, n), raw| {
+            &mut |(p, ptr, level, generation, n), raw| {
                 match raw {
                     Some(raw) => {
                         if let Ok(n) = Node::parse(raw.to_vec(), ptr, &self.fsid, |d| self.quiet_sum_ok(d, n))
-                            && n.level == 0
+                            && n.level == level
                             && n.generation == generation
                         {
-                            self.remember(Arc::new(n));
+                            let n = Arc::new(n);
+                            self.remember(n.clone());
+                            take(n);
                         }
                     }
                     None => {
@@ -316,61 +366,60 @@ impl TreeReader {
                 }
                 Ok(())
             },
-        );
+        )
     }
 
-    /// Cache the leaves of the tree at `root` holding `keys` (in key order) not cached yet, up
-    /// to [`LEAF_BATCH`] of them, read together ([`read_many`](Self::read_many)): how many of
-    /// `keys`, from the first, those leaves cover (at least one when there are keys). Nothing
-    /// is reported here: a node that does not read is left to the search that follows.
-    pub fn cache_leaves(&self, root: Root, keys: &[Key]) -> usize {
-        let mut want = Vec::new();
-        let mut seen = HashSet::new();
-        let mut covered = 0;
-        for key in keys {
-            if let Some(leaf) = self.uncached_leaf(root, key)
-                && seen.insert(leaf.0)
-            {
-                if want.len() == LEAF_BATCH as usize {
-                    break;
+    /// The leaf of the tree at `root` holding each of `keys` (in key order), as
+    /// [`hold`](Self::hold) takes it (none when the root is the leaf); `None` for a key whose way
+    /// down does not read (its search meets the error). The keys go down the tree together, a
+    /// level at a time ([`descend`]), each level's nodes read together
+    /// ([`read_ahead`](Self::read_ahead)).
+    pub fn leaves(&self, root: Root, keys: &[Key]) -> Result<Vec<Option<Vec<NodeRef>>>> {
+        if root.level > MAX_LEVEL {
+            return Err(Error::corrupt(format!("tree root {:#x}: level {} is too deep", root.bytenr, root.level)));
+        }
+        if root.level == 0 {
+            return Ok(keys.iter().map(|_| Some(Vec::new())).collect());
+        }
+        let limit = (keys.len() as u64 + 1).saturating_mul(u64::from(MAX_LEVEL) + 1);
+        let root = Pointer { logical: root.bytenr, level: root.level, generation: root.generation, first: None };
+        descend::<Pointer, NodeRef>(
+            root,
+            keys.len(),
+            limit,
+            "tree lookups",
+            |nodes| {
+                let want: Vec<_> = nodes.iter().filter_map(|p| Some((p.logical, p.level, p.generation?))).collect();
+                self.read_ahead(&want)
+            },
+            |p, through, steps| {
+                let node = self.read(p.logical, p.level, p.generation)?;
+                if p.first.is_some() && (node.nritems == 0 || Some(node.key(0)?) != p.first) {
+                    return Err(Error::corrupt(format!("tree node {:#x}: does not match its parent", p.logical)));
                 }
-                want.push(leaf);
-            }
-            covered += 1;
-        }
-        if want.len() > 1 {
-            let _ = self.read_many(&want, &mut |n| {
-                self.remember(n);
+                for &l in through {
+                    let key = &keys[l];
+                    // The last key pointer <= key (or the first), as `TreePath::search` goes.
+                    let lb = node.lower_bound(key)?;
+                    let slot = if lb < node.nritems && node.key(lb)? == *key { lb } else { lb.saturating_sub(1) };
+                    let (logical, generation) = node.child(slot)?;
+                    if node.level == 1 {
+                        steps.found(l, (logical, 0, generation));
+                    } else {
+                        let first = Some(node.key(slot)?);
+                        steps.down(l, Pointer { logical, level: node.level - 1, generation: Some(generation), first });
+                    }
+                }
                 Ok(())
-            });
-        }
-        covered.max(keys.len().min(1))
-    }
-
-    /// The leaf (logical address, level 0, generation) of the tree at `root` that would hold
-    /// `key`, when it is not cached: the nodes above it read.
-    fn uncached_leaf(&self, root: Root, key: &Key) -> Option<(u64, u8, u64)> {
-        if root.level == 0 || root.level > MAX_LEVEL {
-            return None;
-        }
-        let mut node = self.read(root.bytenr, root.level, root.generation).ok()?;
-        loop {
-            // The last key pointer <= key (or the first), as `TreePath::search` goes.
-            let lb = node.lower_bound(key).ok()?;
-            let slot = if lb < node.nritems && node.key(lb).ok()? == *key { lb } else { lb.saturating_sub(1) };
-            if node.level == 1 {
-                let (ptr, generation) = node.child(slot).ok()?;
-                return (!self.is_cached(ptr)).then_some((ptr, 0, generation));
-            }
-            node = self.read_child(&node, slot).ok()?;
-        }
+            },
+        )
     }
 
     /// Read the nodes `want` (logical address, level, generation), their first copies close
     /// on disk together, a batch at a time, and hand each to `f` (in the order read). A node
     /// that does not read with the others or does not check out there is [`read`](Self::read)
     /// alone, which tries its other copies.
-    pub fn read_many(&self, want: &[(u64, u8, u64)], f: &mut dyn FnMut(Arc<Node>) -> Result<()>) -> Result<()> {
+    pub fn read_many(&self, want: &[NodeRef], f: &mut dyn FnMut(Arc<Node>) -> Result<()>) -> Result<()> {
         let ns = u64::from(self.nodesize);
         for group in want.chunks((BATCH_BYTES / ns).max(1) as usize) {
             let mut items = Vec::with_capacity(group.len());
@@ -381,15 +430,21 @@ impl TreeReader {
                     None => alone.push(i),
                 }
             }
-            read_runs::<_, Error>(&*self.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |(i, copies), raw| {
-                let (ptr, level, generation) = group[i];
-                let n = raw
-                    .and_then(|raw| Node::parse(raw.to_vec(), ptr, &self.fsid, |d| self.quiet_sum_ok(d, copies)).ok());
-                match n {
-                    Some(n) if n.level == level && n.generation == generation => f(Arc::new(n)),
-                    _ => f(self.read(ptr, level, Some(generation))?),
-                }
-            })?;
+            read_runs::<_, Error>(
+                &*self.src,
+                NO_CONTEXT,
+                plan(items, BATCH_BYTES, GAP_BYTES),
+                &mut |(i, copies), raw| {
+                    let (ptr, level, generation) = group[i];
+                    let n = raw.and_then(|raw| {
+                        Node::parse(raw.to_vec(), ptr, &self.fsid, |d| self.quiet_sum_ok(d, copies)).ok()
+                    });
+                    match n {
+                        Some(n) if n.level == level && n.generation == generation => f(Arc::new(n)),
+                        _ => f(self.read(ptr, level, Some(generation))?),
+                    }
+                },
+            )?;
             for i in alone {
                 let (ptr, level, generation) = group[i];
                 f(self.read(ptr, level, Some(generation))?)?;
@@ -400,7 +455,7 @@ impl TreeReader {
 
     /// Read the copy at `physical` (one of `copies`) of the node at `logical`.
     pub(crate) fn read_copy(&self, logical: u64, physical: u64, copies: usize) -> Result<Node> {
-        let data = self.src.read_vec(physical, self.nodesize as usize)?;
+        let data = self.src.read_vec(physical, self.nodesize as usize, NO_CONTEXT)?;
         let role = if copies > 1 { Role::Select } else { Role::Validate };
         let site = Site::new(StructureKind::BtrfsTreeNode).at(physical).id(logical).algorithms(CsumType::name_of);
         Node::parse(data, logical, &self.fsid, |d| self.integrity.ok(role, site, || self.csum.verify(d)))
@@ -480,6 +535,47 @@ impl TreeReader {
         Ok(child)
     }
 }
+
+/// Nodes a [`TreeReader`] finds whatever its cache lets go, until dropped
+/// ([`TreeReader::hold`]).
+pub struct HeldNodes<'a> {
+    reader: &'a TreeReader,
+    nodes: Vec<u64>,
+}
+
+impl fmt::Debug for HeldNodes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldNodes").field("nodes", &self.nodes.len()).finish()
+    }
+}
+
+impl Drop for HeldNodes<'_> {
+    fn drop(&mut self) {
+        let mut held = self.reader.held();
+        for logical in &self.nodes {
+            if let Some(n) = held.get_mut(logical) {
+                n.1 -= 1;
+                if n.1 == 0 {
+                    held.remove(logical);
+                }
+            }
+        }
+    }
+}
+
+/// A node [`TreeReader::leaves`] goes down to, as its parent's key pointer gives it:
+/// address, level, generation (the root's when known) and first key (none for the root).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Pointer {
+    logical: u64,
+    level: u8,
+    generation: Option<u64>,
+    first: Option<Key>,
+}
+
+/// A node to read: its logical address, level and generation, as its parent's key pointer
+/// gives them.
+pub type NodeRef = (u64, u8, u64);
 
 /// The root of a tree: node address, level and (when known) generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -10,6 +10,10 @@
 //! beyond what cargo-llvm-cov leaves out itself), the pattern anchored at the workspace root. A
 //! run that measures nothing fails the gate.
 //!
+//! The property tests draw their cases from one seed ([`PROPTEST_SEED`], unless
+//! `PROPTEST_RNG_SEED` is set), so a run of the same code measures the same figure: drawn anew
+//! each run, they reach different code and move the figure by more than a change does.
+//!
 //! Each run rebuilds the workspace's own crates: llvm-cov reports on every instrumented binary
 //! in the target directory, and an earlier build's (a test target since renamed, or rebuilt
 //! under another hash when its dependencies changed) would join the report with its old line
@@ -70,6 +74,9 @@ impl Options {
 /// `report` reads every `*.profraw` in its directory.
 const PROFILE_FILE_NAME: &str = "fs-inspect-%4m.profraw";
 
+/// The seed of the property tests' cases under coverage (`PROPTEST_RNG_SEED`).
+const PROPTEST_SEED: &str = "1";
+
 /// `cargo +<nightly> llvm-cov ARGS` in the task's build directory.
 fn llvm_cov(args: &[&str]) -> std::process::Command {
     let mut c = nightly_cargo();
@@ -128,6 +135,9 @@ pub fn run_coverage(opts: &Options) -> bool {
     let Some(seen) = crate::tasks::fresh_golden_seen() else { return false };
     let mut test = llvm_cov(&["nextest", "--no-report", "--branch", "--workspace", "--all-features"]);
     test.env("LLVM_PROFILE_FILE_NAME", PROFILE_FILE_NAME).env("GOLDEN_SEEN", &seen);
+    if std::env::var_os("PROPTEST_RNG_SEED").is_none() {
+        test.env("PROPTEST_RNG_SEED", PROPTEST_SEED);
+    }
     crate::tasks::profile(&mut test, "full");
     let profile = std::env::var("NEXTEST_PROFILE").unwrap_or_else(|_| "full".to_owned());
     if !run(&format!("tests under branch coverage (nextest profile {profile})"), test)

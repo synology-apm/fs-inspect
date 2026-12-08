@@ -6,6 +6,7 @@
 use fs_inspect_apfs::ApfsFs;
 use fs_inspect_core::ns::{self, Namespace, StreamId};
 use fs_inspect_core::{ByteRange, Confidence, CursorIter, DriverContext, Filesystem, FsKind, Sniff, VolumePath};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::test_util::{Gate, GateSource};
 use fs_inspect_io::{DynSource, OffsetSource};
 use fs_inspect_testkit::SparseSource;
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 fn check(src: DynSource) -> (Arc<ApfsFs>, Vec<ByteRange>) {
-    let head = src.read_vec(0, 65536.min(src.size() as usize)).unwrap();
+    let head = src.read_vec(0, 65536.min(src.size() as usize), NO_CONTEXT).unwrap();
     let p = fs_inspect_apfs::probe(&Sniff { head: &head, volume_size: src.size() });
     assert_eq!(p, Some((FsKind::Apfs, Confidence::High)));
     let ctx = DriverContext::default();
@@ -142,7 +143,7 @@ fn macos_lookup() {
     assert_eq!(sig.0.len(), 2);
     assert_eq!(ns::find_files(&*ns, &roots, &p("/.sig")).unwrap().len(), 2);
     let frag = ns::find_files(&*ns, &roots, &p("/dir/frag.bin")).unwrap();
-    let segs = ns.clone().open(frag[0].node, StreamId::MAIN).unwrap().segments().unwrap();
+    let segs = ns.clone().open(frag[0].node, StreamId::MAIN).unwrap().segments(NO_CONTEXT).unwrap();
     assert!(segs.iter().any(|s| s.physical().is_some()));
     // Names are not normalized: the name as stored (decomposed) is found, the composed one not.
     assert!(file(&ns, &p("/dir/sub/cafe\u{301}.txt"), 0).unwrap().is_some());

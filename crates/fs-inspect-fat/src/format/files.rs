@@ -107,7 +107,7 @@ impl ExFatFs {
 
     /// The files and the chains followed ([`Tree`]).
     pub(crate) fn tree(&self, warn: &mut dyn FnMut(String)) -> Result<Tree> {
-        let consistency = self.consistency();
+        let consistency = self.consistency()?;
         let mut w = Walker::new(self.fat_table(), self.limits(), warn);
         w.push_dir(self.boot().root_cluster, None, String::new(), 0);
         while let Some(d) = w.stack.pop() {

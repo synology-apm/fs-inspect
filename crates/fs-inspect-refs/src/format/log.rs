@@ -5,6 +5,7 @@
 
 use crate::RefsFs;
 use fs_inspect_io::BlockSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, ItemWindow};
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +62,7 @@ pub(crate) fn read_pages(
     while p < to {
         let i = p % n;
         let k = (n - i).min(to - p);
-        v.extend(src.read_vec(start + i * LOG_PAGE, (k * LOG_PAGE) as usize)?);
+        v.extend(src.read_vec(start + i * LOG_PAGE, (k * LOG_PAGE) as usize, NO_CONTEXT)?);
         p += k;
     }
     Ok(v)
@@ -69,7 +70,7 @@ pub(crate) fn read_pages(
 
 /// A log page's GUID and log sequence number; `None` when it is not one.
 pub(crate) fn log_page(src: &dyn BlockSource, at: u64) -> fs_inspect_core::Result<Option<([u8; 16], u64)>> {
-    Ok(parse_log_page(&src.read_vec(at, 0x30)?))
+    Ok(parse_log_page(&src.read_vec(at, 0x30, NO_CONTEXT)?))
 }
 
 /// [`log_page`] from the page's first bytes.
@@ -130,7 +131,7 @@ pub(crate) fn log_state(fs: &RefsFs) -> fs_inspect_core::Result<Option<LogState>
     // The control page written last names the log's GUID.
     let mut guid = None::<([u8; 16], u64)>;
     for &c in &info.control {
-        if let Some((id, generation)) = parse_control_page(&src.read_vec(c * cluster, CONTROL_HEAD)?)
+        if let Some((id, generation)) = parse_control_page(&src.read_vec(c * cluster, CONTROL_HEAD, NO_CONTEXT)?)
             && guid.is_none_or(|(_, g)| generation > g)
         {
             guid = Some((id, generation));

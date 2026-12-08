@@ -59,7 +59,7 @@ impl Dva {
 }
 
 /// A decoded block pointer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BlkPtr {
     pub dvas: [Dva; 3],
     /// Logical (uncompressed) and physical (on-disk) size in bytes.

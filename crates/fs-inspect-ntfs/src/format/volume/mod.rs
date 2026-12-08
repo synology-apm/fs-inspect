@@ -25,6 +25,7 @@ use fs_inspect_core::Diagnostics;
 use fs_inspect_core::Limits;
 use fs_inspect_io::batch::{self, BATCH_BYTES, GAP_BYTES};
 use fs_inspect_io::{BlockSource, DynSource};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -54,7 +55,7 @@ pub struct NtfsVolume {
     mft: MftLayout,
     limits: Limits,
     diag: Diagnostics,
-    upcase: OnceLock<UpCase>,
+    upcase: fs_inspect_core::settled::Settled<UpCase>,
     /// The raw system records (`0..FIRST_USER`), read together once.
     system: OnceLock<Vec<u8>>,
     /// The `$LogFile` restart pages, read once.
@@ -72,7 +73,7 @@ impl NtfsVolume {
         if source.size() < boot.len() as u64 {
             return Err(crate::format::error::not_ntfs("source smaller than a boot sector"));
         }
-        source.read_exact_at(0, &mut boot)?;
+        source.read_exact_at(0, &mut boot, NO_CONTEXT)?;
         let geometry = Geometry::parse(&boot)?;
         // Every structure sized from the boot sector (bitmaps of `cluster_count` bits) must be
         // backed by the source: a corrupt `total_sectors` must not drive huge allocations.
@@ -91,7 +92,7 @@ impl NtfsVolume {
             mft,
             limits,
             diag,
-            upcase: OnceLock::new(),
+            upcase: fs_inspect_core::settled::Settled::new(),
             system: OnceLock::new(),
             restart: OnceLock::new(),
         })
@@ -120,6 +121,11 @@ impl NtfsVolume {
 
     pub fn record_count(&self) -> u64 {
         self.mft.record_count
+    }
+
+    /// Bytes of one MFT record.
+    pub fn record_size(&self) -> u32 {
+        self.mft.record_size
     }
 
     /// The `$LogFile` restart pages ([`crate::format::lfs::restart`]), read the first time.
@@ -157,7 +163,13 @@ impl NtfsVolume {
             return Ok(Some(Err(format!("attribute list size {} exceeds limit", nr.size))));
         }
         let mut out = Vec::new();
-        match self.read_runs(NonResident { runs, size: nr.size, initialized: nr.initialized }, 0, nr.size, &mut out) {
+        match self.read_runs(
+            NonResident { runs, size: nr.size, initialized: nr.initialized },
+            0,
+            nr.size,
+            &mut out,
+            NO_CONTEXT,
+        ) {
             Ok(()) => Ok(Some(Ok(out))),
             Err(e) if e.scope() == Scope::Unit => Ok(Some(Err(e.to_string()))),
             Err(e) => Err(e),
@@ -193,17 +205,22 @@ impl NtfsVolume {
         wanted.dedup();
         let items = wanted.into_iter().filter_map(|n| Some((self.record_at(n)?, rs, n))).collect();
         let mut exts = HashMap::new();
-        batch::read_runs::<_, Error>(&*self.source, batch::plan(items, BATCH_BYTES, GAP_BYTES), &mut |n, b| {
-            if let Some(b) = b {
-                let mut buf = self.cleared(n, b);
-                let rec = match parse_record(n, &mut buf, self.geometry.cluster_count, &self.limits) {
-                    RecordParse::Ok(r) => Some(r),
-                    _ => None,
-                };
-                exts.insert(n, rec);
-            }
-            Ok(())
-        })?;
+        batch::read_runs::<_, Error>(
+            &*self.source,
+            NO_CONTEXT,
+            batch::plan(items, BATCH_BYTES, GAP_BYTES),
+            &mut |n, b| {
+                if let Some(b) = b {
+                    let mut buf = self.cleared(n, b);
+                    let rec = match parse_record(n, &mut buf, self.geometry.cluster_count, &self.limits) {
+                        RecordParse::Ok(r) => Some(r),
+                        _ => None,
+                    };
+                    exts.insert(n, rec);
+                }
+                Ok(())
+            },
+        )?;
         Ok(exts)
     }
 
@@ -218,32 +235,37 @@ impl NtfsVolume {
         // Bases with extension records: index, record, attribute list, the records it names.
         let mut pending = Vec::new();
         let items = records.iter().enumerate().filter_map(|(i, &n)| Some((self.record_at(n)?, rs, i))).collect();
-        batch::read_runs::<_, Error>(&*self.source, batch::plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
-            let Some(b) = b else { return Ok(()) };
-            let n = records[i];
-            let mut buf = self.cleared(n, b);
-            let rec = match parse_record(n, &mut buf, self.geometry.cluster_count, &self.limits) {
-                RecordParse::Ok(rec) if rec.header.in_use() && !rec.header.is_extension() => rec,
-                _ => {
-                    out[i] = Some(Ok(None));
-                    return Ok(());
+        batch::read_runs::<_, Error>(
+            &*self.source,
+            NO_CONTEXT,
+            batch::plan(items, BATCH_BYTES, GAP_BYTES),
+            &mut |i, b| {
+                let Some(b) = b else { return Ok(()) };
+                let n = records[i];
+                let mut buf = self.cleared(n, b);
+                let rec = match parse_record(n, &mut buf, self.geometry.cluster_count, &self.limits) {
+                    RecordParse::Ok(rec) if rec.header.in_use() && !rec.header.is_extension() => rec,
+                    _ => {
+                        out[i] = Some(Ok(None));
+                        return Ok(());
+                    }
+                };
+                let al = match self.attr_list_data(&rec) {
+                    Ok(al) => al,
+                    Err(e) => {
+                        out[i] = Some(kept(Err(e))?);
+                        return Ok(());
+                    }
+                };
+                let targets = self.attr_list_targets(&rec, al.as_ref());
+                if targets.is_empty() {
+                    out[i] = Some(kept(self.merge(&rec, al, &mut |x| self.fetch_extension(x)))?);
+                } else {
+                    pending.push((i, rec, al, targets));
                 }
-            };
-            let al = match self.attr_list_data(&rec) {
-                Ok(al) => al,
-                Err(e) => {
-                    out[i] = Some(kept(Err(e))?);
-                    return Ok(());
-                }
-            };
-            let targets = self.attr_list_targets(&rec, al.as_ref());
-            if targets.is_empty() {
-                out[i] = Some(kept(self.merge(&rec, al, &mut |x| self.fetch_extension(x)))?);
-            } else {
-                pending.push((i, rec, al, targets));
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         let exts = self.read_extensions(pending.iter().flat_map(|p| p.3.iter().copied()).collect())?;
         for (i, rec, al, _) in pending {
             out[i] = Some(kept(self.merge(&rec, al, &mut |x| self.read_extension(&exts, x)))?);
@@ -335,17 +357,25 @@ impl NtfsVolume {
         Ok(self.entry(frn.record)?.filter(|e| e.frn.seq == frn.seq))
     }
 
-    /// Read part of a stream (resident or non-resident).
-    pub fn read_stream(&self, stream: &Stream, offset: u64, len: u64) -> Result<Vec<u8>> {
+    /// [`read_stream_into`](Self::read_stream_into) into a new buffer.
+    pub fn read_stream(&self, stream: &Stream, offset: u64, len: u64, ctx: &ReadContext) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.read_stream_into(stream, offset, len, &mut out)?;
+        self.read_stream_into(stream, offset, len, &mut out, ctx)?;
         Ok(out)
     }
 
     /// Read `[offset, offset + len)` of a stream (cut at its size) into `out`, replacing its
-    /// content and reusing its allocation. Bytes at or beyond the initialized size read as
-    /// zeros, as do sparse runs.
-    pub fn read_stream_into(&self, stream: &Stream, offset: u64, len: u64, out: &mut Vec<u8>) -> Result<()> {
+    /// content and reusing its allocation; each source read carries `ctx`. Bytes at or beyond
+    /// the initialized size read as zeros, as do sparse runs. A compressed stream is refused
+    /// (unsupported).
+    pub fn read_stream_into(
+        &self,
+        stream: &Stream,
+        offset: u64,
+        len: u64,
+        out: &mut Vec<u8>,
+        ctx: &ReadContext,
+    ) -> Result<()> {
         out.clear();
         match &stream.body {
             StreamBody::Resident { data } => {
@@ -358,13 +388,13 @@ impl NtfsVolume {
                 if *compression_unit != 0 && stream.flags & attr_flags::COMPRESSED != 0 {
                     return Err(Error::unsupported("reading compressed stream data"));
                 }
-                self.read_runs(NonResident { runs, size: *size, initialized: *initialized }, offset, len, out)
+                self.read_runs(NonResident { runs, size: *size, initialized: *initialized }, offset, len, out, ctx)
             }
         }
     }
 
     /// Read `[offset, offset+len)` of non-resident stream `s` into `out` (empty on entry).
-    fn read_runs(&self, s: NonResident<'_>, offset: u64, len: u64, out: &mut Vec<u8>) -> Result<()> {
+    fn read_runs(&self, s: NonResident<'_>, offset: u64, len: u64, out: &mut Vec<u8>, ctx: &ReadContext) -> Result<()> {
         let NonResident { runs, size, initialized } = s;
         let end = offset.saturating_add(len).min(size);
         if offset >= end {
@@ -390,14 +420,15 @@ impl NtfsVolume {
             }
             if let Some(lcn) = r.lcn() {
                 let dst = &mut out[(s - offset) as usize..(e - offset) as usize];
-                self.source.read_exact_at(lcn * cs + (s - rs), dst)?;
+                self.source.read_exact_at(lcn * cs + (s - rs), dst, ctx)?;
             }
         }
         Ok(())
     }
 
+    /// The whole of a stream ([`read_stream`](Self::read_stream)).
     pub fn read_stream_all(&self, stream: &Stream) -> Result<Vec<u8>> {
-        self.read_stream(stream, 0, stream.size())
+        self.read_stream(stream, 0, stream.size(), NO_CONTEXT)
     }
 }
 

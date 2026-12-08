@@ -41,6 +41,7 @@ use crate::{AttrType, NtfsVolume, Run, system_records};
 use fs_inspect_change::hash::hash_bytes;
 use fs_inspect_core::ByteRange;
 use fs_inspect_io::FileSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -297,7 +298,7 @@ fn read_hashes(vol: &NtfsVolume, blocks: &[(usize, Vec<ByteRange>)], out: &mut [
                 for p in pieces {
                     let at = buf.len();
                     buf.resize(at + p.length as usize, 0);
-                    if src.read_exact_at(p.offset, &mut buf[at..]).is_err() {
+                    if src.read_exact_at(p.offset, &mut buf[at..], NO_CONTEXT).is_err() {
                         buf.clear();
                         break;
                     }
@@ -306,7 +307,7 @@ fn read_hashes(vol: &NtfsVolume, blocks: &[(usize, Vec<ByteRange>)], out: &mut [
             }
         }
     }
-    read_runs::<_, fs_inspect_core::Error>(src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |k, raw| {
+    read_runs::<_, fs_inspect_core::Error>(src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |k, raw| {
         out[k] = raw.map_or(1, |r| hash_bytes(b"blk", r));
         Ok(())
     })
@@ -318,7 +319,7 @@ fn read_raw(vol: &NtfsVolume, pieces: &[ByteRange]) -> Vec<u8> {
     for p in pieces {
         let at = buf.len();
         buf.resize(at + p.length as usize, 0);
-        let _ = vol.source().read_exact_at(p.offset, &mut buf[at..]);
+        let _ = vol.source().read_exact_at(p.offset, &mut buf[at..], NO_CONTEXT);
     }
     buf
 }

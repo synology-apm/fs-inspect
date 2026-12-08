@@ -16,11 +16,17 @@ fn all_of(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The public names of the stub: its classes, functions and `__version__`.
+/// The public names of the stub: its classes, functions, constants (`NAME: type` at the top
+/// level) and `__version__`.
 fn stub_names(stub: &str) -> Vec<String> {
+    fn constant(l: &str) -> Option<&str> {
+        let name = l.split(':').next().unwrap_or("");
+        let upper = name.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit());
+        (l.contains(':') && name.starts_with(|c: char| c.is_ascii_uppercase()) && upper).then_some(name)
+    }
     let mut out: Vec<String> = stub
         .lines()
-        .filter_map(|l| l.strip_prefix("class ").or_else(|| l.strip_prefix("def ")))
+        .filter_map(|l| l.strip_prefix("class ").or_else(|| l.strip_prefix("def ")).or_else(|| constant(l)))
         .map(|l| l.split([':', '(']).next().unwrap_or("").trim().to_string())
         .filter(|n| !n.is_empty() && !n.starts_with('_'))
         .collect();
@@ -28,21 +34,23 @@ fn stub_names(stub: &str) -> Vec<String> {
     out
 }
 
+/// Where isort puts `n`: constants, classes, then the rest.
+fn rank(n: &str) -> u8 {
+    let constant = n.len() > 1 && n.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit());
+    if constant {
+        0
+    } else if n.starts_with(|c: char| c.is_ascii_uppercase()) {
+        1
+    } else {
+        2
+    }
+}
+
 /// `from fs_inspect.<module> import (...)` of `names`, sorted as isort sorts them:
 /// constants, classes, then the rest, each ignoring case.
 fn import(module: &str, names: &[String]) -> String {
     let mut names = names.to_vec();
-    names.sort_by_key(|n| {
-        let constant = n.len() > 1 && n.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit());
-        let rank = if constant {
-            0
-        } else if n.starts_with(|c: char| c.is_ascii_uppercase()) {
-            1
-        } else {
-            2
-        };
-        (rank, n.to_lowercase())
-    });
+    names.sort_by_key(|n| (rank(n), n.to_lowercase()));
     let one = format!("from fs_inspect.{module} import {}", names.join(", "));
     if one.len() <= 100 {
         return one + "\n";
@@ -57,8 +65,8 @@ fn import(module: &str, names: &[String]) -> String {
 
 const HEAD: &str = r#""""fs-inspect for Python: read the file systems inside disk images, snapshot devices and backups.
 
-Open disks as one set (``DiskSet.open``), list their volumes named as the guest systems
-know them (``DiskSet.catalog``), browse a volume's file system (``Volume.browse``: ``Fs``),
+Open disks as one set (``DiskSet.open``), list and name their volumes (``DiskSet.catalog``)
+and where the guest systems mount them (``DiskSet.mounts``), browse a volume's file system (``Volume.browse``: ``Fs``),
 read its files (``File``), map and verify its blocks (``Volume.map``, ``Volume.verify``).
 Calls that read release the GIL while they run; a caller's ``Source`` is called from
 fs-inspect's own threads. ``fs_inspect.aio`` has the same API for asyncio.
@@ -99,7 +107,8 @@ pub fn init(stub: &str, kinds: &str, errors: &str) -> String {
         s.push_str(&import(m, names));
         all.extend(names.iter().cloned());
     }
-    all.sort();
+    // As isort sorts `__all__`: constants, classes, then the rest.
+    all.sort_by(|a, b| (rank(a), a).cmp(&(rank(b), b)));
     all.dedup();
     s.push_str("\n__all__ = [\n");
     for n in &all {

@@ -6,9 +6,10 @@
 
 use fs_inspect_core::WantExt;
 use fs_inspect_core::read::FileReader;
-use fs_inspect_core::{DriverContext, Namespace, NodeId, NodeInfo, NodeKind, StreamId, Want, ns};
+use fs_inspect_core::{DriverContext, InfoSink, Namespace, NodeId, NodeInfo, NodeKind, StreamId, Want, ns};
 use fs_inspect_ext::ExtFs;
 use fs_inspect_io::CountingSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_testkit::SparseSource;
 use fs_inspect_testkit::ext::{ExtSpec, ExtVolume};
 use std::ops::ControlFlow;
@@ -36,17 +37,21 @@ fs_inspect_testkit::crash_suite!(fs_inspect_ext::DRIVER.open, "ext", {
 fn batched(ns: &Arc<dyn Namespace>, nodes: &[NodeId], want: Want) -> Vec<NodeInfo> {
     let mut got: Vec<Option<NodeInfo>> = (0..nodes.len()).map(|_| None).collect();
     ns.clone()
-        .node_infos(nodes, want, &mut |k, info| {
-            assert!(got[k].replace(info.unwrap()).is_none(), "node {k} given twice");
-            ControlFlow::Continue(())
-        })
+        .node_infos(
+            nodes,
+            want,
+            &mut InfoSink::new(&mut |k, info| {
+                assert!(got[k].replace(info.unwrap()).is_none(), "node {k} given twice");
+                ControlFlow::Continue(())
+            }),
+        )
         .unwrap();
     got.into_iter().map(|i| i.expect("every node given")).collect()
 }
 
 fn bytes(r: &dyn FileReader) -> Vec<u8> {
     let mut b = vec![0u8; r.len() as usize];
-    r.read_exact_at(0, &mut b).unwrap();
+    r.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
     b
 }
 
@@ -111,6 +116,28 @@ fn node_infos_read_inodes_together() {
     assert!(infos.iter().all(|i| i.readers.len() == 1 && i.readers[0].1.is_ok()));
     eprintln!("{} nodes: {alone} reads alone, {together} together", nodes.len());
     assert!(together * 4 <= alone && together <= 4, "{alone} reads alone, {together} together");
+}
+
+/// A cancel while the inode table blocks are read ahead ends the call.
+#[test]
+fn a_cancel_ends_node_infos() {
+    use fs_inspect_io::cancel::{CancelSource, CancelToken};
+    let mut v = ExtVolume::format(ExtSpec { groups: 1, inodes_per_group: 512 });
+    let nodes: Vec<NodeId> = (0..300).map(|_| NodeId::new(0, u64::from(v.create_file(0, 2, 1)))).collect();
+    v.materialize();
+    let token = CancelToken::new();
+    let src = Arc::new(CancelSource::new(Arc::new(v.image().clone()), token.clone()));
+    let ns: Arc<dyn Namespace> = Arc::new(ExtFs::open(src, &DriverContext::default()).unwrap());
+    token.cancel();
+    let got = ns.node_infos(
+        &nodes,
+        Want::ALL,
+        &mut InfoSink::new(&mut |_, info| {
+            assert!(!info.is_err_and(|e| e.is_cancelled()), "a cancel handed as a node's error");
+            ControlFlow::Continue(())
+        }),
+    );
+    assert!(got.unwrap_err().is_cancelled());
 }
 
 /// Batches spread over the same inode table blocks (a hashed listing, a batch at a time) read

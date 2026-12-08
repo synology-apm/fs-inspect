@@ -1,6 +1,7 @@
 //! Cancellation: a [`CancelToken`] shared by everyone who may stop a read, and the
 //! [`CancelSource`] that checks it before every read.
 
+use crate::ReadContext;
 use crate::SourceError;
 use crate::{BlockSource, ByteRange, Error};
 use std::sync::Arc;
@@ -146,9 +147,9 @@ impl<S> std::fmt::Debug for CancelSource<S> {
 }
 
 impl<S: BlockSource> BlockSource for CancelSource<S> {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         self.check()?;
-        self.inner.read_exact_at(offset, buf)
+        self.inner.read_exact_at(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.inner.size()
@@ -166,9 +167,9 @@ impl<S: BlockSource> BlockSource for CancelSource<S> {
         self.check()?;
         self.inner.allocated_in(range)
     }
-    fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[std::ops::Range<usize>]) -> Result<(), SourceError> {
+    fn read_batch(&self, runs: &mut [crate::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
         self.check()?;
-        self.inner.read_parts(offset, buf, parts)
+        self.inner.read_batch(runs, ctx)
     }
 }
 
@@ -177,16 +178,17 @@ impl<S: BlockSource> BlockSource for CancelSource<S> {
 mod tests {
     use super::*;
     use crate::MemSource;
+    use crate::NO_CONTEXT;
 
     #[test]
     fn cancel_stops_reads_through_every_clone() {
         let token = CancelToken::new();
         let src = CancelSource::new(MemSource::new(vec![1; 64]), token.clone());
         let mut b = [0u8; 8];
-        src.read_exact_at(0, &mut b).unwrap();
+        src.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         token.clone().cancel();
         assert!(token.is_cancelled());
-        assert!(matches!(src.read_exact_at(0, &mut b), Err(e) if e.is_cancelled()));
+        assert!(matches!(src.read_exact_at(0, &mut b, NO_CONTEXT), Err(e) if e.is_cancelled()));
     }
 
     #[test]
@@ -206,15 +208,17 @@ mod tests {
         call.cancel();
         let mut b = [0u8; 8];
         with_bound(Some(&call), || {
-            assert!(matches!(src.read_exact_at(0, &mut b), Err(e) if e.is_cancelled()));
-            assert!(matches!(src.read_parts(0, &mut b, std::slice::from_ref(&(0..8))), Err(e) if e.is_cancelled()));
+            assert!(matches!(src.read_exact_at(0, &mut b, NO_CONTEXT), Err(e) if e.is_cancelled()));
+            assert!(
+                matches!(crate::batch::read_parts(&src, 0, &mut b, std::slice::from_ref(&(0..8)), NO_CONTEXT), Err(e) if e.is_cancelled())
+            );
             // A call inside it with a token of its own cannot escape the outer cancel.
-            let inner = with_bound(Some(&other), || src.read_exact_at(0, &mut b));
+            let inner = with_bound(Some(&other), || src.read_exact_at(0, &mut b, NO_CONTEXT));
             assert!(matches!(inner, Err(e) if e.is_cancelled()));
             assert!(call_token().is_some_and(|t| t.is_cancelled()));
         });
         assert!(call_token().is_none());
-        src.read_exact_at(0, &mut b).unwrap();
+        src.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         assert!(!other.is_cancelled(), "composing cancels neither token");
     }
 
@@ -222,7 +226,7 @@ mod tests {
     fn nested_calls_compose_either_way() {
         let src = CancelSource::new(MemSource::new(vec![1; 64]), CancelToken::new());
         let mut b = [0u8; 8];
-        let read = |b: &mut [u8]| src.read_exact_at(0, b).map_err(|e| e.is_cancelled());
+        let read = |b: &mut [u8]| src.read_exact_at(0, b, NO_CONTEXT).map_err(|e| e.is_cancelled());
         let (outer, inner) = (CancelToken::new(), CancelToken::new());
         with_bound(Some(&outer), || {
             with_bound(Some(&inner), || {
@@ -257,13 +261,15 @@ mod tests {
         let mut b = [0u8; 8];
         let (made_in, reading) = (CancelToken::new(), CancelToken::new());
         let bound = with_bound(Some(&made_in), call_token);
-        with_bound(bound.as_ref(), || src.read_exact_at(0, &mut b)).unwrap();
-        with_bound(None, || src.read_exact_at(0, &mut b)).unwrap();
+        with_bound(bound.as_ref(), || src.read_exact_at(0, &mut b, NO_CONTEXT)).unwrap();
+        with_bound(None, || src.read_exact_at(0, &mut b, NO_CONTEXT)).unwrap();
         reading.cancel();
-        let r = with_bound(Some(&reading), || with_bound(bound.as_ref(), || src.read_exact_at(0, &mut b)));
+        let r = with_bound(Some(&reading), || with_bound(bound.as_ref(), || src.read_exact_at(0, &mut b, NO_CONTEXT)));
         assert!(matches!(r, Err(e) if e.is_cancelled()));
         made_in.cancel();
-        assert!(matches!(with_bound(bound.as_ref(), || src.read_exact_at(0, &mut b)), Err(e) if e.is_cancelled()));
+        assert!(
+            matches!(with_bound(bound.as_ref(), || src.read_exact_at(0, &mut b, NO_CONTEXT)), Err(e) if e.is_cancelled())
+        );
     }
 
     #[test]
@@ -271,7 +277,7 @@ mod tests {
         let src = CancelSource::new(MemSource::new(vec![1; 64]), CancelToken::new());
         let mut b = [0u8; 8];
         let mut read = |h: Option<&CancelToken>, c: Option<&CancelToken>| {
-            with_handle(h, c, || src.read_exact_at(0, &mut b)).map_err(|e| e.is_cancelled())
+            with_handle(h, c, || src.read_exact_at(0, &mut b, NO_CONTEXT)).map_err(|e| e.is_cancelled())
         };
         // Either one cancelled stops the call.
         for which in 0..2 {

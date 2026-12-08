@@ -24,10 +24,12 @@
 //! - [`plan`] and [`read_runs`]: scattered items whose addresses are known, such as the
 //!   children of a tree node. They are sorted and merged into runs.
 //! - [`RunBuilder`]: runs of adjacent items, gathered in walk order.
+//! - [`read_batched`]: a bounded set of runs handed to the source as one
+//!   [`read_batch`](BlockSource::read_batch), for a source that plans many reads together.
 //! - [`read_pieces`]: pieces read in order, up to the first that fails.
 //! - [`AdaptiveBatch`]: a window size that follows how much of the previous window was used.
 
-use crate::{BlockSource, ByteRange, Error, SourceError};
+use crate::{BlockSource, ByteRange, Error, NO_CONTEXT, ReadContext, RunBuf, SourceError};
 use std::ops::Range;
 
 /// Most bytes read at once.
@@ -41,7 +43,7 @@ pub fn read_pieces(src: &dyn BlockSource, pieces: &[ByteRange], buf: &mut [u8]) 
     let mut at = 0usize;
     for p in pieces {
         let Some(dst) = buf.get_mut(at..at + p.length as usize) else { break };
-        match src.read_exact_at(p.offset, dst) {
+        match src.read_exact_at(p.offset, dst, NO_CONTEXT) {
             Ok(()) => at += p.length as usize,
             Err(e) if e.is_cancelled() => return Err(Error::cancelled()),
             Err(_) => break,
@@ -243,8 +245,185 @@ thread_local! {
     static HELPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// [`BlockSource::read_batch`]'s default: each run of `runs` read whole, in one request, up to
+/// `src`'s [`queue_depth`](BlockSource::queue_depth) at once (one at a time on a helper of a
+/// [`read_runs`]). The first error ends the batch.
+pub fn read_each<S: BlockSource + ?Sized>(
+    src: &S,
+    runs: &mut [RunBuf<'_>],
+    ctx: &ReadContext,
+) -> Result<(), SourceError> {
+    let depth = if HELPER.get() {
+        1
+    } else {
+        src.queue_depth().unwrap_or(crate::DEFAULT_QUEUE_DEPTH).get().clamp(1, MAX_QUEUE_DEPTH)
+    };
+    let read = |r: &mut RunBuf<'_>| src.read_exact_at(r.offset, r.buf, ctx);
+    crate::ahead::unordered(depth, crate::ahead::HelperReads::Serial, runs.iter_mut(), &read, &mut |r| r)
+}
+
+/// Fill the `parts` of `buf`, which holds the bytes at `offset`, from `src`: a
+/// [`read_batch`](BlockSource::read_batch) of one run.
+pub fn read_parts<S: BlockSource + ?Sized>(
+    src: &S,
+    offset: u64,
+    buf: &mut [u8],
+    parts: &[Range<usize>],
+    ctx: &ReadContext,
+) -> Result<(), SourceError> {
+    src.read_batch(&mut [RunBuf { offset, buf, parts }], ctx)
+}
+
+/// Where a source that maps its bytes onto backing sources keeps a span of them
+/// ([`read_mapped`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Zeros: nothing is read.
+    Zeros,
+    /// The bytes at `offset` of backing `target` (an index of the caller's).
+    At { target: usize, offset: u64 },
+}
+
+/// What [`read_mapped`] asks where a span is: `(pos, max)` to its length and [`Place`].
+pub type PlaceFn<'a> = dyn FnMut(u64, u64) -> Result<(u64, Place), SourceError> + 'a;
+
+/// What [`read_mapped`] hands a backing's runs to: `(target, runs)`.
+pub type BackingFn<'a> = dyn FnMut(usize, &mut [RunBuf<'_>]) -> Result<(), SourceError> + 'a;
+
+/// A span of a run of [`read_mapped`] on its backing: bytes `start..end` of run `run`, at
+/// `offset` of `target`, and the parts of it asked for (ranges of the span).
+struct Mapped {
+    run: usize,
+    start: usize,
+    end: usize,
+    target: usize,
+    offset: u64,
+    parts: Vec<Range<usize>>,
+}
+
+/// The [`read_batch`](BlockSource::read_batch) of a source that maps its bytes onto backing
+/// sources (a container's file, an image's segments): the parts of `runs` translated and handed
+/// to each backing as one batch. `place(pos, max)` says how many bytes from `pos` (at least 1,
+/// at most `max`) lie in one span and where the span is ([`Place`]); `read(target, runs)` reads
+/// the runs of one backing, sorted by offset, cut where spans end and joined where consecutive
+/// spans of a run follow each other on the backing. Zero spans are filled here. Runs that
+/// would overlap on a backing (two spans mapped to the same bytes) are handed on one at a
+/// time. The first error ends the batch.
+pub fn read_mapped(
+    runs: &mut [RunBuf<'_>],
+    place: &mut PlaceFn<'_>,
+    read: &mut BackingFn<'_>,
+) -> Result<(), SourceError> {
+    let mut spans: Vec<Mapped> = Vec::new();
+    for (i, r) in runs.iter_mut().enumerate() {
+        let (Some(first), Some(last)) = (r.parts.first(), r.parts.last()) else { continue };
+        let (mut s, end, mut p) = (first.start, last.end, 0usize);
+        while s < end {
+            let pos = r.offset + s as u64;
+            let (n, at) = place(pos, (end - s) as u64)?;
+            let e = s + n.clamp(1, (end - s) as u64) as usize;
+            let mut mine: Vec<Range<usize>> = Vec::new();
+            while let Some(q) = r.parts.get(p).filter(|q| q.start < e) {
+                if q.start.max(s) < q.end.min(e) {
+                    mine.push(q.start.max(s)..q.end.min(e));
+                }
+                if q.end > e {
+                    break;
+                }
+                p += 1;
+            }
+            match (at, mine.is_empty()) {
+                (_, true) => {}
+                (Place::Zeros, false) => r.buf[s..e].fill(0),
+                (Place::At { target, offset }, false) => match spans.last_mut() {
+                    Some(m)
+                        if m.run == i
+                            && m.target == target
+                            && m.end == s
+                            && m.offset + (m.end - m.start) as u64 == offset =>
+                    {
+                        for q in mine {
+                            let q = q.start - m.start..q.end - m.start;
+                            match m.parts.last_mut() {
+                                Some(l) if l.end == q.start => l.end = q.end,
+                                _ => m.parts.push(q),
+                            }
+                        }
+                        m.end = e;
+                    }
+                    _ => {
+                        let parts = mine.into_iter().map(|q| q.start - s..q.end - s).collect();
+                        spans.push(Mapped { run: i, start: s, end: e, target, offset, parts });
+                    }
+                },
+            }
+            s = e;
+        }
+    }
+    // Each span's bytes, cut out of its run's buffer (the spans of a run are in order).
+    let mut bufs: Vec<Option<&mut [u8]>> = Vec::with_capacity(spans.len());
+    let mut next = spans.iter().peekable();
+    for (i, r) in runs.iter_mut().enumerate() {
+        let (mut rest, mut at): (&mut [u8], usize) = (&mut *r.buf, 0);
+        while let Some(m) = next.next_if(|m| m.run == i) {
+            let (_, tail) = std::mem::take(&mut rest).split_at_mut(m.start - at);
+            let (mine, tail) = tail.split_at_mut(m.end - m.start);
+            bufs.push(Some(mine));
+            (rest, at) = (tail, m.end);
+        }
+    }
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by_key(|&k| (spans[k].target, spans[k].offset));
+    for group in order.chunk_by(|&a, &b| spans[a].target == spans[b].target) {
+        let target = spans[group[0]].target;
+        let mut batch: Vec<RunBuf<'_>> = Vec::with_capacity(group.len());
+        for &k in group {
+            let Some(buf) = bufs[k].take() else { continue };
+            batch.push(RunBuf { offset: spans[k].offset, buf, parts: &spans[k].parts });
+        }
+        if batch.windows(2).all(|w| w[0].range().end() <= w[1].offset) {
+            read(target, &mut batch)?;
+        } else {
+            for one in batch.chunks_mut(1) {
+                read(target, one)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read `runs` (sorted, apart) as one [`read_batch`](BlockSource::read_batch) and call `f` with
+/// each item's bytes, in run order. Every run is held at once, so the caller bounds them. When
+/// the batch fails, each run is read again alone, and `f` gets `None` for the items of a run
+/// that does not read, as [`read_runs`] does. Only a cancel or an error of `f` ends it early.
+pub fn read_batched<T, E: From<SourceError>>(
+    src: &dyn BlockSource,
+    ctx: &ReadContext,
+    runs: Vec<Run<T>>,
+    f: &mut ItemFn<'_, T, E>,
+) -> Result<(), E> {
+    let parts: Vec<Vec<Range<usize>>> = runs.iter().map(pieces).collect();
+    let mut bufs: Vec<Vec<u8>> = runs.iter().map(|r| vec![0u8; r.length as usize]).collect();
+    let whole = {
+        let mut batch: Vec<RunBuf<'_>> = (runs.iter().zip(&mut bufs).zip(&parts))
+            .filter(|(_, p)| !p.is_empty())
+            .map(|((r, buf), parts)| RunBuf { offset: r.offset, buf, parts })
+            .collect();
+        match src.read_batch(&mut batch, ctx) {
+            Ok(()) => true,
+            Err(e) if e.is_cancelled() => return Err(e.into()),
+            Err(_) => false,
+        }
+    };
+    for ((r, mut buf), parts) in runs.into_iter().zip(bufs).zip(&parts) {
+        let read = whole || read_run(src, ctx, r.offset, r.length, parts, &mut buf)?;
+        hand(r, read, &buf, f)?;
+    }
+    Ok(())
+}
+
 /// Read each run in one request and call `f` with each item's bytes, in run order, on this
-/// thread.
+/// thread. Every read carries `ctx`, so one call merges reads of one context only.
 ///
 /// Up to the source's [`queue_depth`](BlockSource::queue_depth) runs are read at once, ahead
 /// of `f`. `runs` is pulled as runs are read, so a lazy iterator can yield the next run while
@@ -253,6 +432,7 @@ thread_local! {
 /// reads in flight then finish and are not used.
 pub fn read_runs<T, E: From<SourceError>>(
     src: &dyn BlockSource,
+    ctx: &ReadContext,
     runs: impl IntoIterator<Item = Run<T>>,
     f: &mut ItemFn<'_, T, E>,
 ) -> Result<(), E> {
@@ -265,12 +445,12 @@ pub fn read_runs<T, E: From<SourceError>>(
     if depth == 1 || !several {
         let mut buf = Vec::new();
         for r in runs {
-            let whole = read_run(src, r.offset, r.length, &pieces(&r), &mut buf)?;
+            let whole = read_run(src, ctx, r.offset, r.length, &pieces(&r), &mut buf)?;
             hand(r, whole, &buf, f)?;
         }
         return Ok(());
     }
-    read_runs_ahead(src, runs, depth, f)
+    read_runs_ahead(src, ctx, runs, depth, f)
 }
 
 /// The parts of run `r` that its items cover, as ranges of the run. They are sorted, do not
@@ -291,11 +471,11 @@ fn pieces<T>(r: &Run<T>) -> Vec<Range<usize>> {
     out
 }
 
-/// Read the `parts` of the `len` bytes at `offset` into `buf`
-/// ([`read_parts`](BlockSource::read_parts)), and return whether they read. The bytes between
-/// the parts are not used.
+/// Read the `parts` of the `len` bytes at `offset` into `buf` (a batch of one run), and return
+/// whether they read. The bytes between the parts are not used.
 fn read_run(
     src: &dyn BlockSource,
+    ctx: &ReadContext,
     offset: u64,
     len: u64,
     parts: &[Range<usize>],
@@ -305,7 +485,7 @@ fn read_run(
     if parts.is_empty() {
         return Ok(true);
     }
-    match src.read_parts(offset, buf, parts) {
+    match read_parts(src, offset, buf, parts, ctx) {
         Ok(()) => Ok(true),
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(false),
@@ -328,6 +508,7 @@ fn hand<T, E>(r: Run<T>, whole: bool, buf: &[u8], f: &mut ItemFn<'_, T, E>) -> R
 /// buffers exist.
 fn read_runs_ahead<T, E: From<SourceError>>(
     src: &dyn BlockSource,
+    ctx: &ReadContext,
     runs: impl Iterator<Item = Run<T>>,
     depth: usize,
     f: &mut ItemFn<'_, T, E>,
@@ -345,7 +526,7 @@ fn read_runs_ahead<T, E: From<SourceError>>(
         job
     });
     let work = |(offset, len, parts, mut buf): (u64, u64, Vec<Range<usize>>, Vec<u8>)| {
-        read_run(src, offset, len, &parts, &mut buf).map(|w| (buf, w))
+        read_run(src, ctx, offset, len, &parts, &mut buf).map(|w| (buf, w))
     };
     crate::ahead::ordered(depth, crate::ahead::HelperReads::Serial, jobs, &work, &mut |got| {
         let (buf, whole) = got?;
@@ -384,7 +565,7 @@ impl Prefetched {
             .map(|r| (r.offset, r.length, r.offset))
             .collect();
         let mut read = Vec::new();
-        read_runs::<_, SourceError>(src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |at, b| {
+        read_runs::<_, SourceError>(src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |at, b| {
             if let Some(b) = b {
                 read.push((at, b.to_vec()));
             }
@@ -421,8 +602,8 @@ mod tests {
             [ByteRange::new(0, 512), ByteRange::new(4096, 512), ByteRange::new(8000, 512), ByteRange::new(100, 0)],
         )
         .unwrap();
-        assert_eq!(p.get(0, 512).unwrap(), &src.read_vec(0, 512).unwrap()[..]);
-        assert_eq!(p.get(4196, 16).unwrap(), &src.read_vec(4196, 16).unwrap()[..], "inside a range read");
+        assert_eq!(p.get(0, 512).unwrap(), &src.read_vec(0, 512, NO_CONTEXT).unwrap()[..]);
+        assert_eq!(p.get(4196, 16).unwrap(), &src.read_vec(4196, 16, NO_CONTEXT).unwrap()[..], "inside a range read");
         assert_eq!(p.get(4500, 200), None, "past a range read");
         assert_eq!(p.get(8000, 192), None, "past the source: not read");
         assert_eq!(p.get(u64::MAX, 2), None);
@@ -470,7 +651,7 @@ mod tests {
             Err(e) if e.is_cancelled()
         ));
         let runs = plan(vec![(0, 512, 0), (512, 512, 1)], BATCH_BYTES, GAP_BYTES);
-        let r = read_runs::<_, Error>(&src, runs, &mut |_, _| Ok(()));
+        let r = read_runs::<_, Error>(&src, NO_CONTEXT, runs, &mut |_, _| Ok(()));
         assert!(matches!(r, Err(e) if e.is_cancelled()));
     }
 
@@ -550,7 +731,7 @@ mod tests {
         let src = CountingSource::new(Arc::new(FaultySource::new(mem, 40 * 512..40 * 512 + 1)));
         let items = vec![(0, 512, 0u8), (1024, 512, 2), (39 * 512, 1024, 39), (60 * 512, 512, 60)];
         let mut got = Vec::new();
-        read_runs::<_, Error>(&*src, plan(items, 32 * 512, 32 * 512), &mut |t, b| {
+        read_runs::<_, Error>(&*src, NO_CONTEXT, plan(items, 32 * 512, 32 * 512), &mut |t, b| {
             got.push((t, b.map(|b| b[0])));
             Ok(())
         })
@@ -564,7 +745,7 @@ mod tests {
     fn read_runs_reads_a_run_of_one_item_too() {
         let src = CountingSource::new(Arc::new(MemSource::new(img(64 * 512))));
         let mut got = Vec::new();
-        read_runs::<_, Error>(&*src, plan(vec![(5 * 512, 512, 5u8)], 1 << 20, 0), &mut |t, b| {
+        read_runs::<_, Error>(&*src, NO_CONTEXT, plan(vec![(5 * 512, 512, 5u8)], 1 << 20, 0), &mut |t, b| {
             got.push((t, b.map(|b| b[0])));
             Ok(())
         })
@@ -581,11 +762,13 @@ mod tests {
         asked: std::sync::Mutex<Vec<Vec<(u64, usize)>>>,
         fail: Option<Range<u64>>,
         depth: usize,
+        /// The runs of each batch it was handed.
+        batches: std::sync::Mutex<Vec<usize>>,
     }
 
     impl BlockSource for Scatter {
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-            self.inner.read_exact_at(offset, buf)
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+            self.inner.read_exact_at(offset, buf, ctx)
         }
         fn size(&self) -> u64 {
             self.inner.size()
@@ -593,15 +776,19 @@ mod tests {
         fn queue_depth(&self) -> Option<std::num::NonZeroUsize> {
             std::num::NonZeroUsize::new(self.depth)
         }
-        fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[Range<usize>]) -> Result<(), SourceError> {
-            let mut items = crate::parts_of(offset, buf, parts);
-            self.asked.lock().unwrap().push(items.iter().map(|(o, b)| (*o, b.len())).collect());
-            if let Some(f) = &self.fail
-                && items.iter().any(|(o, b)| *o < f.end && f.start < *o + b.len() as u64)
-            {
-                return Err(SourceError::cancelled()).filter_cancel(f.start == 0);
+        fn read_batch(&self, runs: &mut [crate::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+            self.batches.lock().unwrap().push(runs.len());
+            for r in runs.iter_mut() {
+                let mut items = crate::parts_of(r.offset, r.buf, r.parts);
+                self.asked.lock().unwrap().push(items.iter().map(|(o, b)| (*o, b.len())).collect());
+                if let Some(f) = &self.fail
+                    && items.iter().any(|(o, b)| *o < f.end && f.start < *o + b.len() as u64)
+                {
+                    return Err(SourceError::cancelled()).filter_cancel(f.start == 0);
+                }
+                items.iter_mut().try_for_each(|(o, b)| self.inner.read_exact_at(*o, b, ctx))?;
             }
-            items.iter_mut().try_for_each(|(o, b)| self.inner.read_exact_at(*o, b))
+            Ok(())
         }
     }
 
@@ -617,7 +804,13 @@ mod tests {
     }
 
     fn scatter(fail: Option<Range<u64>>, depth: usize) -> Scatter {
-        Scatter { inner: MemSource::new(img(256 * 512)), asked: Default::default(), fail, depth }
+        Scatter {
+            inner: MemSource::new(img(256 * 512)),
+            asked: Default::default(),
+            fail,
+            depth,
+            batches: Default::default(),
+        }
     }
 
     #[test]
@@ -633,7 +826,7 @@ mod tests {
                 (40 * 512, 512, 40),
             ];
             let mut got = Vec::new();
-            read_runs::<_, Error>(&src, plan(items, BATCH_BYTES, 4 * 512), &mut |t, b| {
+            read_runs::<_, Error>(&src, NO_CONTEXT, plan(items, BATCH_BYTES, 4 * 512), &mut |t, b| {
                 got.push((t, b.map(|b| (b[0], b.len()))));
                 Ok(())
             })
@@ -664,7 +857,7 @@ mod tests {
             BATCH_BYTES,
             4 * 512,
         );
-        read_runs::<_, Error>(&src, runs, &mut |t, b| {
+        read_runs::<_, Error>(&src, NO_CONTEXT, runs, &mut |t, b| {
             got.push((t, b.is_some()));
             Ok(())
         })
@@ -673,7 +866,9 @@ mod tests {
 
         let src = scatter(Some(0..1), 1);
         let runs = plan(vec![(0, 512, 0u8), (2 * 512, 512, 2)], BATCH_BYTES, 4 * 512);
-        assert!(matches!(read_runs::<_, Error>(&src, runs, &mut |_, _| Ok(())), Err(e) if e.is_cancelled()));
+        assert!(
+            matches!(read_runs::<_, Error>(&src, NO_CONTEXT, runs, &mut |_, _| Ok(())), Err(e) if e.is_cancelled())
+        );
     }
 
     #[test]
@@ -687,27 +882,29 @@ mod tests {
         let cancel = CancelSource::new(offset, token.clone());
         // The first 4 bytes of blocks 0 and 1 of the window (4 and 5 of the source).
         let mut run = [0u8; 516];
-        Arc::new(&cancel).read_parts(0, &mut run, &[0..4, 512..516]).unwrap();
+        crate::batch::read_parts(&cancel, 0, &mut run, &[0..4, 512..516], NO_CONTEXT).unwrap();
         assert_eq!((run[0], run[512]), (4, 5));
         assert_eq!(base.asked.lock().unwrap().last().unwrap(), &vec![(4 * 512, 4), (5 * 512, 4)]);
         assert_eq!(counted.stats().reads, 1);
         // Out of the window: refused before reading.
-        assert!(cancel.read_parts(64 * 512, &mut run[..4], &[0..4]).is_err());
+        assert!(crate::batch::read_parts(&cancel, 64 * 512, &mut run[..4], &[0..4], NO_CONTEXT).is_err());
         token.cancel();
-        assert!(matches!(cancel.read_parts(0, &mut run[..4], &[0..4]), Err(e) if e.is_cancelled()));
+        assert!(
+            matches!(crate::batch::read_parts(&cancel, 0, &mut run[..4], &[0..4], NO_CONTEXT), Err(e) if e.is_cancelled())
+        );
 
         // A held head answers a run that starts in it; past it, the source reads the parts.
         let head = HeadSource::new(base.clone(), Arc::from(vec![9u8; 1024]));
         let asked = base.asked.lock().unwrap().len();
         let mut run = [0u8; 2052];
-        head.read_parts(0, &mut run, &[0..4, 2048..2052]).unwrap();
+        crate::batch::read_parts(&head, 0, &mut run, &[0..4, 2048..2052], NO_CONTEXT).unwrap();
         assert_eq!((run[0], run[2048], base.asked.lock().unwrap().len()), (9, 4, asked));
-        head.read_parts(2048, &mut run[..4], &[0..4]).unwrap();
+        crate::batch::read_parts(&head, 2048, &mut run[..4], &[0..4], NO_CONTEXT).unwrap();
         assert_eq!(base.asked.lock().unwrap().len(), asked + 1);
         // A plain source reads the run whole, gap and all, in one read.
         let mem = CountingSource::new(Arc::new(MemSource::new(img(4096))));
         let mut run = [0u8; 1028];
-        mem.read_parts(0, &mut run, &[0..4, 1024..1028]).unwrap();
+        crate::batch::read_parts(&mem, 0, &mut run, &[0..4, 1024..1028], NO_CONTEXT).unwrap();
         assert_eq!((run[512], run[1024], mem.stats().reads), (1, 2, 1));
     }
 
@@ -727,7 +924,7 @@ mod tests {
     }
 
     impl BlockSource for Slow {
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
             use std::sync::atomic::Ordering::SeqCst;
             let n = self.now.fetch_add(1, SeqCst) + 1;
             self.most.fetch_max(n, SeqCst);
@@ -745,7 +942,7 @@ mod tests {
             if self.fail_at == Some(offset) {
                 return Err(SourceError::cancelled());
             }
-            self.inner.read_exact_at(offset, buf)
+            self.inner.read_exact_at(offset, buf, ctx)
         }
         fn size(&self) -> u64 {
             self.inner.size()
@@ -769,7 +966,7 @@ mod tests {
     fn read_runs_keeps_the_queue_depth_in_flight_and_hands_runs_in_order() {
         let src = slow(4, None);
         let mut got = Vec::new();
-        read_runs::<_, Error>(&src, singles(32, 8), &mut |t, b| {
+        read_runs::<_, Error>(&src, NO_CONTEXT, singles(32, 8), &mut |t, b| {
             got.push((t, b.map(|b| b[0])));
             Ok(())
         })
@@ -782,7 +979,7 @@ mod tests {
     fn read_runs_ahead_stops_at_a_cancel_and_at_an_error_of_f() {
         let src = slow(4, Some(10 * 512));
         let mut got = Vec::new();
-        let r = read_runs::<_, Error>(&src, singles(32, 1), &mut |t, _| {
+        let r = read_runs::<_, Error>(&src, NO_CONTEXT, singles(32, 1), &mut |t, _| {
             got.push(t);
             Ok(())
         });
@@ -790,9 +987,45 @@ mod tests {
         assert_eq!(got, (0..10).collect::<Vec<_>>());
 
         let src = slow(4, None);
-        let r = read_runs::<_, Error>(&src, singles(32, 1), &mut |t, _| {
+        let r = read_runs::<_, Error>(&src, NO_CONTEXT, singles(32, 1), &mut |t, _| {
             if t == 3 { Err(Error::invalid_argument("stop")) } else { Ok(()) }
         });
         assert!(matches!(r, Err(e) if e.kind() == crate::ErrorKind::InvalidArgument));
+    }
+
+    #[test]
+    fn read_batched_hands_its_runs_as_one_batch_and_reads_them_alone_when_it_fails() {
+        let items = || vec![(0, 512, 0u8), (40 * 512, 512, 40), (80 * 512, 512, 80)];
+        let read = |src: &Scatter| {
+            let mut got = Vec::new();
+            let r = read_batched::<_, Error>(src, NO_CONTEXT, plan(items(), BATCH_BYTES, 0), &mut |t, b| {
+                got.push((t, b.map(|b| b[0])));
+                Ok(())
+            });
+            (r, got, std::mem::take(&mut *src.batches.lock().unwrap()))
+        };
+        let (r, got, batches) = read(&scatter(None, 4));
+        r.unwrap();
+        assert_eq!((got, batches), (vec![(0, Some(0)), (40, Some(40)), (80, Some(80))], vec![3]));
+        // A damaged run fails the batch; read again alone, only its items go without bytes.
+        let (r, got, batches) = read(&scatter(Some(40 * 512..40 * 512 + 1), 4));
+        r.unwrap();
+        assert_eq!((got, batches), (vec![(0, Some(0)), (40, None), (80, Some(80))], vec![3, 1, 1, 1]));
+        // A cancel ends it.
+        let (r, got, _) = read(&scatter(Some(0..1), 4));
+        assert!(matches!(r, Err(e) if e.is_cancelled()) && got.is_empty());
+    }
+
+    #[test]
+    fn a_batch_s_runs_are_read_at_the_queue_depth_by_default() {
+        let src = slow(4, None);
+        let mut bufs: Vec<Vec<u8>> = (0..16).map(|_| vec![0u8; 512]).collect();
+        let whole = [Range { start: 0, end: 512 }];
+        let mut runs: Vec<crate::RunBuf<'_>> = (bufs.iter_mut().enumerate())
+            .map(|(i, buf)| crate::RunBuf { offset: i as u64 * 8 * 512, buf, parts: &whole })
+            .collect();
+        src.read_batch(&mut runs, NO_CONTEXT).unwrap();
+        assert!(bufs.iter().enumerate().all(|(i, b)| b[0] == (i * 8) as u8));
+        assert_eq!(src.most.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 }

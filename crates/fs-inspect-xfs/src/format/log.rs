@@ -35,8 +35,10 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::bytes::{be_u16_at, be_u32_at, be_u64_at, u8_at, u16_at, u64_at};
 use fs_inspect_core::checksum::{Verdict, crc32c_raw};
 use fs_inspect_core::logring::LogRing;
+use fs_inspect_core::settled::is_lasting;
 use fs_inspect_core::{Error, Finding, FindingKind, Integrity, Outcome, Role, Site, StructureKind};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::BATCH_BYTES;
 use std::collections::HashMap;
 
@@ -124,7 +126,7 @@ impl<'a> Log<'a> {
         let mut left = count;
         while left > 0 {
             let run = left.min(self.n - pos).min(BATCH_BYTES / BB);
-            let buf = self.src.read_vec(self.start + pos * BB, (run * BB) as usize)?;
+            let buf = self.src.read_vec(self.start + pos * BB, (run * BB) as usize, NO_CONTEXT)?;
             out.extend_from_slice(&buf);
             left -= run;
             pos = (pos + run) % self.n;
@@ -397,18 +399,21 @@ impl LogArea {
             .ok_or(LogState::Missing)
     }
 
-    /// What the log says about the on-disk metadata.
-    pub fn inspect(&self) -> LogState {
+    /// What the log says about the on-disk metadata. `Err`: a read failed for a reason not about
+    /// the log (not [lasting](fs_inspect_core::settled::is_lasting): the source, a cancel).
+    pub fn inspect(&self) -> fs_inspect_core::Result<LogState> {
         let log = match Log::new(&self.src, self.offset, self.bytes) {
             Ok(l) => l,
-            Err(e) => return LogState::Dirty { head_lsn: None, why: e.to_string() },
+            Err(e) if is_lasting(&e) => return Ok(LogState::Dirty { head_lsn: None, why: e.to_string() }),
+            Err(e) => return Err(e),
         };
         if log.n < 2 * MAX_RECORD_BBS {
-            return LogState::Dirty { head_lsn: None, why: "log too small".into() };
+            return Ok(LogState::Dirty { head_lsn: None, why: "log too small".into() });
         }
         match check(&log) {
-            Ok((head_lsn, how)) => LogState::Clean { head_lsn, how },
-            Err((head_lsn, why)) => LogState::Dirty { head_lsn, why },
+            Ok((head_lsn, how)) => Ok(LogState::Clean { head_lsn, how }),
+            Err(NotClean::Dirty(head_lsn, why)) => Ok(LogState::Dirty { head_lsn, why }),
+            Err(NotClean::Failed(e)) => Err(e),
         }
     }
 
@@ -453,8 +458,8 @@ impl LogArea {
     }
 }
 
-/// What [`LogArea::walk`] calls with each record: its LSN, its first block in the log (what
-/// [`LogArea::record_at`] reads it again by), data and operation count.
+/// What [`LogArea::walk`] calls with each record: its LSN, its first block in the log, data and
+/// operation count.
 pub(crate) type RecordFn<'a> = dyn FnMut(u64, u64, &[u8], u32) -> fs_inspect_core::Result<()> + 'a;
 
 impl LogArea {
@@ -560,7 +565,7 @@ pub fn is_log_device(head: &[u8]) -> bool {
 /// among its first blocks, after at most the end of a record split at the end of the log.
 pub fn device_uuid(src: &DynSource) -> Option<[u8; 16]> {
     let n = (MAX_RECORD_BBS + 1).min(src.size() / BB);
-    let buf = src.read_vec(0, (n * BB) as usize).ok()?;
+    let buf = src.read_vec(0, (n * BB) as usize, NO_CONTEXT).ok()?;
     buf.as_chunks::<{ BB as usize }>()
         .0
         .iter()
@@ -569,7 +574,20 @@ pub fn device_uuid(src: &DynSource) -> Option<[u8; 16]> {
         .and_then(|(_, bb)| bb.get(304..320)?.try_into().ok())
 }
 
-type Check = Result<(u64, &'static str), (Option<u64>, String)>;
+type Check = Result<(u64, &'static str), NotClean>;
+
+/// Why [`check`] does not find the log clean.
+enum NotClean {
+    /// What the log holds (its head LSN, when found) may change the on-disk metadata.
+    Dirty(Option<u64>, String),
+    /// A read failed for a reason not about the log (the source, a cancel).
+    Failed(Error),
+}
+
+/// A failed read of the log: damage makes it dirty, any other error is [`NotClean::Failed`].
+fn unread(head_lsn: Option<u64>) -> impl Fn(Error) -> NotClean {
+    move |e| if is_lasting(&e) { NotClean::Dirty(head_lsn, e.to_string()) } else { NotClean::Failed(e) }
+}
 
 /// The head block and the last record: the nearest header before the head.
 fn last_record(log: &Log<'_>) -> fs_inspect_core::Result<(u64, Rec)> {
@@ -590,14 +608,14 @@ fn last_record(log: &Log<'_>) -> fs_inspect_core::Result<(u64, Rec)> {
 
 fn check(log: &Log<'_>) -> Check {
     let n = log.n;
-    let (head, last) = last_record(log).map_err(|e| (None, e.to_string()))?;
+    let (head, last) = last_record(log).map_err(unread(None))?;
     let head_lsn = Some(last.lsn);
-    let dirty = |why: String| (head_lsn, why);
+    let dirty = |why: String| NotClean::Dirty(head_lsn, why);
     if (last.blk + last.bbs()) % n != head % n {
         return Err(dirty("the last record does not end at the head (torn write)".into()));
     }
     let mut ops = Ops::default();
-    let data = log.record_data(&last).map_err(|e| dirty(e.to_string()))?;
+    let data = log.record_data(&last).map_err(unread(head_lsn))?;
     if matches!(Ops::default().record(&last, &data), Ok(RecKind::Unmount)) {
         return Ok((last.lsn, "unmount record"));
     }
@@ -611,12 +629,12 @@ fn check(log: &Log<'_>) -> Check {
     let mut walked = 0u64;
     // A record is at least a basic block: once around the log at most.
     loop {
-        let hdr = log.read(pos, 1).map_err(|e| dirty(e.to_string()))?;
+        let hdr = log.read(pos, 1).map_err(unread(head_lsn))?;
         let r = parse_header(&hdr, pos, n).ok_or_else(|| dirty(format!("no record at log block {pos}")))?;
         if r.lsn < last.tail_lsn || r.lsn > last.lsn || r.lsn <= prev_lsn {
             return Err(dirty(format!("record LSN {:#x} out of order", r.lsn)));
         }
-        let data = log.record_data(&r).map_err(|e| dirty(e.to_string()))?;
+        let data = log.record_data(&r).map_err(unread(head_lsn))?;
         match ops.record(&r, &data).map_err(|e| dirty(format!("a log record cannot be parsed ({e})")))? {
             RecKind::Changes(what) => return Err(dirty(what)),
             RecKind::Unmount | RecKind::SbOnly => {}
@@ -909,11 +927,13 @@ mod tests {
         // Written (cycle 1) but no record header before the head.
         let src = log_of(10_000, |_| 1);
         let area = LogArea { src: src.clone(), offset: 0, bytes: src.size(), external: false };
-        assert!(matches!(area.inspect(), LogState::Dirty { head_lsn: None, why } if why.contains("no record header")));
+        assert!(
+            matches!(area.inspect().unwrap(), LogState::Dirty { head_lsn: None, why } if why.contains("no record header"))
+        );
         assert!(area.walk(&mut |_, _, _, _| Ok(())).is_err());
         // Too small to hold two records.
         let small = LogArea { src: src.clone(), offset: 0, bytes: 100 * BB, external: false };
-        assert!(matches!(small.inspect(), LogState::Dirty { why, .. } if why == "log too small"));
+        assert!(matches!(small.inspect().unwrap(), LogState::Dirty { why, .. } if why == "log too small"));
         assert!(small.walk(&mut |_, _, _, _| Ok(())).unwrap_err().message().contains("too small"));
         assert!(small.verify(&Integrity::default()).is_ok());
         // Its head cannot be found: not covered, nothing fails.
@@ -937,7 +957,7 @@ mod tests {
     #[test]
     fn a_log_is_walked_from_its_tail_and_its_damage_found() {
         let area = synthetic(|_| {});
-        assert_eq!(area.inspect(), LogState::Clean { head_lsn: lsn(1, 2), how: "covered (superblock only)" });
+        assert_eq!(area.inspect().unwrap(), LogState::Clean { head_lsn: lsn(1, 2), how: "covered (superblock only)" });
         let mut seen = Vec::new();
         let last = area
             .walk(&mut |l, blk, data, ops| {
@@ -951,7 +971,7 @@ mod tests {
         assert!(area.verify(&Integrity::default()).is_ok());
         // What the walk's callback fails with stops it.
         assert!(area.walk(&mut |_, _, _, _| Err(Error::corrupt("stop"))).unwrap_err().message().contains("stop"));
-        let dirty = |a: &LogArea| match a.inspect() {
+        let dirty = |a: &LogArea| match a.inspect().unwrap() {
             LogState::Dirty { why, .. } => why,
             s => panic!("{s:?}"),
         };
@@ -983,6 +1003,6 @@ mod tests {
         let mut img = crate::synth::World::new(crate::synth::Geo::new(false)).render();
         img[48..56].copy_from_slice(&(1u64 << 40).to_be_bytes());
         let fs = crate::XfsFs::open(Arc::new(MemSource::new(img)), &fs_inspect_core::DriverContext::default()).unwrap();
-        assert!(matches!(fs.log_state(), LogState::Dirty { head_lsn: None, why } if why.contains("outside")));
+        assert!(matches!(fs.log_state().unwrap(), LogState::Dirty { head_lsn: None, why } if why.contains("outside")));
     }
 }

@@ -14,7 +14,9 @@ use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::{be_u32_at, be_u64_at};
 use fs_inspect_core::memo::Lru;
 use fs_inspect_core::{DiagCode, Diagnostic, Error, Finding, FindingKind, Integrity, Outcome, Result, Site};
-use fs_inspect_io::{BlockSource, ByteRange, DynSource, OffsetSource};
+use fs_inspect_io::batch::{Place, read_mapped};
+use fs_inspect_io::{BlockSource, ByteRange, DynSource, OffsetSource, RunBuf, check_range, parts_of};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use fs_inspect_io::{SourceError, SourceErrorKind};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -44,13 +46,13 @@ pub(crate) fn footer(file: &dyn BlockSource) -> Result<Option<Footer>> {
     }
     let holds = |f: &[u8; 512]| &f[0..8] == b"conectix" && be_u32_at(f, 64).is_ok_and(|c| c == checksum(f, 64));
     let mut end = [0u8; 512];
-    file.read_exact_at(file.size() - SECTOR, &mut end)?;
+    file.read_exact_at(file.size() - SECTOR, &mut end, NO_CONTEXT)?;
     if holds(&end) {
         return Ok(Some(Footer { footer: end, warnings: Vec::new() }));
     }
     if file.size() >= 2 * SECTOR {
         let mut copy = [0u8; 512];
-        file.read_exact_at(0, &mut copy)?;
+        file.read_exact_at(0, &mut copy, NO_CONTEXT)?;
         if holds(&copy) && matches!(be_u32_at(&copy, 60), Ok(3 | 4)) {
             let why = if &end[0..8] == b"conectix" { "checksum mismatch" } else { "no signature" };
             let w = Diagnostic::warning(
@@ -107,7 +109,7 @@ impl Dynamic {
             return Err(corrupt(format!("VHD dynamic header offset {header_at}")));
         }
         let mut h = [0u8; 1024];
-        file.read_exact_at(header_at, &mut h)?;
+        file.read_exact_at(header_at, &mut h, NO_CONTEXT)?;
         if &h[0..8] != b"cxsparse" {
             return Err(corrupt("VHD dynamic header signature"));
         }
@@ -128,18 +130,18 @@ impl Dynamic {
             return Err(corrupt(format!("VHD BAT at {table_at} is past the end of the file")));
         }
         let mut raw = vec![0u8; bat_bytes as usize];
-        file.read_exact_at(table_at, &mut raw)?;
+        file.read_exact_at(table_at, &mut raw, NO_CONTEXT)?;
         let bat = raw.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c)).collect();
         let bitmap_bytes = (block_size / SECTOR).div_ceil(8).div_ceil(SECTOR) * SECTOR;
         Ok(Dynamic { file, size, block_size, bitmap_bytes, bat, bitmaps: Mutex::new(Lru::new(BITMAP_CACHE_BYTES)) })
     }
 
-    /// Fill `buf` from block `k` starting `within` bytes into it.
-    fn read_block(&self, k: u64, within: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    /// Where the `n` bytes from `within` of block `k` are: zeros when the block is not
+    /// allocated, else in the file (`DataMissing` when the file ends before the block).
+    fn place(&self, k: u64, within: u64, n: u64) -> Result<Place, SourceError> {
         let entry = self.bat[k as usize];
         if entry == u32::MAX {
-            buf.fill(0);
-            return Ok(());
+            return Ok(Place::Zeros);
         }
         let block_at = entry as u64 * SECTOR;
         let data_at = block_at + self.bitmap_bytes;
@@ -148,12 +150,21 @@ impl Dynamic {
             let why = format!("VHD block {k} at {block_at} is past the end of the file ({} bytes)", self.file.size());
             return Err(SourceError::new(
                 SourceErrorKind::DataMissing,
-                format!("{} bytes at offset {} are missing: {why}", buf.len(), data_at + within),
+                format!("{n} bytes at offset {} are missing: {why}", data_at + within),
             ));
         }
-        self.file.read_exact_at(data_at + within, buf)?;
+        Ok(Place::At { target: 0, offset: data_at + within })
+    }
+
+    /// The sectors of `buf` (the bytes from `within` of block `k`, read from the file) that the
+    /// block's sector bitmap says were never written, zeroed.
+    fn mask(&self, k: u64, within: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        let entry = self.bat[k as usize];
+        if entry == u32::MAX || buf.is_empty() {
+            return Ok(());
+        }
         // Sector bitmap, most significant bit first: a clear bit is a sector never written.
-        let Some(bits) = self.bitmap(k, block_at)? else { return Ok(()) };
+        let Some(bits) = self.bitmap(k, entry as u64 * SECTOR)? else { return Ok(()) };
         let (first, last) = (within / SECTOR, (within + buf.len() as u64 - 1) / SECTOR);
         for s in first..=last {
             if bits[(s / 8) as usize] & (0x80 >> (s % 8)) == 0 {
@@ -165,6 +176,25 @@ impl Dynamic {
         Ok(())
     }
 
+    /// `buf` (the bytes at `offset`) cut at block boundaries, each piece with its block and
+    /// where in it it starts.
+    fn blocks<'b>(&self, offset: u64, buf: &'b mut [u8]) -> impl Iterator<Item = (u64, u64, &'b mut [u8])> {
+        let bs = self.block_size;
+        let mut rest = buf;
+        let mut pos = offset;
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let (k, within) = (pos / bs, pos % bs);
+            let n = ((bs - within) as usize).min(rest.len());
+            let (mine, tail) = std::mem::take(&mut rest).split_at_mut(n);
+            rest = tail;
+            pos += n as u64;
+            Some((k, within, mine))
+        })
+    }
+
     /// The sector bitmap of block `k` (at `block_at`), `None` when every sector is present.
     fn bitmap(&self, k: u64, block_at: u64) -> Result<Option<Arc<[u8]>>, SourceError> {
         let cache = || self.bitmaps.lock().unwrap_or_else(PoisonError::into_inner);
@@ -172,7 +202,7 @@ impl Dynamic {
             return Ok(b);
         }
         let mut bits = vec![0u8; (self.block_size / SECTOR).div_ceil(8) as usize];
-        self.file.read_exact_at(block_at, &mut bits)?;
+        self.file.read_exact_at(block_at, &mut bits, NO_CONTEXT)?;
         let b: Option<Arc<[u8]>> = if bits.iter().all(|&x| x == 0xFF) { None } else { Some(bits.into()) };
         cache().insert(k, b.clone(), self.bitmap_bytes as usize);
         Ok(b)
@@ -180,17 +210,42 @@ impl Dynamic {
 }
 
 impl BlockSource for Dynamic {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         if offset.checked_add(buf.len() as u64).is_none_or(|end| end > self.size) {
             return Err(SourceError::out_of_range(offset, buf.len(), self.size));
         }
-        let mut done = 0usize;
-        while done < buf.len() {
-            let pos = offset + done as u64;
-            let (k, within) = (pos / self.block_size, pos % self.block_size);
-            let n = ((self.block_size - within) as usize).min(buf.len() - done);
-            self.read_block(k, within, &mut buf[done..done + n])?;
-            done += n;
+        for (k, within, piece) in self.blocks(offset, buf) {
+            match self.place(k, within, piece.len() as u64)? {
+                Place::Zeros => piece.fill(0),
+                Place::At { offset, .. } => {
+                    self.file.read_exact_at(offset, piece, ctx)?;
+                    self.mask(k, within, piece)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The batch translated to the file and handed to it as one batch, then the sectors
+    /// never written zeroed.
+    fn read_batch(&self, runs: &mut [RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+        for r in runs.iter() {
+            check_range(r.offset, r.buf.len(), self.size)?;
+        }
+        read_mapped(
+            runs,
+            &mut |pos, max| {
+                let (k, within) = (pos / self.block_size, pos % self.block_size);
+                let n = (self.block_size - within).min(max);
+                Ok((n, self.place(k, within, n)?))
+            },
+            &mut |_, runs| self.file.read_batch(runs, ctx),
+        )?;
+        for r in runs.iter_mut() {
+            for (offset, part) in parts_of(r.offset, r.buf, r.parts) {
+                for (k, within, piece) in self.blocks(offset, part) {
+                    self.mask(k, within, piece)?;
+                }
+            }
         }
         Ok(())
     }
@@ -239,8 +294,8 @@ pub(crate) fn verify(file: &dyn BlockSource, integrity: &Integrity) -> Result<()
         }
     };
     let end_at = file.size() - SECTOR;
-    let end = file.read_vec(end_at, SECTOR as usize)?;
-    let head = file.read_vec(0, SECTOR as usize)?;
+    let end = file.read_vec(end_at, SECTOR as usize, NO_CONTEXT)?;
+    let head = file.read_vec(0, SECTOR as usize, NO_CONTEXT)?;
     let mut found = vec![(end_at, damage(&end))];
     // The footer in use tells whether the disk keeps a copy.
     let used = if found[0].1.is_none() { &end } else { &head };
@@ -252,7 +307,7 @@ pub(crate) fn verify(file: &dyn BlockSource, integrity: &Integrity) -> Result<()
     if dynamic && damage(used).is_none() {
         let at = be_u64_at(used, 16)?;
         let site = Site::new(StructureKind::VhdDynamicHeader).at(at);
-        match file.read_vec(at, 1024) {
+        match file.read_vec(at, 1024, NO_CONTEXT) {
             Ok(h) => {
                 let why = if &h[0..8] != b"cxsparse" {
                     Some((FindingKind::Unreadable, "no signature"))

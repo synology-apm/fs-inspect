@@ -10,6 +10,7 @@ use fs_inspect_core::{
     ByteRange, Confidence, Driver, DriverContext, Error, Filesystem, FsInfo, FsKind, RangeCursor, Result, Sniff,
 };
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use std::sync::Arc;
 
 pub(crate) static DRIVER: Driver = Driver { name: "swap", kinds: &[FsKind::LinuxSwap], probe, open, validates: false };
@@ -23,7 +24,7 @@ fn probe(s: &Sniff<'_>) -> Option<(FsKind, Confidence)> {
 
 fn open(src: DynSource, _ctx: &DriverContext) -> Result<Arc<dyn Filesystem>> {
     let n = (64 << 10).min(src.size()) as usize;
-    let head = src.read_vec(0, n)?;
+    let head = src.read_vec(0, n, NO_CONTEXT)?;
     let (page, kind) = signature(&head).ok_or_else(|| Error::format("no swap signature"))?;
     let v0 = &head[page - 10..page] == b"SWAP-SPACE";
     let page = page as u64;

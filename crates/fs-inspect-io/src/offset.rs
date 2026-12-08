@@ -1,5 +1,6 @@
 //! [`OffsetSource`]: a window of another source (a partition).
 
+use crate::ReadContext;
 use crate::SourceError;
 use crate::{BlockSource, ByteRange, Error, check_range};
 
@@ -29,9 +30,9 @@ impl<S: BlockSource> OffsetSource<S> {
 }
 
 impl<S: BlockSource> BlockSource for OffsetSource<S> {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         check_range(offset, buf.len(), self.len)?;
-        self.inner.read_exact_at(self.offset + offset, buf)
+        self.inner.read_exact_at(self.offset + offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.len
@@ -56,9 +57,14 @@ impl<S: BlockSource> BlockSource for OffsetSource<S> {
         };
         Ok(Some(hint.into_iter().map(|h| ByteRange::new(h.offset - lo, h.length)).collect()))
     }
-    fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[std::ops::Range<usize>]) -> Result<(), SourceError> {
-        check_range(offset, buf.len(), self.len)?;
-        self.inner.read_parts(offset + self.offset, buf, parts)
+    fn read_batch(&self, runs: &mut [crate::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+        for r in runs.iter() {
+            check_range(r.offset, r.buf.len(), self.len)?;
+        }
+        let mut shifted: Vec<crate::RunBuf<'_>> = (runs.iter_mut())
+            .map(|r| crate::RunBuf { offset: r.offset + self.offset, buf: &mut *r.buf, parts: r.parts })
+            .collect();
+        self.inner.read_batch(&mut shifted, ctx)
     }
 }
 
@@ -73,15 +79,16 @@ impl<S> std::fmt::Debug for OffsetSource<S> {
 mod tests {
     use super::*;
     use crate::MemSource;
+    use crate::NO_CONTEXT;
 
     #[test]
     fn window() {
         let src = OffsetSource::new(MemSource::new((0u8..100).collect()), 10, 20).unwrap();
         assert_eq!(src.size(), 20);
         let mut b = [0u8; 3];
-        src.read_exact_at(0, &mut b).unwrap();
+        src.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b, [10, 11, 12]);
-        assert!(src.read_exact_at(18, &mut b).is_err());
+        assert!(src.read_exact_at(18, &mut b, NO_CONTEXT).is_err());
     }
 
     #[test]
@@ -89,8 +96,8 @@ mod tests {
         #[derive(Debug)]
         struct Sectors(MemSource);
         impl BlockSource for Sectors {
-            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-                self.0.read_exact_at(offset, buf)
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+                self.0.read_exact_at(offset, buf, ctx)
             }
             fn size(&self) -> u64 {
                 self.0.size()
@@ -112,7 +119,7 @@ mod tests {
         #[derive(Debug, Default)]
         struct Sparse(std::sync::Mutex<Vec<ByteRange>>);
         impl BlockSource for Sparse {
-            fn read_exact_at(&self, _: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+            fn read_exact_at(&self, _: u64, buf: &mut [u8], _: &ReadContext) -> Result<(), SourceError> {
                 buf.fill(0);
                 Ok(())
             }

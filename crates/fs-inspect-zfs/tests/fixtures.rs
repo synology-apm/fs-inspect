@@ -13,6 +13,7 @@ use fs_inspect_core::{
 };
 use fs_inspect_io::DynSource;
 use fs_inspect_io::SourceError;
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use fs_inspect_testkit::SparseSource;
 use fs_inspect_zfs::PoolStatus;
 use fs_inspect_zfs::VDEV_DATA_OFFSET;
@@ -73,7 +74,7 @@ fn open(src: &DynSource) -> (Arc<ZfsFs>, DriverContext) {
 }
 
 fn open_with(src: &DynSource, ctx: DriverContext) -> (Arc<ZfsFs>, DriverContext) {
-    let head = src.read_vec(0, 1 << 17).unwrap();
+    let head = src.read_vec(0, 1 << 17, NO_CONTEXT).unwrap();
     let p = fs_inspect_zfs::probe(&Sniff { head: &head, volume_size: src.size() });
     assert_eq!(p, Some((FsKind::Zfs, Confidence::High)));
     let fs = Arc::new(ZfsFs::open(src.clone(), &ctx).unwrap());
@@ -169,7 +170,7 @@ fn check(fixture: &str) -> Arc<ZfsFs> {
             let obj = field(w, "obj");
             let (d, z) = set.file(fs.reader(), obj).unwrap().unwrap();
             assert_eq!(z.size, field(w, "size"), "{} {}", w[1], w[2]);
-            let blocks = fs.file_blocks(&d).unwrap();
+            let blocks = fs.file_blocks(&d, NO_CONTEXT).unwrap();
             let got: Vec<String> = blocks
                 .iter()
                 .filter(|(_, bp)| !bp.is_hole() && !bp.embedded)
@@ -202,7 +203,7 @@ fn check(fixture: &str) -> Arc<ZfsFs> {
 #[test]
 fn basic() {
     let fs = check("basic");
-    assert!(fs.consistency().is_clean());
+    assert!(fs.consistency().unwrap().is_clean());
 }
 
 #[test]
@@ -256,7 +257,7 @@ fn intent_log() {
     let n = expected("zil").iter().find(|w| w[0] == "intent_log_writes").map(|w| w[1].parse::<u64>().unwrap());
     assert!(n.unwrap() > 0);
     assert!(!fs.intent_log_ranges().is_empty());
-    assert!(matches!(fs.consistency(), Consistency::Inconsistent { allocation_covered: true, .. }));
+    assert!(matches!(fs.consistency().unwrap(), Consistency::Inconsistent { allocation_covered: true, .. }));
     // The log blocks are allocated (no committed space map records them yet).
     let used = allocated(&fs);
     assert_eq!(intersect(&used, fs.intent_log_ranges()), fs.intent_log_ranges());
@@ -296,7 +297,7 @@ fn directories_list_entries_and_child_datasets() {
     assert_eq!((roots[0].kind, roots[0].parent), (RootKind::Main, None));
     let child = roots.iter().find(|r| r.name.ends_with("/child")).unwrap();
     assert_eq!((child.kind, child.parent), (RootKind::Dataset, Some(roots[0].root)));
-    let e = ns.lookup(roots[0].node, &"child".into()).unwrap().unwrap();
+    let (e, _) = ns.lookup(roots[0].node, &"child".into()).unwrap().unwrap();
     assert_eq!(e.node, child.node);
     let paths = ns::path_roots(&*ns).unwrap();
     assert_eq!(paths.len(), 1, "{paths:?}");
@@ -332,10 +333,10 @@ fn files_read_through_the_namespace() {
         let r = ns.clone().open(st.node, StreamId::MAIN).unwrap();
         assert_eq!(r.len(), st.size);
         let mut data = vec![0u8; st.size as usize];
-        r.read_exact_at(0, &mut data).unwrap();
+        r.read_exact_at(0, &mut data, NO_CONTEXT).unwrap();
         let hex: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, w[4], "{at}");
-        let segs = r.segments().unwrap();
+        let segs = r.segments(NO_CONTEXT).unwrap();
         assert_eq!(segs.iter().map(|s| s.length).sum::<u64>(), st.size, "{at}");
     }
 }
@@ -572,8 +573,8 @@ impl fs_inspect_io::BlockSource for Damaged {
     fn size(&self) -> u64 {
         self.src.size()
     }
-    fn read_exact_at(&self, off: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-        self.src.read_exact_at(off, buf)?;
+    fn read_exact_at(&self, off: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+        self.src.read_exact_at(off, buf, ctx)?;
         for (i, b) in buf.iter_mut().enumerate() {
             if self.bad.contains(&(off + i as u64)) {
                 *b = 0x5a;

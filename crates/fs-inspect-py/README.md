@@ -78,21 +78,25 @@ read them, a map's ranges too). A device is a disk's index or a `DeviceRef`
 
 ### Catalog
 
-`DiskSet.catalog()` lists the volumes in the order a guest shows them (`Catalog.volumes`),
-each in its group: a disk or a container (LVM, md, LDM, ZFS; `Catalog.groups`,
-`CatalogVolume.group`).
+`DiskSet.catalog()` lists the volumes by place, the disks' then the containers'
+(`Catalog.volumes`), each in its group: a disk or a container (LVM, md, LDM, ZFS;
+`Catalog.groups`, `CatalogVolume.group`). It reads no guest system's configuration.
 
-- `name` (`Local Disk (C:)`, `fedora (/)`) is the name the guest shows, unique in the
-  catalog. It may change with what can be read.
+- `name` (`fedora`, `root`, `Partition 3`) comes from the volume's label, logical volume or
+  partition, unique in the catalog. It may change with what can be read.
 - `id` is the volume's identity, the same whatever can be read (`part-<guid>`, `lv-<uuid>`;
   an APFS volume's is its container's with `-vol-{index}`). `DiskSet.browse(id)` opens the
-  volume it names (a `CatalogRoot`: its `fs`, outliving the set, and the `node` it shows);
+  volume it names (a `CatalogRoot`: its `fs`, outliving the set, the `node` it shows, and its
+  `fs_kind`);
   `DiskSet.find_volume` takes it too.
-- Also: the file system the probe recognized, its `size`, the disks it lives on, the guest's
-  `mount`, and its `state`: `CatalogState.Readable` (`readability`) or
-  `CatalogState.Unreadable` (`why`).
-- `Catalog.disks` says why a disk's partitions cannot be read; `Catalog.problems`, what of
-  the guest systems could not be read.
+- Also: the file system the probe recognized, its `size`, the disks it lives on, and its
+  `state`: `CatalogState.Readable` (`readability`) or `CatalogState.Unreadable` (`why`).
+- `Catalog.disks` says why a disk's partitions cannot be read.
+
+`DiskSet.mounts()` says where the guest systems mount the catalog volumes, reading their
+configuration (a Windows SYSTEM hive, an fstab) once per set: `CatalogMounts.mounts`, each a
+`CatalogMount` (the `volume` id, `at`, `by`), and `CatalogMounts.problems`, what of the guest
+systems could not be read (`MountsProblem.GuestUnknown`, `.GuestUnread`).
 
 A source that fails raises; calling again reads again.
 
@@ -114,13 +118,15 @@ is) gives a `Volume`: `info`, `state()`, `map()`, `verify()`, `file_ranges(patte
 
 `Fs` (from `Volume.browse()`) has:
 
-- `visible_roots()`, `resolve(root, path)`, `lookup(dir, name)` (the `DirEntry`, or `None`),
-  `stat`, `usage()`;
+- `visible_roots()`, `resolve(root, path)` (a `DirEntry`), `lookup(dir, name, options)` (the
+  `Listed` entry a listing with `options` gives, or `None`), `stat`, `usage()`;
 - `info(node, want)`: the stat and the facets `Want` asks for (link, names, security,
   streams, xattrs), each the value or the error it failed with;
 - `dir(node, DirOptions(...))`: a `DirCursor`; iterate it, or `read(n)`, `collect()`,
-  `seek`, `find(id)`;
-- `open(node, stream)`: a `File`.
+  `seek`, `find(id)`. A listing reads names only by default: `DirOptions(entry_stat=True)`
+  adds each entry's `EntryStat` (as `DirOptions` says where it comes from), `want` its
+  `NodeInfo` facets (`Want.STAT`: the exact stat, one record an entry);
+- `open(node, stream)`: a `File`, whose reads carry no read context.
 
 ### Files
 
@@ -130,6 +136,13 @@ as on any binary stream.
 - `read_at(offset, buf)` reads into any writable buffer without moving the position. It
   returns fewer bytes only at the end (a call named `read_into`, as `BlockSource.read_into`,
   always fills `buf`).
+- `read_ranges(reads)` fills each `(offset, buf)` of `reads` (apart, within the stream),
+  planned together: their data reaches the source as one `read_batch` (a large call as a few
+  batches).
+- `with_read_context(obj)`: another handle of the same opened file, reading nothing to make,
+  whose reads of the file's bytes hand `obj` to the source
+  ([Your own bytes](#your-own-bytes)). The handles share what the file's reads decoded; each
+  has its own position and is closed on its own.
 - `extents()`, `available(range)`.
 - `queue_depth`: reads of the stream worth having in flight at once (its volume's queue
   depth), as `copy_range` has; a reader you write can keep that many ranges in flight.
@@ -156,7 +169,8 @@ entry.
 ### Trees and export
 
 `Fs.walker(dir, WalkOptions(...))` iterates a tree, a bounded batch ahead of you. A
-`WalkEntry` has the depth, path, entry, info, and why a directory could not be listed.
+`WalkEntry` has the depth, the path, the entry as its directory's listing with the walk's
+`want` and `entry_stat` gives it (`listed`), and why a directory could not be listed.
 `skip(node)` leaves a directory out; `close()` stops the walk.
 
 `Fs.export(entries, sink)` writes entries and what is below them to a `DirSink`, `TarSink` or
@@ -178,11 +192,13 @@ it holds is written. What each facet writes on each host:
 
 `Fs.read_ahead()` gives a `ReadAhead`. From the second file of a directory opened, it reads
 the directory's small files together in volume order and keeps them until opened. It needs a
-whole listing with stats.
+whole listing with stats (`Want.STAT`) or entry stats (`entry_stat=True`, a file's record then
+read when it is opened).
 
-- `read(listing, index)` is the bytes, or `None` for you to read the file yourself.
-- `try_open(...)` says which without reading (a kept file's bytes are then taken; call
-  `read` only after a batch answer).
+- `open(listing, index)` is a `File` whose reads carry the read-ahead's `read_context`. It
+  reads nothing for a file read ahead, nor for one left to a batch from a listing with stats:
+  the file's first read runs the batch. A handle from `with_read_context` starts no batch; it
+  takes only bytes a batch already read.
 - `stats` says what it did.
 
 ### Your own bytes
@@ -190,10 +206,20 @@ whole listing with stats.
 `DiskSpec.source(obj)` reads a disk from a subclass of `Source`. fs-inspect calls it from its
 own threads.
 
-- `size` and `read_into(offset, buf)`: it fills all of `buf` and returns its length (a short
-  read fails as `IoError`).
-- Overriding `data_ranges` and `read_parts` lets it skip what holds no data.
-- `sector_size` and `queue_depth` are `None` (unknown, the default) or a number, never 0.
+- `size` and `read_into(offset, buf, context)`: it fills all of `buf` and returns its length
+  (a short read fails as `IoError`).
+- `context` is the object a read of a file's bytes carries: what `File.with_read_context`,
+  or an export's, a verification's or a read-ahead's `read_context`, was given, the very
+  object. Every other read (opening a file, listings, metadata) gets `None`. fs-inspect never
+  looks at it: it tells your source whose read it is
+  ([read context](https://github.com/synology-apm/fs-inspect/blob/main/docs/design/overview.md#read-context)).
+- Overriding `data_ranges` lets it skip what holds no data. Overriding
+  `read_batch(runs, context)` gets every run fs-inspect knows it needs at once, each
+  `(offset, buf, parts)` with only its `(start, length)` parts to fill, so a source that
+  fetches in large units plans them together. Without it, each run is read whole with
+  `read_into`, up to the queue depth at once.
+- `sector_size` and `queue_depth` are `None` (unknown, the default) or a number, never 0. A
+  `queue_depth` of `None` reads `fs_inspect.DEFAULT_QUEUE_DEPTH` at once.
 - `buf` is lent for the call only: a view of it kept afterwards cannot be used, and memory
   kept through its `obj` is never lent again.
 - A read that fails says what happened by the class of the exception it raises:
@@ -269,15 +295,20 @@ nothing blocks the event loop.
   buffer is written after. It raises asyncio's own `asyncio.CancelledError`;
   `fs_inspect.CancelledError` is what a call raises when a `CancelToken` given to it was
   cancelled.
-- `LoopSource` makes an `AsyncSource` (`async def read_into(offset, buf)`) run on your event
-  loop. While that loop's own thread is in a blocking call, its reads fail (`IoError`) rather
-  than wait for a loop that cannot run them.
+- `LoopSource` makes an `AsyncSource` (`async def read_into(offset, buf, context)`) run on
+  your event loop. Every batch goes to its `read_batch`, whose default reads each run whole
+  with `read_into`, at most `queue_depth` (or `DEFAULT_QUEUE_DEPTH`) at once. While one
+  lives, a sync call on that loop's thread that may wait for a read (one that reads, or closes
+  a directory cursor) raises `RuntimeError` before it starts: the loop could not run the read.
+  What the async API does not await waits for no read.
 
 ## Building and testing
 
 `maturin develop` in this directory builds the package (Rust 1.99, Python 3.12+).
-`--features testkit` adds the native functions the tests (`pytest`, `tests/conftest.py`) read
-the repository's fixtures with; release wheels do not have them.
+`--features testkit` adds the native functions the tests (`pytest`, `tests/conftest.py`) use:
+the repository's fixtures, and where each call that may wait for a read was made on an event
+loop's thread, which `tests/conftest.py` checks is nowhere after each test not marked
+`loop_waits`. Release wheels do not have them.
 
 `cargo xtask python-binding [--python EXE]` does it all in a venv of its own per interpreter
 (`target/py/<tag>`): the testkit build, the tests, `mypy --strict`, stubtest (the stub against

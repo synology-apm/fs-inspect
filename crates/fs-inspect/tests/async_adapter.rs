@@ -36,7 +36,7 @@ struct BlockingAdapter {
 }
 
 impl BlockSource for BlockingAdapter {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], _: &fs_inspect_io::ReadContext) -> Result<(), SourceError> {
         let data = self
             .handle
             .block_on(self.inner.read(offset, buf.len() as u64))

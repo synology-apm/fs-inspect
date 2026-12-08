@@ -2,18 +2,21 @@
 
 use super::*;
 
-/// Opaque handle: an open stream of a file (`fs_inspect_fs_open`). Thread-safe:
-/// `fs_inspect_file_read_at` and `fs_inspect_file_copy_range` from any thread.
+/// Opaque handle: an open stream of a file (`fs_inspect_fs_open`,
+/// `fs_inspect_read_ahead_open`, `fs_inspect_file_with_read_context`). Thread-safe:
+/// `fs_inspect_file_read_at`, `_read_ranges` and `_copy_range` from any thread.
 #[derive(Debug)]
 pub struct FsInspectFile {
-    file: fs_inspect::fs::File,
+    pub(super) file: fs_inspect::fs::File,
 }
 
 /// Open stream `stream` of `node`: 0 is the main stream, others are as `fs_inspect_fs_streams`
 /// lists them. `*st` (NULL: not wanted) gets `node`'s metadata from the same read of its
 /// record, which is what serving a file needs: length and times for the headers, then the
 /// content. A directory is `FS_INSPECT_E_IS_A_DIRECTORY`; any other node that is not a regular
-/// file is `FS_INSPECT_E_UNSUPPORTED`. Free `*out` with `fs_inspect_file_free`.
+/// file is `FS_INSPECT_E_UNSUPPORTED`. The reads of the handle carry no read context
+/// (`fs_inspect_file_with_read_context` makes a handle that does). Free `*out` with
+/// `fs_inspect_file_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fs_inspect_fs_open(
     fs: *const FsInspectFs,
@@ -37,6 +40,24 @@ pub extern "C" fn fs_inspect_fs_open(
     })
 }
 
+/// `*out` = another handle of the stream `f` is open on, whose reads of the stream's bytes hand
+/// `read_context` (NULL: none) to the source's `read_at` and `read_batch`. Nothing is opened
+/// again, and the handles share what the stream's reads decoded and `f`'s cancel token. The
+/// caller keeps what `read_context` points to alive until `*out` is freed. `*out` does not depend on `f`: either
+/// may be freed first. Free `*out` with `fs_inspect_file_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fs_inspect_file_with_read_context(
+    f: *const FsInspectFile,
+    read_context: *mut std::ffi::c_void,
+    out: *mut *mut FsInspectFile,
+) -> FsInspectStatus {
+    guard(|| {
+        let f = &file_ref(f)?.file;
+        out_arg(out, "out")?;
+        boxed(out, FsInspectFile { file: f.with_read_context(crate::source::read_context(read_context)) })
+    })
+}
+
 fn file_ref<'a>(f: *const FsInspectFile) -> FfiResult<&'a FsInspectFile> {
     handle(f, "file")
 }
@@ -54,7 +75,8 @@ pub extern "C" fn fs_inspect_file_get_queue_depth(f: *const FsInspectFile, out: 
     guard(|| put(out, "out", file_ref(f)?.file.queue_depth()))
 }
 
-/// The metadata of the file, read when it was opened.
+/// The metadata of the file, read when it was opened (or its read-ahead's listing's or
+/// batch's).
 #[unsafe(no_mangle)]
 pub extern "C" fn fs_inspect_file_get_stat(f: *const FsInspectFile, out: *mut FsInspectStat) -> FsInspectStatus {
     guard(|| put_sized(out, "out", stat_c(file_ref(f)?.file.stat())))
@@ -84,6 +106,55 @@ pub extern "C" fn fs_inspect_file_read_at(
             crate::cancel::under(cancel, |c| f.read_at(offset, b, c))?
         };
         put(got, "got", n)
+    })
+}
+
+/// One read of a `fs_inspect_file_read_ranges`: the `len` bytes of the stream at `offset`,
+/// into `buf`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FsInspectFileRead {
+    pub offset: u64,
+    pub buf: *mut u8,
+    pub len: usize,
+}
+
+/// Fill each of the `count` `reads` from the stream at its offset: a vectored read, planned
+/// together, its data reaching the source as one `read_batch` (a call of more than 1 MiB times
+/// the queue depth as batches of about that size). The reads may come in any
+/// order; they must not overlap in the stream nor share memory, and each must lie within the
+/// stream (`FS_INSPECT_E_INVALID_ARGUMENT` otherwise, before anything is read). Holes read as
+/// zeros; a range not on the volume is `FS_INSPECT_E_CONTENT_UNAVAILABLE`. On an error, no
+/// read's bytes are promised.
+#[unsafe(no_mangle)]
+pub extern "C" fn fs_inspect_file_read_ranges(
+    f: *const FsInspectFile,
+    reads: *const FsInspectFileRead,
+    count: usize,
+    cancel: *const FsInspectCancel,
+) -> FsInspectStatus {
+    guard(|| {
+        let f = &file_ref(f)?.file;
+        let reads = crate::support::slice(reads, count, "reads")?;
+        if let Some(i) = reads.iter().position(|r| r.buf.is_null() && r.len > 0) {
+            return Err(FfiError::null(&format!("reads[{i}].buf")));
+        }
+        let mut spans: Vec<(usize, usize)> =
+            reads.iter().filter(|r| r.len > 0).map(|r| (r.buf as usize, r.len)).collect();
+        spans.sort_unstable();
+        if spans.windows(2).any(|w| w[1].0 < w[0].0 + w[0].1) {
+            return Err(FfiError::invalid("the buffers of two reads share memory"));
+        }
+        let mut out: Vec<(u64, &mut [u8])> = (reads.iter())
+            .map(|r| match r.len {
+                0 => (r.offset, &mut [][..]),
+                // SAFETY: the caller passes `len` writable bytes at `buf` (non-null), and no
+                // two reads' bytes share memory (checked above).
+                len => (r.offset, unsafe { std::slice::from_raw_parts_mut(r.buf, len) }),
+            })
+            .collect();
+        crate::cancel::under(cancel, |c| f.read_ranges(&mut out, c))?;
+        Ok(())
     })
 }
 
@@ -184,9 +255,10 @@ pub extern "C" fn fs_inspect_file_available(
 }
 
 /// Write `length` bytes at `offset` through `sink`, in order, in pieces of up to 1 MiB.
-/// `UINT64_MAX` means to the end; a range past the end is cut there. Up to the volume's queue
-/// depth of pieces are read ahead on helper threads, so serving a file or a range of it is
-/// faster than with `fs_inspect_file_read_at` a piece at a time. `sink`'s rules are those of
+/// `UINT64_MAX` means to the end; a range past the end is cut there. It reads 8 MiB at a time
+/// as one `fs_inspect_file_read_ranges`, the next 8 MiB on a helper thread meanwhile, so
+/// serving a file or a range of it is faster than with `fs_inspect_file_read_at` a piece at a
+/// time. `sink`'s rules are those of
 /// `fs_inspect_write_ops`. `*copied` (NULL allowed) is the bytes written, also when the call
 /// fails part way.
 #[unsafe(no_mangle)]

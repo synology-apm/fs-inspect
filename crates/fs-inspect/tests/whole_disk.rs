@@ -50,9 +50,9 @@ struct Recording {
 }
 
 impl fs_inspect::BlockSource for Recording {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &fs_inspect_io::ReadContext) -> Result<(), SourceError> {
         self.reads.lock().unwrap().push(ByteRange::new(offset, buf.len() as u64));
-        self.inner.read_exact_at(offset, buf)
+        self.inner.read_exact_at(offset, buf, ctx)
     }
 
     fn size(&self) -> u64 {
@@ -454,8 +454,13 @@ fn unwindowable_partition_counts_as_data() {
     #[derive(Debug)]
     struct Aligned(MemSource);
     impl fs_inspect_io::BlockSource for Aligned {
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-            self.0.read_exact_at(offset, buf)
+        fn read_exact_at(
+            &self,
+            offset: u64,
+            buf: &mut [u8],
+            ctx: &fs_inspect_io::ReadContext,
+        ) -> Result<(), SourceError> {
+            self.0.read_exact_at(offset, buf, ctx)
         }
         fn size(&self) -> u64 {
             self.0.size()
@@ -668,6 +673,6 @@ fn layout_and_a_volume_from_elsewhere() {
     let want: Vec<ByteRange> = model_used(&other).iter().map(|r| r.shifted(start)).collect();
     assert_eq!(got, want);
     let r = s2.reader(D0, None).unwrap();
-    assert!(r.read_vec(start, len as usize).unwrap() == other.image);
-    assert!(r.read_vec(0, start as usize).unwrap() == d.bytes[..start as usize]);
+    assert!(r.read_vec(start, len as usize, fs_inspect_io::NO_CONTEXT).unwrap() == other.image);
+    assert!(r.read_vec(0, start as usize, fs_inspect_io::NO_CONTEXT).unwrap() == d.bytes[..start as usize]);
 }

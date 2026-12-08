@@ -24,9 +24,9 @@ class Slow(MemSource):
         super().__init__(data)
         self.delay = delay
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
         time.sleep(self.delay)
-        return super().read_into(offset, buf)
+        return super().read_into(offset, buf, context)
 
 
 class Gated(MemSource):
@@ -39,11 +39,11 @@ class Gated(MemSource):
         self.gate.set()
         self.waiting = threading.Event()
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
         if not self.gate.is_set():
             self.waiting.set()
             self.gate.wait(10)
-        return super().read_into(offset, buf)
+        return super().read_into(offset, buf, context)
 
 
 class Ticker:
@@ -170,11 +170,11 @@ def test_closing_a_set_while_it_reads_holds_no_gil(ntfs_image: Image) -> None:
 
     def read() -> None:
         try:
-            outcome.append(d.catalog())
+            outcome.append(d.mounts())
         except fi.FsInspectError as e:
             outcome.append(e)
 
-    # A catalog reads again each time it is asked for.
+    # The guest search reads the volume (its file system is open already).
     reader = threading.Thread(target=read)
     reader.start()
     assert src.waiting.wait(10)

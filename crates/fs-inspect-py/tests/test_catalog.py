@@ -1,5 +1,5 @@
-"""The catalog: groups and volume names as the guest systems name them (the same goldens as
-the Rust tests of the catalog), and what each volume holds."""
+"""The catalog: groups and volume names from what the disks hold (the same goldens as the Rust
+tests of the catalog), what each volume holds, and where the guest systems mount them."""
 
 from __future__ import annotations
 
@@ -42,13 +42,10 @@ def readability(v: fi.CatalogVolume) -> fi.Readability:
     raise AssertionError(v.state)
 
 
-def test_volumes_are_named_as_their_guest_systems_name_them() -> None:
+def test_volumes_are_named_from_what_the_disks_hold() -> None:
     with disks("guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs") as d:
         c = d.catalog()
-    assert names(c) == [
-        ("Disk 1", ["boot (/boot)", "EFI (/boot/efi)"]),
-        ("vg0", ["root (/)", "home (/home)", "data (/srv/my data)"]),
-    ]
+    assert names(c) == [("Disk 1", ["EFI", "boot"]), ("vg0", ["root", "home", "data"])]
     disk, vg = c.groups
     assert pickle.loads(pickle.dumps(c.groups)) == c.groups, "results pickle"
     assert disk.of.kind is fi.GroupOfKind.DISK
@@ -64,18 +61,13 @@ def test_volumes_are_named_as_their_guest_systems_name_them() -> None:
             pass
         case wrong:
             pytest.fail(f"the second group is LVM container 0, not {wrong}")
-    root = named(c, "root (/)")
+    root = named(c, "root")
     assert c.groups[root.group].key == vg.key
     assert root.fs_kind is fi.FsKind.EXT4, "enum members"
     assert readability(root) is fi.Readability.FULL
-    mount = root.mount
-    assert mount is not None and mount.by.kind is fi.MountByKind.SYSTEM
-    assert str(mount.at) == "/"
-    assert isinstance(mount.by, fi.MountBy.System) and mount.by.os is fi.GuestOs.LINUX
     assert root.id.startswith("lv-")
-    assert named(c, "boot (/boot)").disks == [0]
+    assert named(c, "boot").disks == [0]
     assert [k.problem for k in c.disks] == [None, None]
-    assert c.problems == []
 
 
 def test_an_absent_disk_keeps_its_place() -> None:
@@ -135,11 +127,11 @@ def test_a_volume_browses_by_its_id_and_its_file_system_outlives_its_set() -> No
     [
         (
             ["guest/btrfs/fedora.fsbs"],
-            [("Disk 1", ["fedora (/)", "boot (/boot)", "EFI (/boot/efi)"])],
+            [("Disk 1", ["EFI", "boot", "fedora"])],
         ),
         (
             ["guest/zfs/ubuntu-zfs.fsbs"],
-            [("Disk 1", ["EFI (/boot/efi)"]), ("rpool", ["rpool (/)"])],
+            [("Disk 1", ["EFI"]), ("rpool", ["rpool"])],
         ),
     ],
 )
@@ -153,13 +145,13 @@ def test_a_volume_that_cannot_be_read_keeps_its_name_and_says_why() -> None:
         c = d.catalog()
         vault = named(c, "Vault")
     assert [v.name for v in c.volumes] == [
+        "EFI",
         "Macintosh HD",
         "Macintosh HD (System)",
         "Preboot",
         "Recovery",
         "VM",
         "Vault",
-        "EFI",
     ]
     assert (why(vault), vault.fs_kind) == (fi.DiskProblem.ENCRYPTED, fi.FsKind.APFS)
     # An APFS volume's size is its container's, encrypted or not.
@@ -171,9 +163,7 @@ def test_a_volume_that_cannot_be_read_keeps_its_name_and_says_why() -> None:
             d.browse(member.id)
     with disks("zfs/linux/mirror-a.fsbs") as d:
         [leg] = d.catalog().volumes
-    assert readability(leg) is fi.Readability.DEGRADED
-    assert leg.mount is not None and leg.mount.by.kind is fi.MountByKind.UNCLAIMED
-    assert (leg.name, str(leg.mount.at)) == ("mpool (/tmp/mnt/mpool)", "/tmp/mnt/mpool")
+    assert (readability(leg), leg.name) == (fi.Readability.DEGRADED, "mpool")
 
 
 class Holes(MemSource):
@@ -183,13 +173,13 @@ class Holes(MemSource):
         super().__init__(data)
         self.start, self.end = start, end
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
         if offset < self.end and offset + len(buf) > self.start:
             raise fi.DataMissingError(f"no bytes at {offset}")
-        return super().read_into(offset, buf)
+        return super().read_into(offset, buf, context)
 
 
-def test_what_of_the_guest_systems_cannot_be_read_is_a_problem() -> None:
+def test_what_of_the_guest_systems_cannot_be_read_is_a_mounts_problem() -> None:
     data, _ = fixture_image("guest/btrfs/fedora.fsbs")
     with disks("guest/btrfs/fedora.fsbs") as d:
         table = d.partitions(0)
@@ -198,27 +188,56 @@ def test_what_of_the_guest_systems_cannot_be_read_is_a_problem() -> None:
     src = Holes(bytes(data), last.range.offset + (1 << 20), last.range.end)
     with fi.DiskSet.open([fi.DiskSpec.source(src).raw()]) as d:
         c = d.catalog()
-    # The root file system's bytes missing, its fstab is not known: the volumes are named
-    # without their mounts, and the catalog says why.
+        m = d.mounts()
+    # The root file system's bytes missing, it is named by its partition, and its fstab is not
+    # known: the mounts say why.
     assert [v.name for v in c.volumes] == ["EFI", "boot", "Partition 3"]
     root = named(c, "Partition 3")
     assert why(root) is fi.DiskProblem.DATA_MISSING
-    [problem] = c.problems
-    assert problem.kind is fi.CatalogProblemKind.GUEST_UNREAD
-    assert isinstance(problem, fi.CatalogProblem.GuestUnread)
+    assert m.mounts == []
+    [problem] = m.problems
+    assert problem.kind is fi.MountsProblemKind.GUEST_UNREAD
+    assert isinstance(problem, fi.MountsProblem.GuestUnread)
     assert (problem.volume, problem.why) == (root.volume, fi.DiskProblem.DATA_MISSING)
 
 
-def test_volumes_come_in_the_order_a_guest_shows_them() -> None:
+def test_volumes_come_by_place() -> None:
     with disks("guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs") as d:
         c = d.catalog()
     assert [(c.groups[v.group].name, v.name) for v in c.volumes] == [
-        ("vg0", "root (/)"),
-        ("Disk 1", "boot (/boot)"),
-        ("vg0", "home (/home)"),
-        ("Disk 1", "EFI (/boot/efi)"),
-        ("vg0", "data (/srv/my data)"),
+        ("Disk 1", "EFI"),
+        ("Disk 1", "boot"),
+        ("vg0", "root"),
+        ("vg0", "home"),
+        ("vg0", "data"),
     ]
+
+
+def test_mounts_are_where_the_guest_systems_show_each_volume() -> None:
+    with disks("guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs") as d:
+        c = d.catalog()
+        m = d.mounts()
+    by_id = {v.id: v.name for v in c.volumes}
+    assert [(by_id[x.volume], str(x.at)) for x in m.mounts] == [
+        ("EFI", "/boot/efi"),
+        ("boot", "/boot"),
+        ("root", "/"),
+        ("home", "/home"),
+        ("data", "/srv/my data"),
+    ]
+    assert all(isinstance(x.by, fi.MountBy.System) and x.by.os is fi.GuestOs.LINUX for x in m.mounts)
+    assert m.problems == []
+    assert pickle.loads(pickle.dumps(m)) == m, "results pickle"
+    with disks("zfs/linux/mirror-a.fsbs") as d:
+        [leg] = d.catalog().volumes
+        [mount] = d.mounts().mounts
+    assert (mount.volume, str(mount.at), mount.by.kind) == (leg.id, "/tmp/mnt/mpool", fi.MountByKind.UNCLAIMED)
+
+
+def test_a_browsed_root_says_its_file_system() -> None:
+    with disks("guest/apfs/macos.fsbs") as d:
+        data = named(d.catalog(), "Macintosh HD")
+        assert d.browse(data.id).fs_kind is fi.FsKind.APFS
 
 
 def test_the_guest_systems_and_their_mounts() -> None:

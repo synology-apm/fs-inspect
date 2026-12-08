@@ -1,5 +1,6 @@
 //! [`MemSource`]: a source over bytes in memory.
 
+use crate::ReadContext;
 use crate::SourceError;
 use crate::{BlockSource, check_range};
 use std::sync::Arc;
@@ -26,7 +27,7 @@ impl std::fmt::Debug for MemSource {
 }
 
 impl BlockSource for MemSource {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], _: &ReadContext) -> Result<(), SourceError> {
         check_range(offset, buf.len(), self.data.len() as u64)?;
         let start = offset as usize;
         buf.copy_from_slice(&self.data[start..start + buf.len()]);

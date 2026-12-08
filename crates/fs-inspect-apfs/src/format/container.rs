@@ -23,6 +23,7 @@ use fs_inspect_core::block::BlockReader;
 use fs_inspect_core::bytes::{u32_at, u64_at};
 use fs_inspect_core::{Error, Integrity, Limits, Named, Result, Role, Site, StructureKind};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, ItemWindow, Prefetched};
 use std::sync::Arc;
 
@@ -143,9 +144,9 @@ pub fn load(src: &DynSource, limits: &Limits, integrity: &Integrity) -> Result<C
     if src.size() < MIN_BLOCK_SIZE as u64 {
         return Err(Error::format("too small for an APFS container"));
     }
-    let head = src.read_vec(0, MIN_BLOCK_SIZE as usize)?;
+    let head = src.read_vec(0, MIN_BLOCK_SIZE as usize, NO_CONTEXT)?;
     let bs = NxSuperblock::parse(&head).map_err(|e| Error::format(format!("not an APFS container: {e}")))?.block_size;
-    let block0 = src.read_vec(0, bs as usize)?;
+    let block0 = src.read_vec(0, bs as usize, NO_CONTEXT)?;
     let sb0 = NxSuperblock::parse(&block0).map_err(|e| Error::format(format!("not an APFS container: {e}")))?;
     if sb0.is_fusion() {
         return Err(Error::unsupported("APFS Fusion container"));

@@ -238,14 +238,16 @@ as the file system does (case, casefold).
 - **ls**: one line per entry: `name` (`Name::escape`: invalid Unicode as `\xHH` / `\u{…}`),
   `node`, `kind` (`null` when the directory does not record it), `cloud` (a cloud file hint,
   present only when true); `-l` adds `stat` (or `error`, a message string, when it cannot be
-  read), `-R` adds `path`.
+  read), `-R` adds `path` (the entries' ids on the way: a name repeated in its directory
+  with `\#n` after it).
 - **stat**: one JSON line: `node`, `stat` (node, kind, size, allocated, nlink, times,
   unix, windows, flags, generation, cloud), and, where the file system records them, `names`
   (each hard link's `dir` and `name`), `streams`, `xattrs`, `link` (as `readlink` gives it),
   `security` (`{"ntfs":[bytes]}` or `{"posix":{"access","default"}}`).
 - **cat**: `--stream NAME` reads an NTFS or ReFS named stream. A cloud file range not on the
   volume is a `ContentUnavailable` error, never zeros.
-- **tree**: `--max-depth N` limits the levels listed (1: the directory itself only).
+- **tree**: `--max-depth N` limits the levels listed (1: the directory itself only). Each
+  entry is printed by its id, as `ls -R`'s `path` gives it.
 - **export**: `-p` is repeatable; a root's `/` exports what it holds, anything else under its
   own name. `--tar -` and `--zip -` write to stdout, and the summary then goes to stderr.
   Archive files are written atomically (nothing is left on failure or cancel). `--to` needs an

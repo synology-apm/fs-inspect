@@ -24,6 +24,7 @@ use fs_inspect_core::{
 };
 use fs_inspect_core::{Consistency, Replayed};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -74,7 +75,7 @@ pub struct BtrfsFs {
     limits: Limits,
     pub(crate) diag: Diagnostics,
     /// The subvolumes path lookups cross (read once).
-    pub(crate) subvolumes: std::sync::OnceLock<Result<crate::format::lookup::Subvolumes>>,
+    pub(crate) subvolumes: fs_inspect_core::settled::Settled<crate::format::lookup::Subvolumes>,
     /// Opened over a replay ([`DriverContext::replayed`]): what the tree logs change.
     pub(crate) overlay: Option<Arc<Overlay>>,
     scratch: Scratch,
@@ -94,7 +95,7 @@ fn pick_superblock(src: &DynSource, diag: &Diagnostics, integrity: &Integrity) -
         if off.checked_add(SUPER_SIZE as u64).is_none_or(|e| e > len) {
             continue;
         }
-        let raw = src.read_vec(off, SUPER_SIZE)?;
+        let raw = src.read_vec(off, SUPER_SIZE, NO_CONTEXT)?;
         if off == SUPER_OFFSETS[0] {
             primary_magic = raw.get(0x40..0x48) == Some(&crate::format::superblock::MAGIC[..]);
         }
@@ -190,7 +191,7 @@ impl BtrfsFs {
             log_state: LogState::Clean(Default::default()),
             limits,
             diag,
-            subvolumes: std::sync::OnceLock::new(),
+            subvolumes: fs_inspect_core::settled::Settled::new(),
             overlay: None,
             scratch: ctx.scratch.clone(),
         };
@@ -552,8 +553,8 @@ impl fs_inspect_core::Filesystem for BtrfsFs {
     /// The trees are consistent at every commit; a tree log holds what was fsync'ed after it,
     /// replayed at the next mount. Its extents are read into the allocation map. Over a
     /// replay: clean.
-    fn consistency(&self) -> Consistency {
-        if self.sb.log_root == 0 || self.overlay.is_some() {
+    fn consistency(&self) -> Result<Consistency> {
+        Ok(if self.sb.log_root == 0 || self.overlay.is_some() {
             Consistency::Clean
         } else {
             Consistency::Inconsistent {
@@ -561,7 +562,7 @@ impl fs_inspect_core::Filesystem for BtrfsFs {
                 allocation_covered: true,
                 notes: Vec::new(),
             }
-        }
+        })
     }
 
     /// The tree logs replayed in memory (`format::replay`).

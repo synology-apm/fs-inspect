@@ -20,6 +20,7 @@ use fs_inspect_core::checksum::Verdict;
 use fs_inspect_core::memo::Lru;
 use fs_inspect_core::{DiagCode, Diagnostics, Error, Finding, FindingKind, Integrity, Outcome, Result, Role, Site};
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -105,8 +106,9 @@ impl BlockReader {
         if one { Role::Validate } else { Role::Select }
     }
 
-    /// The logical content of the block (`lsize` bytes): zeros for a hole.
-    pub fn read(&self, bp: &BlkPtr) -> Result<Arc<Vec<u8>>> {
+    /// The logical content of the block (`lsize` bytes): zeros for a hole. Every source read
+    /// carries `ctx`.
+    pub fn read(&self, bp: &BlkPtr, ctx: &ReadContext) -> Result<Arc<Vec<u8>>> {
         if bp.lsize > MAX_BLOCK || bp.psize > MAX_BLOCK {
             return Err(Error::corrupt(format!("block of {} / {} bytes", bp.lsize, bp.psize)));
         }
@@ -129,18 +131,19 @@ impl BlockReader {
         if let Some(b) = self.cached(key(bp)) {
             return Ok(b);
         }
-        let phys = self.physical(bp, 0)?;
+        let phys = self.physical(bp, 0, ctx)?;
         self.decode(bp, &phys)
     }
 
     /// Read `bps` as [`read`](Self::read) does, those of one plain vdev that lie close
     /// together from its first leaf in one request; `f` gets each block's index and content
     /// (in the order read). A block that does not read with the others, or whose bytes do not
-    /// verify, is read alone (other legs, other copies).
+    /// verify, is read alone (other legs, other copies). Every source read carries `ctx`.
     pub fn read_batch(
         &self,
         bps: &[BlkPtr],
         f: &mut dyn FnMut(usize, Result<Arc<Vec<u8>>>) -> Result<()>,
+        ctx: &ReadContext,
     ) -> Result<()> {
         let mut alone = Vec::new();
         let mut on = BTreeMap::new();
@@ -153,20 +156,20 @@ impl BlockReader {
             }
         }
         for (leaf, items) in on.into_values() {
-            read_runs::<_, Error>(&*leaf.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
+            read_runs::<_, Error>(&*leaf.src, ctx, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
                 let bp = &bps[i];
                 let role = self.role(bp);
                 let got =
                     match b.map(|b| self.check(bp, &bp.dvas[0], b.to_vec(), role).and_then(|p| self.decode(bp, &p))) {
                         Some(Ok(d)) => Ok(d),
                         Some(Err(e)) if e.scope() != Scope::Unit => Err(e),
-                        _ => self.read(bp),
+                        _ => self.read(bp, ctx),
                     };
                 f(i, got)
             })?;
         }
         for i in alone {
-            f(i, self.read(&bps[i]))?;
+            f(i, self.read(&bps[i], ctx))?;
         }
         Ok(())
     }
@@ -201,15 +204,15 @@ impl BlockReader {
 
     /// The physical bytes (`psize`) of a block from the first copy (and mirror leg, or
     /// combination of raidz columns) that verifies.
-    fn physical(&self, bp: &BlkPtr, depth: u32) -> Result<Vec<u8>> {
+    fn physical(&self, bp: &BlkPtr, depth: u32, ctx: &ReadContext) -> Result<Vec<u8>> {
         let mut last: Option<Error> = None;
         let mut tried = 0;
         let role = self.role(bp);
         for dva in bp.copies() {
             let r = if dva.gang {
-                self.gang(bp, dva, depth, &mut tried).and_then(|b| self.check(bp, dva, b, role))
+                self.gang(bp, dva, depth, &mut tried, ctx).and_then(|b| self.check(bp, dva, b, role))
             } else {
-                self.try_dva(dva, bp.psize as usize, &mut tried, |b| self.check(bp, dva, b, role))
+                self.try_dva(dva, bp.psize as usize, &mut tried, |b| self.check(bp, dva, b, role), ctx)
             };
             match r {
                 Ok(b) => return Ok(b),
@@ -234,6 +237,7 @@ impl BlockReader {
         len: usize,
         tried: &mut u32,
         mut accept: impl FnMut(Vec<u8>) -> Result<T>,
+        ctx: &ReadContext,
     ) -> Result<T> {
         let Some(top) = self.vdevs.top(dva.vdev) else {
             return Err(Error::corrupt(format!("block on vdev {}, which is not given", dva.vdev)));
@@ -244,7 +248,7 @@ impl BlockReader {
                 let mut last = None;
                 for leg in &top.leaves {
                     *tried += 1;
-                    match leg.src.read_vec(off, len).and_then(&mut accept) {
+                    match leg.src.read_vec(off, len, ctx).and_then(&mut accept) {
                         Ok(t) => return Ok(t),
                         Err(e) if e.scope() == Scope::Unit => last = Some(e),
                         Err(e) => return Err(e),
@@ -257,7 +261,7 @@ impl BlockReader {
                 let mut bufs = Vec::with_capacity(cols.len());
                 for c in &cols {
                     let b = match top.child(c.child) {
-                        Some(l) => match l.src.read_vec(VDEV_DATA_OFFSET + c.offset, c.size) {
+                        Some(l) => match l.src.read_vec(VDEV_DATA_OFFSET + c.offset, c.size, ctx) {
                             Ok(b) => Some(b),
                             Err(e) if e.scope() == Scope::Unit => None,
                             Err(e) => return Err(e),
@@ -283,9 +287,10 @@ impl BlockReader {
     /// vdev's columns, reconstructed when they must be) read and checked, a wrong copy beside a
     /// right one reported recovered. The content of a right copy, or `None` when none is (a
     /// finding: damaged). Embedded and encrypted blocks are read as [`read`](Self::read) does.
-    pub fn verify_copies(&self, bp: &BlkPtr) -> Result<Option<Arc<Vec<u8>>>> {
+    /// Every source read carries `ctx`.
+    pub fn verify_copies(&self, bp: &BlkPtr, ctx: &ReadContext) -> Result<Option<Arc<Vec<u8>>>> {
         if bp.is_hole() || bp.embedded || !bp.little_endian || encrypted_data(bp) {
-            return self.read(bp).map(Some);
+            return self.read(bp, ctx).map(Some);
         }
         if bp.lsize > MAX_BLOCK || bp.psize > MAX_BLOCK {
             return Err(Error::corrupt(format!("block of {} / {} bytes", bp.lsize, bp.psize)));
@@ -317,13 +322,13 @@ impl BlockReader {
                 Some((Geometry::Plain, leaves)) if !dva.gang => {
                     let off = dva.device_offset().ok_or_else(|| Error::corrupt("block offset overflows"))?;
                     for leg in leaves {
-                        place(site, leg.src.read_vec(off, len))?;
+                        place(site, leg.src.read_vec(off, len, ctx))?;
                     }
                 }
-                _ if dva.gang => place(site, self.gang(bp, dva, 0, &mut 0))?,
+                _ if dva.gang => place(site, self.gang(bp, dva, 0, &mut 0, ctx))?,
                 _ => {
                     let mark = self.integrity.damage_mark();
-                    match self.try_dva(dva, len, &mut 0, |b| self.check(bp, dva, b, role)) {
+                    match self.try_dva(dva, len, &mut 0, |b| self.check(bp, dva, b, role), ctx) {
                         Ok(b) => {
                             good.get_or_insert(b);
                         }
@@ -388,40 +393,46 @@ impl BlockReader {
     /// The verified gang header of `dva` (one copy of `bp`). With dynamic gang headers active,
     /// a header is either 512 bytes or the larger size (both within one sector): the embedded
     /// checksum is looked for at the end of either.
-    fn gang_header(&self, bp: &BlkPtr, dva: &Dva, tried: &mut u32) -> Result<Vec<u8>> {
-        self.try_dva(dva, self.gang_header, tried, |mut h| {
-            for size in [h.len(), GANG_HEADER] {
-                if size <= h.len()
-                    && cksum::verify_embedded(
-                        alg::GANG_HEADER,
-                        &h[..size],
-                        size - ECK_SIZE,
-                        // Every copy's header is sealed with the first copy's place
-                        // (`BP_IDENTITY`).
-                        &[bp.dvas[0].vdev, bp.dvas[0].offset, bp.phys_birth(), 0],
-                    )
-                {
-                    h.truncate(size);
-                    return Ok(h);
+    fn gang_header(&self, bp: &BlkPtr, dva: &Dva, tried: &mut u32, ctx: &ReadContext) -> Result<Vec<u8>> {
+        self.try_dva(
+            dva,
+            self.gang_header,
+            tried,
+            |mut h| {
+                for size in [h.len(), GANG_HEADER] {
+                    if size <= h.len()
+                        && cksum::verify_embedded(
+                            alg::GANG_HEADER,
+                            &h[..size],
+                            size - ECK_SIZE,
+                            // Every copy's header is sealed with the first copy's place
+                            // (`BP_IDENTITY`).
+                            &[bp.dvas[0].vdev, bp.dvas[0].offset, bp.phys_birth(), 0],
+                        )
+                    {
+                        h.truncate(size);
+                        return Ok(h);
+                    }
                 }
-            }
-            Err(Error::corrupt(format!("gang header at {:#x}: checksum mismatch", dva.offset)))
-        })
+                Err(Error::corrupt(format!("gang header at {:#x}: checksum mismatch", dva.offset)))
+            },
+            ctx,
+        )
     }
 
     /// The physical bytes of a gang block: the header's member blocks, concatenated.
-    fn gang(&self, bp: &BlkPtr, dva: &Dva, depth: u32, tried: &mut u32) -> Result<Vec<u8>> {
+    fn gang(&self, bp: &BlkPtr, dva: &Dva, depth: u32, tried: &mut u32, ctx: &ReadContext) -> Result<Vec<u8>> {
         if depth >= MAX_GANG_DEPTH {
             return Err(Error::limit("gang blocks nested too deep"));
         }
-        let h = self.gang_header(bp, dva, tried)?;
+        let h = self.gang_header(bp, dva, tried, ctx)?;
         let mut out = Vec::with_capacity(bp.psize as usize);
         for i in 0..(h.len() - ECK_SIZE) / BLKPTR_SIZE {
             let m = BlkPtr::parse(&h, i * BLKPTR_SIZE)?;
             if m.is_hole() || out.len() >= bp.psize as usize {
                 continue;
             }
-            out.extend_from_slice(&self.physical(&m, depth + 1)?);
+            out.extend_from_slice(&self.physical(&m, depth + 1, ctx)?);
         }
         if out.len() < bp.psize as usize {
             return Err(Error::corrupt(format!(
@@ -438,7 +449,7 @@ impl BlockReader {
     /// The member block pointers of the gang header of `dva` (for the ranges a gang block
     /// takes).
     pub fn gang_members(&self, bp: &BlkPtr, dva: &Dva) -> Result<Vec<BlkPtr>> {
-        let h = self.gang_header(bp, dva, &mut 0)?;
+        let h = self.gang_header(bp, dva, &mut 0, NO_CONTEXT)?;
         let mut v = Vec::new();
         for i in 0..(h.len() - ECK_SIZE) / BLKPTR_SIZE {
             let m = BlkPtr::parse(&h, i * BLKPTR_SIZE)?;
@@ -457,7 +468,7 @@ impl BlockReader {
     /// leg of its vdev (or combination of raidz columns) in turn: what `check` makes of the
     /// first it accepts.
     pub fn read_raw<T>(&self, dva: &Dva, len: usize, mut check: impl FnMut(Vec<u8>) -> Option<T>) -> Result<Option<T>> {
-        match self.try_dva(dva, len, &mut 0, |b| check(b).ok_or_else(|| Error::corrupt("rejected"))) {
+        match self.try_dva(dva, len, &mut 0, |b| check(b).ok_or_else(|| Error::corrupt("rejected")), NO_CONTEXT) {
             Ok(t) => Ok(Some(t)),
             Err(e) if e.scope() == Scope::Unit => Ok(None),
             Err(e) => Err(e),

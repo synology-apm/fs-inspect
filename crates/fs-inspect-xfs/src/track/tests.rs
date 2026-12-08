@@ -15,6 +15,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use comparer::{Cbt, compare};
 use fs_inspect_change::testing::compare as comparer;
+use fs_inspect_io::NO_CONTEXT;
 
 const U: u64 = 4096;
 
@@ -96,7 +97,7 @@ fn open_both(
 
 /// The log state of the volume `src`, given alone.
 fn inspect(src: &DynSource) -> LogState {
-    crate::XfsFs::open(src.clone(), &DriverContext::default()).unwrap().log_state().clone()
+    crate::XfsFs::open(src.clone(), &DriverContext::default()).unwrap().log_state().unwrap().clone()
 }
 
 /// The scanner's view of the superblock of `src`.
@@ -466,7 +467,7 @@ fn log_device_consistency() {
         let log: DynSource = Arc::new(MemSource::new(w.render_log()));
         let given = Given(vec![(FsKind::Xfs, data), (FsKind::XfsLog, log.clone())]);
         let ctx = DriverContext { peers: (!alone).then(|| Arc::new(given) as Arc<dyn Peers>), ..Default::default() };
-        crate::format::logdev::open(log, &ctx).unwrap().consistency()
+        crate::format::logdev::open(log, &ctx).unwrap().consistency().unwrap()
     };
     assert!(matches!(state(LogKind::Covered, false), Consistency::Clean));
     assert!(matches!(state(LogKind::Dirty, false), Consistency::Inconsistent { why, .. } if why.contains("replay")));
@@ -490,7 +491,7 @@ fn log_device_probe() {
     assert!(!is_log_device(&split));
     assert!(!is_log_device(&vec![0x5Au8; 128 << 10]));
     assert!(!is_log_device(&vec![0u8; 128 << 10]));
-    assert!(!is_log_device(&src_of(&world(true)).read_vec(0, 128 << 10).unwrap()));
+    assert!(!is_log_device(&src_of(&world(true)).read_vec(0, 128 << 10, NO_CONTEXT).unwrap()));
 }
 
 /// A log device given without its file system: the whole device, all of it dirty.
@@ -868,7 +869,7 @@ fn inobt_damage_is_found() {
     // boundary.
     assert!(err(&poke16(leaf2 + 4, 1)).contains("level 1 (expected 0)"));
     assert!(err(&poke(leaf4 + 12, 7)).contains("right sibling"));
-    let first = u32::from_be_bytes(src_of(&w).read_vec(leaf2 as u64 + 16, 4).unwrap().try_into().unwrap());
+    let first = u32::from_be_bytes(src_of(&w).read_vec(leaf2 as u64 + 16, 4, NO_CONTEXT).unwrap().try_into().unwrap());
     assert!(err(&poke(leaf2 + 16, first + 1)).contains("not at a block boundary"));
     // Fewer blocks allowed than the tree has.
     assert_eq!(walk(&w, 2).unwrap_err().kind(), fs_inspect_core::ErrorKind::Limit);
@@ -938,7 +939,11 @@ fn adjacent_inode_chunks_are_read_together() {
                 (*ino as u32) & ((1 << (w.g.agblklog() + w.g.inopblog())) - 1),
             );
             let at = w.g.byte(a, agino >> w.g.inopblog()) as u64 + u64::from(agino & (w.g.inopb() - 1)) * isize;
-            assert_eq!(bytes, &fs_inspect_io::BlockSource::read_vec(&raw, at, isize as usize).unwrap(), "inode {ino}");
+            assert_eq!(
+                bytes,
+                &fs_inspect_io::BlockSource::read_vec(&raw, at, isize as usize, NO_CONTEXT).unwrap(),
+                "inode {ino}"
+            );
         }
         // Per AG: its AGI, inobt root, then one read for AG 0's four chunks, one for AG 1's.
         assert_eq!(walk_reads, 2 * 2 + 2, "v5 {v5}");

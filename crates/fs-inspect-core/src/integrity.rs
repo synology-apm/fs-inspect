@@ -22,6 +22,7 @@ use crate::diag::{DiagCode, Diagnostics};
 use crate::error::{Error, Result};
 use crate::ns::NodeId;
 use crate::place::{DeviceRef, VolumeIndex};
+use fs_inspect_io::ReadContext;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -436,10 +437,14 @@ pub trait FindingSink: Send + Sync + fmt::Debug {
 pub struct VerifyScope {
     /// Data checksums too, where the file system keeps them.
     pub data: bool,
+    /// The context each read of file data carries (default none); reads of metadata carry
+    /// none.
+    pub read_context: ReadContext,
 }
 
 crate::with_setters! { VerifyScope {
     data / with_data: bool,
+    read_context / with_read_context: ReadContext,
 } }
 
 /// The checksum policy an opened volume reads with, shared by everything that reads it (each

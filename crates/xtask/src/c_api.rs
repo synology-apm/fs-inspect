@@ -3,6 +3,7 @@
 
 use crate::header;
 use crate::support::{c_compiler, cargo_step, fail, root, run, target_dir};
+use fs_inspect::NO_CONTEXT;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -41,7 +42,7 @@ pub fn c_examples_dir() -> PathBuf {
 fn expand(fixture: &str, out: &Path) -> std::io::Result<()> {
     use fs_inspect::BlockSource;
     let src = fs_inspect_testkit::sparse::SparseSource::parse(std::fs::read(root().join(fixture))?);
-    let bytes = src.read_vec(0, src.size() as usize).map_err(std::io::Error::other)?;
+    let bytes = src.read_vec(0, src.size() as usize, NO_CONTEXT).map_err(std::io::Error::other)?;
     std::fs::write(out, bytes)
 }
 

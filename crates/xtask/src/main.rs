@@ -85,7 +85,8 @@ usage: cargo xtask <task> [args]
                     files)
   act [--job NAME]... [--rebuild]
                     ci.yml's Linux jobs (lint, deps, tests, python) under act in Docker, or
-                    those named (-j NAME too); --rebuild remakes the runner image
+                    those named (-j NAME too), or release.yml's build (with the jobs
+                    it needs, ci.yml's among them); --rebuild remakes the images
   dist [--target TRIPLE]
                     the release archive of the CLI and the C library (target/dist)
   update [--check]  move the workflows' action pins to their latest version tags, then

@@ -14,9 +14,9 @@
 //!
 //! A [scan](scan_range) stops when its visitor says so, and reads the leaves ahead in windows
 //! that double from one leaf (up to `BATCH_BYTES`), so a scan stopped early reads little more
-//! than it used; a [walk](walk) reads all the leaves of an index node together. A batch of
-//! lookups shares the nodes it reads ([`Reader::batch`]), its leaves read together ahead
-//! ([`range_leaves`], [`Reader::prefetch`]).
+//! than it used; a [walk] reads all the leaves of an index node together. A batch of
+//! lookups shares the nodes it reads ([`Reader::batch`]): [`ranges_leaves`] finds the leaves of
+//! all its lookups a level at a time, and [`Reader::prefetch`] reads them together.
 //!
 //! The node size must equal the block size. The root level is bounded by
 //! `Limits::max_tree_depth`, and a walk visits at most `min(Limits::max_tree_nodes, container
@@ -31,9 +31,11 @@ use fs_inspect_core::Named;
 use fs_inspect_core::StructureKind;
 use fs_inspect_core::block::BlockReader;
 use fs_inspect_core::bytes::{u16_at, u64_at};
+use fs_inspect_core::descend::descend;
 use fs_inspect_core::memo::Lru;
 use fs_inspect_core::{ByteRange, Error, Limits, Result};
 use fs_inspect_core::{Integrity, Role};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
 use sha2::Digest;
 use std::cmp::Ordering;
@@ -56,7 +58,13 @@ pub struct Reader {
     pub omaps: Arc<NodeCache>,
     /// The tree nodes a batch of lookups shares ([`batch`](Self::batch)); none otherwise.
     pub nodes: Option<Arc<NodeCache>>,
+    /// The leaves a batch of node infos holds ([`take_leaves`](Self::take_leaves)), found
+    /// before `nodes`; none otherwise.
+    pub leaves: Option<Arc<Leaves>>,
 }
+
+/// Tree nodes as read from their blocks (unchecked), by block: what a batch of node infos holds.
+pub type Leaves = std::collections::HashMap<u64, Arc<[u8]>>;
 
 /// Tree nodes as read from their blocks (unchecked: each use checks them as a read does), by
 /// block, for a batch of lookups or the batches of a walk ([`Namespace::hold`]): at most
@@ -95,9 +103,6 @@ impl NodeCache {
         self.lock().insert(addr, b.into(), b.len());
     }
 }
-
-/// Most leaves a batch reads together ahead of its lookups ([`Reader::prefetch`]).
-pub const LEAF_BATCH: usize = 4096;
 
 /// An object read: where it is and what its header says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -171,20 +176,68 @@ impl Reader {
         Reader { nodes: Some(nodes), ..self.clone() }
     }
 
-    /// Whether the node at block `addr` is in the batch's cache (none: never).
-    pub fn cached(&self, addr: u64) -> bool {
-        self.nodes.as_ref().is_some_and(|c| c.get(addr).is_some())
+    /// This reader finding the leaves `leaves` holds first.
+    pub fn with_leaves(&self, leaves: Arc<Leaves>) -> Reader {
+        Reader { leaves: Some(leaves), ..self.clone() }
     }
 
-    /// The tree node at block `addr` as read: from the batch's cache, else read (and kept).
+    /// Whether the node at block `addr` is held or in the batch's cache (none: never).
+    pub fn cached(&self, addr: u64) -> bool {
+        self.kept(addr).is_some()
+    }
+
+    /// The node at block `addr` as read, when held or in the batch's cache.
+    fn kept(&self, addr: u64) -> Option<Arc<[u8]>> {
+        if let Some(b) = self.leaves.as_ref().and_then(|l| l.get(&addr)) {
+            return Some(b.clone());
+        }
+        self.nodes.as_ref().and_then(|c| c.get(addr))
+    }
+
+    /// The tree node at block `addr` as read: held, or from the batch's cache, else read (and
+    /// kept in the cache).
     pub(crate) fn node_block(&self, addr: u64, what: &'static str) -> Result<Vec<u8>> {
-        let Some(c) = &self.nodes else { return self.blocks.read(addr, what) };
-        if let Some(b) = c.get(addr) {
+        if let Some(b) = self.kept(addr) {
             return Ok(b.to_vec());
         }
         let b = self.blocks.read(addr, what)?;
-        c.put(addr, &b);
+        if let Some(c) = &self.nodes {
+            c.put(addr, &b);
+        }
         Ok(b)
+    }
+
+    /// The tree nodes at blocks `addrs`, held: those kept taken, the others read, close ones
+    /// together, and kept in the batch's cache too. A node that does not read is left out: the
+    /// lookup that needs it reads it (and meets its error) itself. Fails only when cancelled.
+    pub fn take_leaves(&self, addrs: &[u64]) -> Result<Leaves> {
+        let mut got = Leaves::with_capacity(addrs.len());
+        let mut items = Vec::new();
+        for &a in addrs {
+            match self.kept(a) {
+                Some(b) => {
+                    got.insert(a, b);
+                }
+                None => {
+                    items.extend(self.blocks.run_bytes(a, 1).map(|ByteRange { offset, length }| (offset, length, a)))
+                }
+            }
+        }
+        read_runs::<_, Error>(
+            &**self.blocks.source(),
+            NO_CONTEXT,
+            plan(items, BATCH_BYTES, GAP_BYTES),
+            &mut |a, b| {
+                if let Some(b) = b {
+                    if let Some(c) = &self.nodes {
+                        c.put(a, b);
+                    }
+                    got.insert(a, b.into());
+                }
+                Ok(())
+            },
+        )?;
+        Ok(got)
     }
 
     /// Read the tree nodes at blocks `addrs` into the batch's cache, close ones together. A
@@ -199,7 +252,7 @@ impl Reader {
                 Some((offset, length, a))
             })
             .collect();
-        read_runs::<_, Error>(&**self.blocks.source(), plan(items, BATCH_BYTES, GAP_BYTES), &mut |a, b| {
+        read_runs::<_, Error>(&**self.blocks.source(), NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |a, b| {
             if let Some(b) = b {
                 c.put(a, b);
             }
@@ -218,6 +271,13 @@ pub type Scan<'a> = dyn FnMut(&[u8], &[u8]) -> Result<ControlFlow<()>> + 'a;
 pub trait Resolve {
     /// The physical block of node `oid`.
     fn resolve(&self, oid: u64) -> Result<u64>;
+
+    /// Read what resolving nodes `oids` reads, all of it together, so that their
+    /// [`resolve`](Self::resolve) reads nothing more (as far as it is kept). One that does not
+    /// read is left to its own `resolve`, which meets the error. Fails only when cancelled.
+    fn prefetch(&self, _oids: &[u64]) -> Result<()> {
+        Ok(())
+    }
 
     /// The transaction of node `oid` when it is stored without an object header.
     fn headerless(&self, _oid: u64) -> Result<Option<u64>> {
@@ -301,7 +361,7 @@ pub fn walk(
     visit: &mut Visit<'_>,
 ) -> Result<()> {
     let mut scan = |k: &[u8], v: &[u8]| visit(k, v).map(ControlFlow::Continue);
-    walk_inner(r, root_oid, root_res, subtype, what, None, false, None, &mut scan)
+    walk_inner(r, root_oid, root_res, subtype, what, None, false, &mut scan)
 }
 
 /// Where a key lies against a range of keys: `Less` before it, `Equal` in it, `Greater` after.
@@ -320,7 +380,7 @@ pub fn walk_range(
     visit: &mut Visit<'_>,
 ) -> Result<()> {
     let mut scan = |k: &[u8], v: &[u8]| visit(k, v).map(ControlFlow::Continue);
-    walk_inner(r, root_oid, root_res, subtype, what, Some(cmp), false, None, &mut scan)
+    walk_inner(r, root_oid, root_res, subtype, what, Some(cmp), false, &mut scan)
 }
 
 /// Like [`walk_range`], until `visit` breaks; the leaves are read ahead in growing windows
@@ -334,23 +394,91 @@ pub fn scan_range(
     cmp: &Cmp<'_>,
     visit: &mut Scan<'_>,
 ) -> Result<()> {
-    walk_inner(r, root_oid, root_res, subtype, what, Some(cmp), true, None, visit)
+    walk_inner(r, root_oid, root_res, subtype, what, Some(cmp), true, visit)
 }
 
-/// The blocks of the leaves [`walk_range`] would visit, the nodes above them read (none when
-/// the root is a leaf); the leaves are not read.
-pub fn range_leaves(
+/// A node [`ranges_leaves`] goes down to: its oid, the hash it must have (a sealed tree) and
+/// the level it must be at (`None` for the root).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Pending {
+    oid: u64,
+    hash: Option<Vec<u8>>,
+    level: Option<u16>,
+}
+
+/// For each range of `cmps`, the blocks of the leaves [`walk_range`] would visit (none when the
+/// root is a leaf); the leaves are not read. The nodes above them are read a level at a time,
+/// every range's together ([`descend`]): each level's mappings first ([`Resolve::prefetch`]),
+/// then its nodes not kept yet, close ones together, through the reader's node cache (without
+/// one, each is read alone as a walk reads it). A range whose nodes do not read is `None`: its
+/// own walk meets the error. Fails when the root does not read, when cancelled, or past the
+/// walk's node limit.
+pub fn ranges_leaves(
     r: &Reader,
     root_oid: u64,
     root_res: &dyn Resolve,
     subtype: u32,
     what: StructureKind,
-    cmp: &Cmp<'_>,
-) -> Result<Vec<u64>> {
-    let mut out = Vec::new();
-    let mut none = |_: &[u8], _: &[u8]| Ok(ControlFlow::Continue(()));
-    walk_inner(r, root_oid, root_res, subtype, what, Some(cmp), false, Some(&mut out), &mut none)?;
-    Ok(out)
+    cmps: &[&Cmp<'_>],
+) -> Result<Vec<Option<Vec<u64>>>> {
+    let (root, info) = read_root(r, root_oid, root_res, subtype, what)?;
+    let w = Walk::of(r, root_oid, root_res, &root, info, subtype, what, None)?;
+    let limit = r.limits.max_tree_nodes.min(r.geo.block_count);
+    // Each level's nodes resolved once, by `fetch`, for `visit` (one that does not resolve
+    // there is resolved by `visit`, which meets the error).
+    let at = std::cell::RefCell::new(std::collections::HashMap::<u64, u64>::new());
+    let resolve = |oid: u64| match at.borrow().get(&oid) {
+        Some(&addr) => Ok(addr),
+        None => w.child_res.resolve(oid),
+    };
+    descend::<Pending, u64>(
+        Pending { oid: root_oid, hash: None, level: None },
+        cmps.len(),
+        limit,
+        what.as_str(),
+        |nodes| {
+            let oids: Vec<u64> = nodes.iter().filter(|n| n.level.is_some()).map(|n| n.oid).collect();
+            w.child_res.prefetch(&oids)?;
+            let mut at = at.borrow_mut();
+            at.clear();
+            at.extend(oids.iter().filter_map(|&oid| Some((oid, w.child_res.resolve(oid).ok()?))));
+            let blocks: Vec<u64> = nodes
+                .iter()
+                .filter(|n| n.level.is_some_and(|l| l > 0))
+                .filter_map(|n| at.get(&n.oid).copied())
+                .filter(|&a| !r.cached(a))
+                .collect();
+            r.prefetch(&blocks)
+        },
+        |n, through, steps| {
+            if n.level == Some(0) {
+                let leaf = resolve(n.oid)?;
+                for &l in through {
+                    steps.found(l, leaf);
+                }
+                return Ok(());
+            }
+            let buf = match n.level {
+                None => root.clone(),
+                Some(_) => {
+                    let addr = resolve(n.oid)?;
+                    w.load(n.oid, Got::Read(addr, r.node_block(addr, what.as_str())?), n.hash.as_deref())?
+                }
+            };
+            let node = Node::parse(&buf, &w.info)?;
+            w.check_place(&node, n.oid, n.level)?;
+            if node.is_leaf() {
+                return Ok(());
+            }
+            let level = Some(node.level - 1);
+            for &l in through {
+                for (oid, hash) in w.children_in(&node, n.oid, Some(cmps[l]))? {
+                    steps.down(l, Pending { oid, hash, level });
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Read and check the root of the tree rooted at `root_oid` (see the module docs): a tree whose
@@ -393,26 +521,11 @@ fn walk_inner(
     what: StructureKind,
     cmp: Option<&Cmp<'_>>,
     ramp: bool,
-    mut leaves: Option<&mut Vec<u64>>,
     visit: &mut Scan<'_>,
 ) -> Result<()> {
     let bs = r.geo.block_size as usize;
     let (root, info) = read_root(r, root_oid, root_res, subtype, what)?;
-    let physical = info.flags & BTREE_PHYSICAL != 0;
-    let child_res: &dyn Resolve = if physical { &Physical } else { root_res };
-    let hashed = info.flags & BTREE_HASHED != 0;
-    let seal = match (hashed, child_res.seal()) {
-        (false, _) | (true, Some(Seal::Broken)) => None,
-        (true, Some(Seal::Intact(h, want))) => {
-            if h.digest(&root) != want[..h.len()] {
-                return Err(Error::corrupt(format!("{what}: root {root_oid:#x} does not match the seal")));
-            }
-            Some(h)
-        }
-        (true, None) => return Err(Error::unsupported(format!("{what}: hashed, of a volume not sealed"))),
-    };
-    let base = if hashed && !physical { root_oid } else { 0 };
-    let w = Walk { r, child_res, subtype, what, cmp, info, base, seal };
+    let w = Walk::of(r, root_oid, root_res, &root, info, subtype, what, cmp)?;
     // A tree cannot have more distinct nodes than the container has blocks: more means shared
     // children (a hostile DAG), which would otherwise blow up the walk.
     let limit = r.limits.max_tree_nodes.min(r.geo.block_count);
@@ -452,14 +565,8 @@ fn walk_inner(
             }
             continue;
         }
-        let kids = w.children(&node, oid)?;
+        let kids = w.children_in(&node, oid, w.cmp)?;
         let level = node.level - 1;
-        if let (0, Some(out)) = (level, leaves.as_deref_mut()) {
-            for (c, _) in kids {
-                out.push(w.child_res.resolve(c)?);
-            }
-            continue;
-        }
         let got = if level == 0 && kids.len() > 1 && !ramp {
             w.read_leaves(&kids.iter().map(|c| c.0).collect::<Vec<_>>())?
         } else {
@@ -489,7 +596,38 @@ struct Walk<'a, 'c> {
     seal: Option<SealHash>,
 }
 
-impl Walk<'_, '_> {
+impl<'a, 'c> Walk<'a, 'c> {
+    /// The walk below the root `root` (read and checked, of node `root_oid` resolved with
+    /// `root_res`): its children are resolved with `root_res` unless the tree is physical, and
+    /// a hashed tree's root must match the seal.
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        r: &'a Reader,
+        root_oid: u64,
+        root_res: &'a dyn Resolve,
+        root: &[u8],
+        info: BtreeInfo,
+        subtype: u32,
+        what: StructureKind,
+        cmp: Option<&'a Cmp<'c>>,
+    ) -> Result<Self> {
+        let physical = info.flags & BTREE_PHYSICAL != 0;
+        let child_res: &dyn Resolve = if physical { &Physical } else { root_res };
+        let hashed = info.flags & BTREE_HASHED != 0;
+        let seal = match (hashed, child_res.seal()) {
+            (false, _) | (true, Some(Seal::Broken)) => None,
+            (true, Some(Seal::Intact(h, want))) => {
+                if h.digest(root) != want[..h.len()] {
+                    return Err(Error::corrupt(format!("{what}: root {root_oid:#x} does not match the seal")));
+                }
+                Some(h)
+            }
+            (true, None) => return Err(Error::unsupported(format!("{what}: hashed, of a volume not sealed"))),
+        };
+        let base = if hashed && !physical { root_oid } else { 0 };
+        Ok(Walk { r, child_res, subtype, what, cmp, info, base, seal })
+    }
+
     /// Node `oid`'s bytes, checked (against `hash` too, when its parent gives one).
     fn load(&self, oid: u64, got: Got, hash: Option<&[u8]>) -> Result<Vec<u8>> {
         let (r, what) = (self.r, self.what);
@@ -545,17 +683,17 @@ impl Walk<'_, '_> {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// The children of index node `oid` to walk, in key order. With a range, child `i` holds
-    /// keys from its own up to the next one's: it can meet the range unless its key is after
-    /// it or the next key is still before it.
-    fn children(&self, node: &Node<'_>, oid: u64) -> Result<Vec<Child>> {
+    /// The children of index node `oid` to walk for the range `cmp` (all without one), in key
+    /// order. Child `i` holds keys from its own up to the next one's: it can meet the range
+    /// unless its key is after it or the next key is still before it.
+    fn children_in(&self, node: &Node<'_>, oid: u64, cmp: Option<&Cmp<'_>>) -> Result<Vec<Child>> {
         let mut kids = Vec::with_capacity(node.nkeys as usize);
         let mut next_before = false;
         for i in (0..node.nkeys).rev() {
             let (k, v) = node.entry(i)?;
             let v =
                 v.ok_or_else(|| Error::corrupt(format!("{}: index entry {i} of {oid:#x} has no child", self.what)))?;
-            let order = match self.cmp {
+            let order = match cmp {
                 Some(c) => c(k)?,
                 None => Ordering::Equal,
             };
@@ -590,21 +728,26 @@ impl Walk<'_, '_> {
         let mut items = Vec::new();
         for (i, &c) in kids.iter().enumerate() {
             let Ok(addr) = self.child_res.resolve(c) else { continue };
-            if let Some(b) = r.nodes.as_ref().and_then(|n| n.get(addr)) {
+            if let Some(b) = r.kept(addr) {
                 got[i] = Got::Read(addr, b.to_vec());
             } else if let Some(ByteRange { offset: at, length: n }) = r.blocks.run_bytes(addr, 1) {
                 items.push((at, n, (i, addr)));
             }
         }
-        read_runs::<_, Error>(&**r.blocks.source(), plan(items, BATCH_BYTES, GAP_BYTES), &mut |(i, addr), b| {
-            if let Some(b) = b {
-                if let Some(n) = &r.nodes {
-                    n.put(addr, b);
+        read_runs::<_, Error>(
+            &**r.blocks.source(),
+            NO_CONTEXT,
+            plan(items, BATCH_BYTES, GAP_BYTES),
+            &mut |(i, addr), b| {
+                if let Some(b) = b {
+                    if let Some(n) = &r.nodes {
+                        n.put(addr, b);
+                    }
+                    got[i] = Got::Read(addr, b.to_vec());
                 }
-                got[i] = Got::Read(addr, b.to_vec());
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(got)
     }
 }

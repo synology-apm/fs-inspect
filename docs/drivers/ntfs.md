@@ -56,7 +56,9 @@ The contract is in [design/browse.md](../design/browse.md#browsing); the code in
 - **Directories**: the `$I30` entries, long names only (DOS 8.3 names are found by lookup but
   not listed); the root's own `.` is not listed. An entry's kind and cloud hint come from the
   `$FILE_NAME` copy in the index, which Windows does not always update (for example after a file
-  becomes a placeholder); `lookup` and `stat` read the MFT record, which wins.
+  becomes a placeholder); `lookup` and `stat` read the MFT record, which wins. That copy is
+  also the entry's `EntryStat` (`DirOptions::entry_stat`), but for the reserved records (`$MFT`,
+  `$Volume`, ...), whose copies format leaves blank: theirs is their record's.
 - **Stat**: the four `$STANDARD_INFORMATION` times, attributes and security id; the reparse tag;
   the allocated size of every `$DATA`; WSL's `$LXUID`, `$LXGID`, `$LXMOD`, `$LXDEV` EAs as
   `unix`.

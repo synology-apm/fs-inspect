@@ -19,6 +19,7 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::StructureKind;
 use fs_inspect_core::{Finding, FindingKind, Integrity, Outcome, Result, Role, Site};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 
 /// Bytes of the FATs compared at a time.
 const CHUNK: u64 = 1 << 20;
@@ -29,8 +30,8 @@ fn first_difference(src: &DynSource, from: u64, at: u64, len: u64) -> Result<Opt
     let mut done = 0;
     while done < len {
         let n = CHUNK.min(len - done) as usize;
-        let a = src.read_vec(from + done, n)?;
-        let b = src.read_vec(at + done, n)?;
+        let a = src.read_vec(from + done, n, NO_CONTEXT)?;
+        let b = src.read_vec(at + done, n, NO_CONTEXT)?;
         if let Some(i) = a.iter().zip(&b).position(|(x, y)| x != y) {
             return Ok(Some(done + i as u64));
         }
@@ -99,7 +100,7 @@ pub(crate) fn verify_exfat(fs: &ExFatFs) -> Result<()> {
     let src = fs.src();
     let bps = 1u64 << boot.bytes_per_sector_shift;
     let site = Site::new(StructureKind::ExfatBootRegion).at(12 * bps);
-    match src.read_vec(12 * bps, 12 * bps as usize) {
+    match src.read_vec(12 * bps, 12 * bps as usize, NO_CONTEXT) {
         Ok(b) => {
             integrity.check(Role::Select, site, || checksum_ok(&b, bps as usize).into());
         }

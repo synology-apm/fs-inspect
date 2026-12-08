@@ -19,6 +19,7 @@ use fs_inspect_core::ByteRange;
 use fs_inspect_core::DiagnosticExt;
 use fs_inspect_core::range::list;
 use fs_inspect_core::{DiagCode, Diagnostic};
+use fs_inspect_io::NO_CONTEXT;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
@@ -379,7 +380,7 @@ fn read_interval(
     extra: &mut DriverExtra,
 ) -> Option<JournalCheck> {
     let Journal::Active { journal, .. } = &sc.journal else { return None };
-    if !prev.tail.holds(|at, len| sc.vol().read_stream(&journal.j, at, len)) {
+    if !prev.tail.holds(|at, len| sc.vol().read_stream(&journal.j, at, len, NO_CONTEXT)) {
         extra.degraded.push(Degrade::new(
             super::codes::USN_DIVERGED,
             format!(

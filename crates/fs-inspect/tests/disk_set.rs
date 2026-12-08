@@ -68,7 +68,7 @@ fn fixture() -> Fixture {
     let fs = ntfs();
     let fs_bytes = {
         let s = fs.source();
-        s.read_vec(0, s.size() as usize).unwrap()
+        s.read_vec(0, s.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
     };
     let pv = |n: &str, u: char| LvmPvDef {
         name: n.into(),
@@ -264,7 +264,7 @@ fn file_system_wins_over_a_stale_label() {
     let f = fixture();
     let mut fs_bytes = {
         let s = f.fs.source();
-        s.read_vec(0, s.size() as usize).unwrap()
+        s.read_vec(0, s.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
     };
     // An NTFS volume whose sector 1 holds an LVM label (as left by an old PV).
     let mut pv = vec![0u8; 2 * MIB as usize];
@@ -287,7 +287,7 @@ fn lvm_on_md_raid5() {
     let fs = ntfs();
     let fs_bytes = {
         let s = fs.source();
-        s.read_vec(0, s.size() as usize).unwrap()
+        s.read_vec(0, s.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
     };
     // The PV on the array: 1 MiB of metadata, 15 extents; root = extents 0-8.
     let pv_len = 16 * MIB;
@@ -533,7 +533,7 @@ fn lvm_layout_and_sources_from_elsewhere() {
     // the rest of the volume is to be read from its devices.
     let fs_bytes = {
         let src = fs_inspect::unstable::volume_source(&s.open_volume(root, None).unwrap()).clone();
-        src.read_vec(0, src.size() as usize).unwrap()
+        src.read_vec(0, src.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
     };
     let mut copy = fs_bytes.clone();
     let at = 5 * MIB as usize - 2;
@@ -548,29 +548,37 @@ fn lvm_layout_and_sources_from_elsewhere() {
     let tailed = s.replace_volume_source(root, short, VolumeTail::Device, None).unwrap();
     let v = fs_inspect::unstable::volume_source(&tailed.open_volume(root, None).unwrap()).clone();
     assert_eq!(v.size(), fs_bytes.len() as u64);
-    assert_eq!(v.read_vec(at as u64, 4).unwrap(), b"MARK");
-    assert!(v.read_vec(6 * MIB, 3 * MIB as usize).unwrap() == fs_bytes[6 * MIB as usize..]);
-    assert_eq!(tailed.reader(DiskIndex(1), None).unwrap().read_vec(p + MIB, 2).unwrap(), b"RK");
+    assert_eq!(v.read_vec(at as u64, 4, fs_inspect_io::NO_CONTEXT).unwrap(), b"MARK");
+    assert!(v.read_vec(6 * MIB, 3 * MIB as usize, fs_inspect_io::NO_CONTEXT).unwrap() == fs_bytes[6 * MIB as usize..]);
+    assert_eq!(
+        tailed.reader(DiskIndex(1), None).unwrap().read_vec(p + MIB, 2, fs_inspect_io::NO_CONTEXT).unwrap(),
+        b"RK"
+    );
     let s2 = s.replace_volume_source(root, Arc::new(MemSource::new(copy)), VolumeTail::Exact, None).unwrap();
     let v = s2.open_volume(root, None).unwrap();
-    assert_eq!(fs_inspect::unstable::volume_source(&v).read_vec(at as u64, 4).unwrap(), b"MARK");
     assert_eq!(
-        fs_inspect::unstable::volume_source(&v).read_vec(7 * MIB, 16).unwrap(),
+        fs_inspect::unstable::volume_source(&v).read_vec(at as u64, 4, fs_inspect_io::NO_CONTEXT).unwrap(),
+        b"MARK"
+    );
+    assert_eq!(
+        fs_inspect::unstable::volume_source(&v).read_vec(7 * MIB, 16, fs_inspect_io::NO_CONTEXT).unwrap(),
         fs_bytes[7 * MIB as usize..][..16]
     );
     let r0 = s2.reader(DiskIndex(0), None).unwrap();
     let r1 = s2.reader(DiskIndex(1), None).unwrap();
-    assert_eq!(r0.read_vec(p + 6 * MIB - 2, 2).unwrap(), b"MA");
-    assert_eq!(r1.read_vec(p + MIB, 2).unwrap(), b"RK");
+    assert_eq!(r0.read_vec(p + 6 * MIB - 2, 2, fs_inspect_io::NO_CONTEXT).unwrap(), b"MA");
+    assert_eq!(r1.read_vec(p + MIB, 2, fs_inspect_io::NO_CONTEXT).unwrap(), b"RK");
     // Everything else as the disks are.
-    let whole = |r: &fs_inspect::DynSource| r.read_vec(0, r.size() as usize).unwrap();
+    let whole = |r: &fs_inspect::DynSource| r.read_vec(0, r.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap();
     let mut want0 = f.disks[0].clone();
     want0[(p + 6 * MIB - 2) as usize..][..2].copy_from_slice(b"MA");
     assert!(whole(&r0) == want0);
     // The set it was made from is unchanged.
     assert!(whole(&s.reader(DiskIndex(0), None).unwrap()) == f.disks[0]);
     assert_eq!(
-        fs_inspect::unstable::volume_source(&s.open_volume(root, None).unwrap()).read_vec(at as u64, 4).unwrap(),
+        fs_inspect::unstable::volume_source(&s.open_volume(root, None).unwrap())
+            .read_vec(at as u64, 4, fs_inspect_io::NO_CONTEXT)
+            .unwrap(),
         fs_bytes[at..at + 4]
     );
     // Its map is root's, read from the copy (the same file system).
@@ -586,8 +594,8 @@ fn lvm_layout_and_sources_from_elsewhere() {
     let s3 = s2.replace_disk_source(DiskIndex(1), Arc::new(MemSource::new(other)), None).unwrap();
     assert_eq!(s3.layout(DiskIndex(1), None).unwrap(), s.layout(DiskIndex(1), None).unwrap());
     let r1 = s3.reader(DiskIndex(1), None).unwrap();
-    assert_eq!(r1.read_vec(p + 7 * MIB, 4).unwrap(), b"DISK");
-    assert_eq!(r1.read_vec(p + MIB, 2).unwrap(), b"RK");
+    assert_eq!(r1.read_vec(p + 7 * MIB, 4, fs_inspect_io::NO_CONTEXT).unwrap(), b"DISK");
+    assert_eq!(r1.read_vec(p + MIB, 2, fs_inspect_io::NO_CONTEXT).unwrap(), b"RK");
     let short = Arc::new(MemSource::new(vec![0; 4096]));
     assert_eq!(
         s.replace_disk_source(DiskIndex(1), short, None).unwrap_err().kind(),
@@ -634,15 +642,15 @@ fn a_shorter_volume_source_with_its_tail_from_the_device() {
     let r = s2.reader(DiskIndex(0), None).unwrap();
     assert_eq!(r.size(), d.image.len() as u64);
     let before = stats.counts();
-    assert!(r.read_vec(at, MIB as usize).unwrap() == want);
+    assert!(r.read_vec(at, MIB as usize, fs_inspect_io::NO_CONTEXT).unwrap() == want);
     assert_eq!(stats.counts().since(&before).bytes, MIB, "each byte of the volume counted once");
     // Around the volume, the disk.
-    assert_eq!(r.read_vec(at - 4, 4).unwrap(), d.image[at as usize - 4..at as usize]);
+    assert_eq!(r.read_vec(at - 4, 4, fs_inspect_io::NO_CONTEXT).unwrap(), d.image[at as usize - 4..at as usize]);
     // The volume opened from the new set reads the same.
     let vs = fs_inspect::unstable::volume_source(&s2.open_volume(v, None).unwrap()).clone();
     assert_eq!(vs.size(), MIB);
     let before = stats.counts();
-    assert!(vs.read_vec(0, MIB as usize).unwrap() == want);
+    assert!(vs.read_vec(0, MIB as usize, fs_inspect_io::NO_CONTEXT).unwrap() == want);
     assert_eq!(stats.counts().since(&before).bytes, MIB);
 }
 
@@ -655,7 +663,7 @@ fn ntfs_on_lvm_raid5() {
     let fs = ntfs();
     let fs_bytes = {
         let s = fs.source();
-        s.read_vec(0, s.size() as usize).unwrap()
+        s.read_vec(0, s.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
     };
     let chunk = 64u64 << 10;
     let mut lvs =
@@ -755,7 +763,7 @@ fn raid1_090_member_alone() {
     let fs = ntfs();
     let fs_bytes = {
         let s = fs.source();
-        s.read_vec(0, s.size() as usize).unwrap()
+        s.read_vec(0, s.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
     };
     let len = fs_bytes.len() as u64 + 2 * MIB;
     let mut m = vec![0u8; len as usize];
@@ -948,8 +956,8 @@ struct Overlay {
 }
 
 impl BlockSource for Overlay {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-        self.base.read_exact_at(offset, buf)?;
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &fs_inspect_io::ReadContext) -> Result<(), SourceError> {
+        self.base.read_exact_at(offset, buf, ctx)?;
         if let Some(head) = usize::try_from(offset).ok().and_then(|o| self.head.get(o..)) {
             let n = head.len().min(buf.len());
             buf[..n].copy_from_slice(&head[..n]);
@@ -1012,7 +1020,7 @@ fn damaged_metadata_is_survived() {
     ];
     let open = |disks: &[fs_inspect::DynSource], which: usize, edits: &[(u64, u8)], meta_end: u64| {
         let images = disks.iter().enumerate().map(|(k, base)| {
-            let mut head = base.read_vec(0, meta_end as usize).unwrap();
+            let mut head = base.read_vec(0, meta_end as usize, fs_inspect_io::NO_CONTEXT).unwrap();
             if k == which {
                 for (at, x) in edits {
                     head[*at as usize] ^= x | 1;
@@ -1070,7 +1078,7 @@ struct FailingTail {
 }
 
 impl BlockSource for FailingTail {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], _: &fs_inspect_io::ReadContext) -> Result<(), SourceError> {
         if offset + buf.len() as u64 > self.bad {
             let why = std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer");
             return Err(if self.missing {
@@ -1140,7 +1148,7 @@ fn single_volume_across_disks_and_logical_volumes() {
     let fs = ntfs();
     let fs_bytes = {
         let s = fs.source();
-        s.read_vec(0, s.size() as usize).unwrap()
+        s.read_vec(0, s.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
     };
     // LVM across two disks: the root LV's NTFS; the PVs are members, not volumes.
     let f = fixture();
@@ -1181,7 +1189,7 @@ fn single_volume_across_disks_and_logical_volumes() {
     let small = SyntheticVolume::format(VolumeSpec { clusters: 1024, ..Default::default() });
     let small_bytes = {
         let s = small.source();
-        s.read_vec(0, s.size() as usize).unwrap()
+        s.read_vec(0, s.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
     };
     pv[MIB as usize..MIB as usize + small_bytes.len()].copy_from_slice(&small_bytes);
     let d = disk::disk_image(
@@ -1427,7 +1435,7 @@ fn mixed_set_lists_leaves_and_what_cannot_be_read() {
     let f = fixture();
     let fs_bytes = {
         let s = f.fs.source();
-        s.read_vec(0, s.size() as usize).unwrap()
+        s.read_vec(0, s.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
     };
     let plain = disk::disk_image(disk::TableKind::Gpt, 512, &[DiskPart::primary(&fs_bytes)]).image;
     let md = raid1_090_disk(&fs_bytes, 0);
@@ -1481,7 +1489,7 @@ fn cloned_disks_keep_unique_keys_and_use_the_first_copy() {
     let f = fixture();
     let fs_bytes = {
         let s = f.fs.source();
-        s.read_vec(0, s.size() as usize).unwrap()
+        s.read_vec(0, s.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
     };
     let plain = disk::disk_image(disk::TableKind::Gpt, 512, &[DiskPart::primary(&fs_bytes)]).image;
     let two = set(&[plain.clone(), plain]);
@@ -1615,7 +1623,7 @@ fn a_set_of_more_disks_than_it_holds_is_refused() {
 /// The bytes of [`ntfs`]'s volume.
 fn ntfs_bytes() -> Vec<u8> {
     let s = ntfs().source();
-    s.read_vec(0, s.size() as usize).unwrap()
+    s.read_vec(0, s.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
 }
 
 /// A GPT disk of `parts`, and where they start.

@@ -19,7 +19,7 @@ template every driver document follows. Compare with an existing driver such as 
    add the `DRIVER` in probe order.
 4. **Bindings**: the C constant `FS_INSPECT_FS_<NAME>` and the Python `FsKind` member come
    from the registry. Regenerate `crates/fs-inspect-ffi/src/codes.rs`
-   (`UPDATE_GOLDEN=1 cargo test -p fs-inspect-ffi --lib codes_gen`), then run
+   (`UPDATE_GOLDEN=1 cargo test -p fs-inspect-ffi --test registry`), then run
    `cargo xtask gen header bindings`
    ([api-stability.md](../api-stability.md#c-abi)).
 5. **Tests** ([testing.md](testing.md#writing-a-test)):

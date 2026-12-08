@@ -2,6 +2,7 @@
 
 use crate::SourceError;
 use crate::{BlockSource, Error, check_range};
+use crate::{NO_CONTEXT, ReadContext};
 use std::cell::RefCell;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -101,7 +102,7 @@ impl FileSource {
         let blocks = self.len / unit;
         let past_end = |i: u64| {
             let mut b = vec![0u8; unit as usize];
-            matches!(self.read_exact_at(i * unit, &mut b),
+            matches!(self.read_exact_at(i * unit, &mut b, NO_CONTEXT),
                 Err(e) if e.source_error::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof))
         };
         if blocks == 0 || !past_end(blocks - 1) {
@@ -336,7 +337,7 @@ fn with_bounce<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
 }
 
 impl BlockSource for FileSource {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], _: &ReadContext) -> Result<(), SourceError> {
         check_range(offset, buf.len(), self.len)?;
         let (n, buf_len) = (buf.len() as u64, buf.len());
         let io = |error| SourceError::os(offset, buf_len, error);
@@ -394,7 +395,7 @@ mod tests {
             for (off, len) in [(0, 512), (1, 10), (511, 2), (100, 2 * PIECE + 77), (PIECE - 3, PIECE), (0, data.len())]
             {
                 let mut b = vec![0u8; len];
-                src.read_exact_at(off as u64, &mut b).unwrap();
+                src.read_exact_at(off as u64, &mut b, NO_CONTEXT).unwrap();
                 assert_eq!(b, data[off..off + len], "{direct} {off} {len}");
             }
         }
@@ -429,10 +430,10 @@ mod tests {
             [(0, 2 * PIECE, skip), (4096, 2 * PIECE, skip + 1), (1000, 12345, skip), (512, 1024, skip)]
         {
             let buf = &mut mem[at..at + len];
-            src.read_exact_at(offset as u64, buf).unwrap();
+            src.read_exact_at(offset as u64, buf, NO_CONTEXT).unwrap();
             assert!(buf == &data[offset..offset + len], "{offset}+{len} at {at}");
         }
-        assert!(src.read_exact_at(data.len() as u64 - 512, &mut [0u8; 1024]).is_err());
+        assert!(src.read_exact_at(data.len() as u64 - 512, &mut [0u8; 1024], NO_CONTEXT).is_err());
     }
 
     /// A device that reports more than it reads (a VSS shadow copy device): its length is
@@ -462,10 +463,10 @@ mod tests {
         assert_eq!(src.size(), 256);
         assert_eq!(src.sector_size(), None);
         let mut b = [0u8; 4];
-        src.read_exact_at(10, &mut b).unwrap();
+        src.read_exact_at(10, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b, [10, 11, 12, 13]);
         assert!(
-            matches!(src.read_exact_at(254, &mut b), Err(e) if e.source_error::<crate::error::OutOfRange>().is_some())
+            matches!(src.read_exact_at(254, &mut b, NO_CONTEXT), Err(e) if e.source_error::<crate::error::OutOfRange>().is_some())
         );
     }
 
@@ -480,11 +481,11 @@ mod tests {
         src.align = 512;
         for (off, n) in [(0, 512), (1, 1), (511, 2), (100, 1500), (1024, 1024), (2990, 10), (2560, 440)] {
             let mut b = vec![0u8; n];
-            src.read_exact_at(off as u64, &mut b).unwrap();
+            src.read_exact_at(off as u64, &mut b, NO_CONTEXT).unwrap();
             assert_eq!(b, data[off..off + n], "{off}+{n}");
         }
         assert!(
-            matches!(src.read_exact_at(2999, &mut [0u8; 2]), Err(e) if e.source_error::<crate::error::OutOfRange>().is_some())
+            matches!(src.read_exact_at(2999, &mut [0u8; 2], NO_CONTEXT), Err(e) if e.source_error::<crate::error::OutOfRange>().is_some())
         );
     }
 
@@ -502,15 +503,15 @@ mod tests {
         std::fs::write(&empty, b"").unwrap();
         let src = FileSource::open(&empty).unwrap();
         assert_eq!((src.size(), src.path()), (0, empty.as_path()));
-        src.read_exact_at(0, &mut []).unwrap();
-        assert!(src.read_exact_at(0, &mut [0u8; 1]).is_err());
+        src.read_exact_at(0, &mut [], NO_CONTEXT).unwrap();
+        assert!(src.read_exact_at(0, &mut [0u8; 1], NO_CONTEXT).is_err());
 
         let plain = dir.path().join("plain.img");
         std::fs::write(&plain, [1u8, 2, 3, 4, 5]).unwrap();
         let src = FileSource::open_with(&plain, Caching::Direct).unwrap();
         assert_eq!((src.size(), src.sector_size()), (5, None));
         let mut b = [0u8; 3];
-        src.read_exact_at(2, &mut b).unwrap();
+        src.read_exact_at(2, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b, [3, 4, 5]);
     }
 
@@ -531,7 +532,7 @@ mod tests {
                         for i in 0..50usize {
                             let off = (t * 4099 + i * 997) % (data.len() - 3000);
                             let mut b = vec![0u8; 3000];
-                            src.read_exact_at(off as u64, &mut b).unwrap();
+                            src.read_exact_at(off as u64, &mut b, NO_CONTEXT).unwrap();
                             assert_eq!(b, data[off..off + 3000]);
                         }
                     });

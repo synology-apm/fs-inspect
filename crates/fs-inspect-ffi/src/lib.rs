@@ -13,8 +13,14 @@
 //! - Handles are `Box`es handed out as opaque pointers. They share ownership internally, so
 //!   they may be freed in any order.
 //! - Structs passed by pointer start with `struct_size` ([`SizedStruct`]).
+//!
+//! The crate has no unit tests (`test = false`): it is tested through its C ABI, by the tests
+//! of `tests/` and the C programs of `tests/c/`. A unit-test build would be a second build of
+//! every `#[unsafe(no_mangle)]` function, the same names under other coverage hashes (the hash
+//! takes in the crate's build), and llvm-cov keeps the record of a name from the first binary
+//! it reads, in an order that follows the build hashes: the unit-test binary's copies, never
+//! called, could stand in for the measured ones and count the entry points as never run.
 #![allow(unsafe_code)]
-#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 // Every variant of the library's enums is mapped (`cargo xtask test --job lint` checks it with the
 // pinned nightly).
 #![cfg_attr(fsi_nightly_lint, deny(non_exhaustive_omitted_patterns))]
@@ -42,9 +48,6 @@ pub use source::*;
 mod codes;
 pub use codes::*;
 mod abi;
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod codes_gen;
 #[doc(hidden)]
 pub mod enums;
 mod support;
@@ -181,7 +184,3 @@ pub extern "C" fn fs_inspect_status_scope(status: FsInspectStatus) -> u32 {
         .and_then(fs_inspect::ErrorKind::from_code)
         .map_or(0, |k| k.scope().code())
 }
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod error_table;

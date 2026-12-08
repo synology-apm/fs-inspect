@@ -25,6 +25,7 @@ use crate::format::lfs::restart;
 use crate::format::volume::NtfsVolume;
 use fs_inspect_core::bytes::{u32_at, u64_at};
 use fs_inspect_core::{Error, Result};
+use fs_inspect_io::NO_CONTEXT;
 use std::collections::HashMap;
 
 /// The log record page flag of a record that continues on the next page.
@@ -102,7 +103,7 @@ impl<'a> Lfs<'a> {
             return Ok(None);
         };
         let size = stream.size();
-        let head = vol.read_stream(&stream, 0, 512)?;
+        let head = vol.read_stream(&stream, 0, 512, NO_CONTEXT)?;
         let sys = u64::from(u32o(&head, 0x10).unwrap_or(0));
         if !restart::page_size_ok(sys) || size < 2 * sys {
             return Ok(None);
@@ -110,7 +111,7 @@ impl<'a> Lfs<'a> {
         // Sound restart pages (their update sequence whole) with NTFS's client, newest first.
         let mut found = Vec::new();
         for at in [0, sys] {
-            let mut p = vol.read_stream(&stream, at, sys)?;
+            let mut p = vol.read_stream(&stream, at, sys, NO_CONTEXT)?;
             if apply_fixup(&mut p).is_ok_and(|f| !f.torn())
                 && let Some(r) = restart::parse(&p)
                 && let Some((oldest_lsn, client_restart_lsn)) = r.client
@@ -183,7 +184,7 @@ impl<'a> Lfs<'a> {
 
     /// The `RCRD` page at `at` as written there, fixups applied; `None` if torn or not one.
     fn raw_page(&self, at: u64) -> Result<Option<Vec<u8>>> {
-        let mut p = self.vol.read_stream(&self.stream, at, self.page)?;
+        let mut p = self.vol.read_stream(&self.stream, at, self.page, NO_CONTEXT)?;
         if p.len() as u64 != self.page || &p[0..4] != b"RCRD" {
             return Ok(None);
         }
@@ -312,7 +313,7 @@ mod tests {
         let s = e.streams.iter().find(|s| s.kind == crate::format::attr::AttrType::DATA && s.name.is_empty()).unwrap();
         let StreamBody::NonResident { runs, .. } = &s.body else { panic!("a resident $LogFile") };
         let cs = u64::from(vol.geometry().cluster_size);
-        let sys = u64::from(restart::parse(&vol.read_stream(s, 0, 512).unwrap()).unwrap().system_page);
+        let sys = u64::from(restart::parse(&vol.read_stream(s, 0, 512, NO_CONTEXT).unwrap()).unwrap().system_page);
         let at = |off: u64| {
             let r = runs.iter().find(|r| r.vcn() * cs <= off && off < r.end_vcn() * cs).unwrap();
             r.lcn().unwrap() * cs + off - r.vcn() * cs
@@ -327,7 +328,7 @@ mod tests {
         let mut edits = Vec::new();
         for p in pages {
             let mut head = vec![0u8; 512];
-            src.read_exact_at(p, &mut head).unwrap();
+            src.read_exact_at(p, &mut head, NO_CONTEXT).unwrap();
             let ra = if in_area { usize::from(u16_at(&head, 0x18).unwrap()) } else { 0 };
             edits.extend(value.iter().enumerate().map(|(i, &v)| (p + (ra + field + i) as u64, v)));
         }

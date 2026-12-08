@@ -34,15 +34,23 @@ static int fail(const char *what, fs_inspect_status s) {
         if (!(cond)) return fail("expected " #cond, 0);                                            \
     } while (0)
 
-/* A caller's reader: disk 0 of an open set, and how often the library released it. */
+/* A caller's reader: disk 0 of an open set, how often the library released it, and how many
+   reads came with `mine` as their read context or with another one. */
 struct through {
     const fs_inspect_disks *disks;
     int released;
+    void *mine;
+    int with_mine, with_other;
 };
 
-static fs_inspect_status through_read(void *ctx, uint64_t offset, uint8_t *buf, size_t len) {
+static fs_inspect_status through_read(void *ctx, uint64_t offset, uint8_t *buf, size_t len, void *read_context) {
+    struct through *th = ctx;
+    if (read_context == th->mine)
+        th->with_mine++;
+    else if (read_context != NULL)
+        th->with_other++;
     const fs_inspect_device_ref disk0 = {.kind = FS_INSPECT_DEVICE_DISK, .disk = 0};
-    return fs_inspect_disks_read_at(((struct through *)ctx)->disks, disk0, offset, buf, len, NULL);
+    return fs_inspect_disks_read_at(th->disks, disk0, offset, buf, len, NULL);
 }
 
 static void through_release(void *ctx) { ((struct through *)ctx)->released++; }
@@ -311,7 +319,8 @@ int main(int argc, char **argv) {
 
     /* A caller's source: a second set reading disk 0 of the first. A source that cannot be made
        stays the caller's; one made is released once, after its handle and the set are freed. */
-    struct through th = {disks, 0};
+    int mine = 0;
+    struct through th = {disks, 0, &mine, 0, 0};
     fs_inspect_source_ops ops = {.struct_size = sizeof ops, .ctx = &th, .read_at = through_read, .size = dev.size,
                                  .release = through_release, .queue_depth = 2};
     fs_inspect_source *source = NULL;
@@ -328,6 +337,17 @@ int main(int argc, char **argv) {
     fs_inspect_device_info dev2 = {.struct_size = sizeof dev2};
     CHECK(fs_inspect_disks_device_info(second, disk0, &dev2, NULL));
     EXPECT(dev2.size == dev.size && dev2.scheme == dev.scheme);
+    /* A verify of its files' data hands the source the very pointer it was given, and no
+       other. */
+    EXPECT(th.with_mine == 0);
+    fs_inspect_volume *vol2;
+    CHECK(fs_inspect_disks_open_volume(second, chosen, &vol2, NULL));
+    fs_inspect_verify_options vo = {.struct_size = sizeof vo, .flags = FS_INSPECT_VERIFY_FLAG_DATA, .read_context = &mine};
+    fs_inspect_verify_report *report;
+    CHECK(fs_inspect_volume_verify(vol2, &vo, &report, NULL));
+    fs_inspect_verify_report_free(report);
+    fs_inspect_volume_free(vol2);
+    EXPECT(th.with_mine > 0 && th.with_other == 0);
     fs_inspect_disks_free(second);
     EXPECT(th.released == 1);
 

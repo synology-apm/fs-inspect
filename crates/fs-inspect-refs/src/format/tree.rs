@@ -33,6 +33,7 @@ type AheadPage = (Vec<u64>, Option<Vec<u8>>);
 /// source with round trips one read in flight at a time (listing a 200,000-file folder: 8,064
 /// reads, 49 s at 20 ms a read).
 const AHEAD_BYTES: u64 = 8 << 20;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{BlockSource, DynSource};
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -260,7 +261,7 @@ impl PageReader {
             return Err(Error::corrupt(format!("LCN {lcn:#x} is past the end of the volume")));
         }
         let c = u64::from(self.cluster);
-        self.src.read_vec(lcn * c, self.cluster as usize)
+        self.src.read_vec(lcn * c, self.cluster as usize, NO_CONTEXT)
     }
 
     /// Physical LCN of `lcn`, translated through the container table when virtual.
@@ -303,7 +304,7 @@ impl PageReader {
             while i + n < physical.len() && physical[i + n] == physical[i] + n as u64 {
                 n += 1;
             }
-            self.src.read_exact_at(physical[i] * c as u64, &mut data[i * c..(i + n) * c])?;
+            self.src.read_exact_at(physical[i] * c as u64, &mut data[i * c..(i + n) * c], NO_CONTEXT)?;
             i += n;
         }
         self.check(r, physical, data, table, accept)
@@ -345,7 +346,7 @@ impl PageReader {
                 lcns.push(p);
             }
             let mut data: Vec<Option<Vec<u8>>> = vec![None; group.len()];
-            read_runs::<_, Error>(&*self.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
+            read_runs::<_, Error>(&*self.src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
                 data[i] = b.map(<[u8]>::to_vec);
                 Ok(())
             })?;
@@ -628,7 +629,7 @@ impl TreeWalk {
             }
             let items =
                 (0..pages.len()).filter(|&i| data[i].is_none()).map(|i| (pages[i][0] * c, page_bytes, i)).collect();
-            read_runs::<_, Error>(&*self.reader.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
+            read_runs::<_, Error>(&*self.reader.src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
                 data[i] = b.map(<[u8]>::to_vec);
                 Ok(())
             })?;
@@ -683,7 +684,7 @@ impl TreeWalk {
         let c = u64::from(reader.cluster);
         let items = nodes.iter().enumerate().map(|(i, (_, p))| (p[0] * c, p.len() as u64 * c, i)).collect();
         let mut read: Vec<Option<Vec<u8>>> = vec![None; nodes.len()];
-        read_runs::<_, Error>(&*reader.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
+        read_runs::<_, Error>(&*reader.src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
             read[i] = b.map(<[u8]>::to_vec);
             Ok(())
         })?;

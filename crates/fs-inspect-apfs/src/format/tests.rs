@@ -2,10 +2,12 @@
 
 use crate::format::fs::{ApfsFs, probe};
 use crate::synth::{DATA_BASE, DESC_BASE, META_BASE, Synth, patch};
+use fs_inspect_core::InfoSink;
 use fs_inspect_core::{
     ByteRange, Confidence, CursorIter, DriverContext, ErrorKind, Filesystem, FsKind, Result, SNIFF_BYTES, Sniff,
 };
 use fs_inspect_core::{RootId, RootInfoExt, WantExt};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{DynSource, MemSource};
 use proptest::prelude::*;
 use std::sync::Arc;
@@ -397,8 +399,8 @@ fn sealed_volume() {
     let read = |img: Vec<u8>| -> Result<(Vec<u8>, Vec<Option<u64>>)> {
         let fs = open(img)?;
         let mut head = [0u8; 5];
-        fs.clone().open(NodeId::new(0, 0x10), StreamId::MAIN)?.read_exact_at(0, &mut head)?;
-        let segs = fs.clone().open(NodeId::new(0, 0x12), StreamId::MAIN)?.segments()?;
+        fs.clone().open(NodeId::new(0, 0x10), StreamId::MAIN)?.read_exact_at(0, &mut head, NO_CONTEXT)?;
+        let segs = fs.clone().open(NodeId::new(0, 0x12), StreamId::MAIN)?.segments(NO_CONTEXT)?;
         assert!(fs.exclusion_ranges(NodeId::new(0, 0x10))?.is_empty());
         Ok((head.to_vec(), segs.iter().map(|s| s.physical()).collect()))
     };
@@ -513,17 +515,17 @@ fn namespace_stats_and_reads_files() {
     let r = fs.clone().open(NodeId::new(0, 0x10), StreamId::MAIN).unwrap();
     assert_eq!(r.len(), 4 * BS - 100);
     let mut head = [0u8; 5];
-    r.read_exact_at(0, &mut head).unwrap();
+    r.read_exact_at(0, &mut head, NO_CONTEXT).unwrap();
     assert_eq!(&head, b"hello");
     // A hole, then a block.
-    let segs = fs.clone().open(NodeId::new(0, 0x12), StreamId::MAIN).unwrap().segments().unwrap();
+    let segs = fs.clone().open(NodeId::new(0, 0x12), StreamId::MAIN).unwrap().segments(NO_CONTEXT).unwrap();
     assert_eq!(segs.iter().map(|s| s.physical()).collect::<Vec<_>>(), [None, Some(96 * BS)]);
     // No data stream reference record: nothing of its own to leave out.
     assert!(fs.exclusion_ranges(NodeId::new(0, 0x10)).unwrap().is_empty());
     assert_eq!(fs_inspect_core::ns::stat(&*fs, NodeId::new(0, 0x99)).unwrap_err().kind(), ErrorKind::NotFound);
     assert_eq!(fs_inspect_core::ns::stat(&*fs, NodeId::new(5, 2)).unwrap_err().kind(), ErrorKind::NotFound);
     assert_eq!(
-        fs.read_dir(NodeId::new(0, 0x10), &mut |_| std::ops::ControlFlow::Continue(())).unwrap_err().kind(),
+        fs.read_dir(NodeId::new(0, 0x10), &mut |_, _| std::ops::ControlFlow::Continue(())).unwrap_err().kind(),
         ErrorKind::InvalidArgument
     );
     // A lookup in a file finds nothing; in a node that does not exist it is not found.
@@ -532,7 +534,7 @@ fn namespace_stats_and_reads_files() {
         assert_eq!(fs.lookup(missing, &Name::new("a")).unwrap_err().kind(), ErrorKind::NotFound, "{missing}");
     }
     assert_eq!(
-        fs.read_dir(NodeId::new(0, 0x99), &mut |_| std::ops::ControlFlow::Continue(())).unwrap_err().kind(),
+        fs.read_dir(NodeId::new(0, 0x99), &mut |_, _| std::ops::ControlFlow::Continue(())).unwrap_err().kind(),
         ErrorKind::NotFound
     );
     // Opening a directory, or a stream a file does not have.
@@ -596,15 +598,19 @@ fn node_infos_read_leaves_together() {
     let mut got: Vec<Option<String>> = vec![None; nodes.len()];
     let mut readers = 0;
     fs.clone()
-        .node_infos(&nodes, want, &mut |i, info| {
-            let info = info.map(|mut info| {
-                readers += info.readers.iter().filter(|(_, r)| r.is_ok()).count();
-                info.readers.clear();
-                info
-            });
-            assert!(got[i].replace(format!("{info:?}")).is_none(), "node {i} given twice");
-            ControlFlow::Continue(())
-        })
+        .node_infos(
+            &nodes,
+            want,
+            &mut InfoSink::new(&mut |i, info| {
+                let info = info.map(|mut info| {
+                    readers += info.readers.iter().filter(|(_, r)| r.is_ok()).count();
+                    info.readers.clear();
+                    info
+                });
+                assert!(got[i].replace(format!("{info:?}")).is_none(), "node {i} given twice");
+                ControlFlow::Continue(())
+            }),
+        )
         .unwrap();
     let together = counting.stats().reads - before;
     let got: Vec<String> = got.into_iter().map(|g| g.expect("every node given")).collect();
@@ -612,6 +618,83 @@ fn node_infos_read_leaves_together() {
     assert_eq!(readers, 1500);
     eprintln!("{} nodes: {alone_reads} reads alone, {together} together", nodes.len());
     assert!(together * 4 <= alone_reads, "{alone_reads} reads alone, {together} together");
+}
+
+/// A cancel while the leaves are read ahead ends the call.
+#[test]
+fn a_cancel_ends_node_infos() {
+    use crate::synth::volume::{Model, SFile};
+    use fs_inspect_core::{Namespace, NodeId, Want};
+    use fs_inspect_io::cancel::{CancelSource, CancelToken};
+    use std::ops::ControlFlow;
+    let mut m = Model::new();
+    m.files = (0..300u64).map(|i| SFile::new(0x1000 + i, &format!("f{i}"), &[])).collect();
+    m.leaves = 20;
+    let token = CancelToken::new();
+    let src: DynSource = Arc::new(CancelSource::new(MemSource::new(m.build()), token.clone()));
+    let fs = Arc::new(ApfsFs::open(src, &DriverContext::default()).unwrap());
+    token.cancel();
+    let nodes: Vec<NodeId> = (0..300u64).map(|i| NodeId::new(0, 0x1000 + i)).collect();
+    let got = fs.node_infos(
+        &nodes,
+        Want::ALL,
+        &mut InfoSink::new(&mut |_, info| {
+            assert!(!info.is_err_and(|e| e.is_cancelled()), "a cancel handed as a node's error");
+            ControlFlow::Continue(())
+        }),
+    );
+    assert!(got.unwrap_err().is_cancelled());
+}
+
+/// Under a FS tree of three levels and a volume object map of two, `node_infos` finds a
+/// batch's leaves a level at a time, each level's nodes together (next to each other on disk),
+/// their mappings first: its reads are bounded by the trees' height, not by how many nodes a
+/// level has, where finding each node's leaves alone reads every index node and object-map
+/// leaf on its own (25 and 8 here). What it gives is what `node_info` gives node by node.
+#[test]
+fn node_infos_find_the_leaves_a_level_at_a_time() {
+    use crate::synth::volume::{Model, SFile};
+    use fs_inspect_core::{Namespace, NodeId, Want};
+    use fs_inspect_io::CountingSource;
+    use std::ops::ControlFlow;
+    let nodes: Vec<NodeId> = (0..1500u64).map(|i| NodeId::new(0, 0x1000 + (i * 7919) % 1500)).collect();
+    let run = |index_nodes: u64, omap_leaves: u64| {
+        let mut m = Model::new();
+        m.files = (0..1500u64).map(|i| SFile::new(0x1000 + i, &format!("f{i}"), &[])).collect();
+        m.leaves = 100;
+        m.index_nodes = index_nodes;
+        m.omap_leaves = omap_leaves;
+        let img = m.build();
+        let counting = CountingSource::new(src(img.clone()));
+        let fs = Arc::new(ApfsFs::open(counting.clone(), &DriverContext::default()).unwrap());
+        let before = counting.stats().reads;
+        let mut got: Vec<Option<String>> = vec![None; nodes.len()];
+        fs.clone()
+            .node_infos(
+                &nodes,
+                Want::default(),
+                &mut InfoSink::new(&mut |i, info| {
+                    got[i] = Some(format!("{:?}", info.map(|i| i.stat)));
+                    ControlFlow::Continue(())
+                }),
+            )
+            .unwrap();
+        let reads = counting.stats().reads - before;
+        let alone = Arc::new(ApfsFs::open(src(img), &DriverContext::default()).unwrap());
+        for (i, &n) in nodes.iter().enumerate() {
+            let want = format!("{:?}", alone.node_info(n, Want::default()).map(|i| i.stat));
+            assert_eq!(got[i].as_deref(), Some(want.as_str()), "{n}");
+        }
+        reads
+    };
+    // Opening the volume (6 reads: the container's map, the volume superblock, its map and
+    // the map's root, the FS tree root), the map leaf of the root's mapping, then for each of
+    // the two levels below the root a read of its nodes' map leaves and one of its nodes.
+    let most = 6 + 1 + 2 * 2;
+    for (index_nodes, omap_leaves) in [(5, 2), (25, 8)] {
+        let reads = run(index_nodes, omap_leaves);
+        assert!(reads <= most, "{reads} reads with {index_nodes} index nodes, {omap_leaves} map leaves");
+    }
 }
 
 /// Batches of nodes spread over the same leaves (a listing in hash order, a batch at a time)
@@ -635,10 +718,14 @@ fn batches_under_a_hold_share_their_leaves() {
         let mut infos = Vec::new();
         for batch in nodes.chunks(100) {
             fs.clone()
-                .node_infos(batch, Want::ALL, &mut |_, info| {
-                    infos.push(format!("{:?}", info.unwrap().stat));
-                    ControlFlow::Continue(())
-                })
+                .node_infos(
+                    batch,
+                    Want::ALL,
+                    &mut InfoSink::new(&mut |_, info| {
+                        infos.push(format!("{:?}", info.unwrap().stat));
+                        ControlFlow::Continue(())
+                    }),
+                )
                 .unwrap();
         }
         (counting.stats().reads - before, infos)
@@ -852,10 +939,10 @@ fn extent_and_xattr_limits_apply() {
     };
     // File c: two extents and an extended attribute.
     let fs = with(Limits::default().with_max_file_extents(1));
-    let e = fs.clone().open(NodeId::new(0, 0x12), StreamId::MAIN).and_then(|r| r.segments()).unwrap_err();
+    let e = fs.clone().open(NodeId::new(0, 0x12), StreamId::MAIN).and_then(|r| r.segments(NO_CONTEXT)).unwrap_err();
     assert!(e.kind() == ErrorKind::Limit && e.to_string().contains("apfs file extents"), "{e}");
     let fs = with(Limits::default().with_max_file_extents(2));
-    assert_eq!(fs.clone().open(NodeId::new(0, 0x12), StreamId::MAIN).unwrap().segments().unwrap().len(), 2);
+    assert_eq!(fs.clone().open(NodeId::new(0, 0x12), StreamId::MAIN).unwrap().segments(NO_CONTEXT).unwrap().len(), 2);
     let fs = with(Limits::default().with_max_dir_entries(0));
     let e = fs_inspect_core::ns::stat(&*fs, NodeId::new(0, 0x12)).unwrap_err();
     assert!(e.kind() == ErrorKind::Limit && e.to_string().contains("apfs extended attributes"), "{e}");

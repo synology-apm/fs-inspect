@@ -8,6 +8,7 @@ use crate::fs::{FsHandle, NodeKind, Security, Stat, StreamId, Timestamp, Want};
 use fs_inspect_core::ns::NodeId;
 use fs_inspect_core::{Error, ErrorKind, Name, Result};
 use fs_inspect_host::write as host;
+use fs_inspect_io::NO_CONTEXT;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -214,7 +215,7 @@ fn restore(fs: &FsHandle, node: NodeId, dest: &Path, what: MetaFacets) -> Result
     }
     let mut streams = Vec::with_capacity(readers.len());
     for (n, r) in &readers {
-        streams.push((n.clone(), Content::of(&**r, false, fs.queue_depth(), None)?));
+        streams.push((n.clone(), Content::of(&**r, false, fs.queue_depth(), None, NO_CONTEXT)?));
     }
     let meta = Meta { stat: &info.stat, xattrs: &xattrs, security: security.as_ref(), streams: &streams };
     Ok(MetadataReport { skipped: apply(dest, what, &meta)? })
@@ -477,13 +478,21 @@ fn mode(dest: &Path, st: &Stat, link: bool) -> std::result::Result<(), Error> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::export::tar::tests::FailingReader;
+    use crate::testns::Failing;
     use fs_inspect_core::ByteRange;
     use fs_inspect_core::StatExt;
     use fs_inspect_core::ns::{UnixMode, UnixModeExt, WinAttrs, WinAttrsExt};
 
-    fn content(r: &FailingReader, size: u64) -> Content<'_> {
-        Content { ahead: 4, reader: r, size, data: vec![ByteRange::new(0, size)], prefetched: None }
+    fn content(r: &Failing, size: u64) -> Content<'_> {
+        Content {
+            memo: fs_inspect_core::read::UnitMemo::new(),
+            ahead: 4,
+            reader: r,
+            size,
+            data: vec![ByteRange::new(0, size)],
+            prefetched: None,
+            ctx: crate::ReadContext::default(),
+        }
     }
 
     #[test]
@@ -529,8 +538,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("f");
         std::fs::write(&dest, b"").unwrap();
-        let small = FailingReader { data: b"a stream".to_vec(), fail_at: u64::MAX };
-        let big = FailingReader { data: Vec::new(), fail_at: 0 };
+        let small = Failing::new(b"a stream".to_vec(), u64::MAX);
+        let big = Failing::new(Vec::new(), 0);
         let streams =
             [(Name::new("small"), content(&small, 8)), (Name::new("big"), content(&big, MAX_STREAM_XATTR + 1))];
         let st = Stat::new(NodeId::new(0, 1), NodeKind::File, 0);
@@ -676,7 +685,7 @@ mod tests {
         assert_eq!(skipped.len(), 1);
         assert_eq!((skipped[0].facet, skipped[0].reason.kind()), (MetaFacets::XATTRS, ErrorKind::Unsupported));
 
-        let r = FailingReader { data: b"a stream".to_vec(), fail_at: u64::MAX };
+        let r = Failing::new(b"a stream".to_vec(), u64::MAX);
         let streams = [(Name::new("s"), content(&r, 8))];
         let m = Meta { stat: &st, xattrs: &[], security: None, streams: &streams };
         let skipped = apply(&tmp.path().join("no").join("f"), MetaFacets::STREAMS, &m).unwrap();
@@ -695,13 +704,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("f");
         std::fs::write(&path, b"").unwrap();
-        let r = FailingReader { data: vec![7u8; 4096], fail_at: u64::MAX };
+        let r = Failing::new(vec![7u8; 4096], u64::MAX);
         let mut ro = std::fs::File::open(&path).unwrap();
         assert!(write_into(&mut ro, &content(&r, 4096)).unwrap().is_err());
         let mut rw = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         write_into(&mut rw, &content(&r, 4096)).unwrap().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 4096]);
-        let bad = FailingReader { data: vec![7u8; 4096], fail_at: 0 };
+        let bad = Failing::new(vec![7u8; 4096], 0);
         assert!(write_into(&mut rw, &content(&bad, 4096)).is_err());
     }
 }

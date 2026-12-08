@@ -29,6 +29,7 @@ use pyo3::prelude::*;
 #[pymodule(gil_used = false)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("DEFAULT_QUEUE_DEPTH", fs_inspect::DEFAULT_QUEUE_DEPTH.get())?;
     values::register(m)?;
     io::register(m)?;
     fs::register(m)?;

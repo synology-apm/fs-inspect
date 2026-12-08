@@ -1,8 +1,9 @@
-//! A file system's small files read ahead of their opening: once a second file of a directory
-//! is opened, its small files are read together in volume order and kept until opened.
+//! A file system's files opened with their directory's small files read ahead: once a second
+//! file of a directory is opened, the first read of a small one reads the directory's small
+//! files together in volume order, and they are kept until opened.
 
 use super::dir::listing_ref;
-use super::meta::shared_buf_out;
+use super::reader::FsInspectFile;
 use super::*;
 use fs_inspect::fs::{ReadAhead, ReadAheadOptions};
 
@@ -21,6 +22,10 @@ pub struct FsInspectReadAheadOptions {
     /// Bytes of files read ahead kept until opened (default 64 MiB), within the process's
     /// cache budget (`fs_inspect_set_cache_budget`).
     pub kept_bytes: u64,
+    /// Handed to the source's `read_at` and `read_batch` with each read of the files' bytes
+    /// (NULL: none), by every file handle `fs_inspect_read_ahead_open` gives; the caller keeps
+    /// what it points to alive until the read-ahead and those handles are freed.
+    pub read_context: *mut std::ffi::c_void,
 }
 
 crate::sized_struct!(FsInspectReadAheadOptions, kept_bytes);
@@ -34,7 +39,8 @@ pub struct FsInspectSibling {
     pub node: FsInspectNode,
     /// The size of its main stream.
     pub size: u64,
-    /// A regular file whose content reads as it is (`FS_INSPECT_PRESENCE_NORMAL`).
+    /// A regular file listed with its stat or entry stat, whose content reads as it is
+    /// (`FS_INSPECT_PRESENCE_NORMAL`).
     pub readable: bool,
     /// Set to 0.
     pub reserved: [u8; 7],
@@ -46,9 +52,9 @@ pub struct FsInspectSibling {
 pub struct FsInspectReadAheadStats {
     /// `sizeof` this struct in the caller's header (set it before the call).
     pub struct_size: usize,
-    /// Openings that found their file kept, read ahead by an earlier one.
+    /// Openings that found their file kept, read ahead by an earlier batch.
     pub hits: u64,
-    /// The other openings: read with a batch, or not read ahead.
+    /// The other openings: left to a batch, or not read ahead.
     pub misses: u64,
     /// Batches read.
     pub batches: u64,
@@ -66,15 +72,17 @@ pub struct FsInspectReadAheadStats {
 
 crate::sized_struct!(FsInspectReadAheadStats, kept_bytes);
 
-/// Opaque handle: a file system's small files read ahead of their opening. Thread-safe.
+/// Opaque handle: a file system's files opened with their directory's small files read ahead.
+/// Thread-safe.
 #[derive(Debug)]
 pub struct FsInspectReadAhead {
     ahead: ReadAhead,
 }
 
-/// Read `fs`'s small files ahead of their opening, as `opts` say (NULL: the defaults). Nothing
-/// is read here. `cancel` (NULL: none) is the handle's token. Each later call on the handle is
-/// cancelled by the handle's token or by its own, whichever is cancelled first. Free `*out` with
+/// Open `fs`'s files with their directory's small files read ahead
+/// (`fs_inspect_read_ahead_open`), as `opts` say (NULL: the defaults). Nothing is read here.
+/// `cancel` (NULL: none) is the handle's token. Each later call on the handle is cancelled by the
+/// handle's token or by its own, whichever is cancelled first. Free `*out` with
 /// `fs_inspect_read_ahead_free`; it may outlive `fs`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fs_inspect_fs_read_ahead_new(
@@ -99,6 +107,7 @@ pub extern "C" fn fs_inspect_fs_read_ahead_new(
         if o.kept_bytes != 0 {
             ro = ro.with_kept_bytes(o.kept_bytes);
         }
+        ro = ro.with_read_context(crate::source::read_context(o.read_context));
         boxed(out, FsInspectReadAhead { ahead: f.fs.read_ahead(&ro, crate::cancel::token(cancel).as_ref()) })
     })
 }
@@ -109,22 +118,30 @@ pub extern "C" fn fs_inspect_read_ahead_free(ra: *mut FsInspectReadAhead) {
     free(ra);
 }
 
-/// Get the content of entry `index` of `listing`, a file the caller is opening. `listing` is a
-/// whole directory listed with its stats (`fs_inspect_dir_collect`).
+/// Open entry `index` of `listing`, a file the caller is opening, as `*out`: a handle of its
+/// main stream whose reads hand the read-ahead's `read_context` to the source. `listing` is a
+/// whole directory listed with its stats or entry stats (`FS_INSPECT_DIR_FLAG_STAT`,
+/// `_ENTRY_STAT`, `fs_inspect_dir_collect`); without them nothing is read ahead.
 ///
-/// `*out` is the file's content when it was read ahead, or when it is a small file and not the
-/// first of its directory to be opened: then it is read now, with the next batch of the
-/// directory's small files. Free it with `fs_inspect_buf_free`. Otherwise `*out` is NULL and
-/// the caller reads the file itself.
+/// A file a batch already read comes with the bytes and metadata that batch read; the
+/// read-ahead gives up its copy. A small file that is not the first of its directory to be
+/// opened comes with its metadata (its listing's, or read from its record when the listing
+/// holds only entry stats), its bytes read with the next batch of the directory's small files
+/// by the handle's first read (the batch's other files are kept for their opening): only that
+/// read blocks on the batch's reads. A handle made by `fs_inspect_file_with_read_context`
+/// starts no batch: it takes only bytes a batch already read. Any other file is opened as `fs_inspect_fs_open` opens it, which reads its record
+/// here.
 ///
-/// An `index` past the entries is `FS_INSPECT_E_NOT_FOUND`. A batch cancelled by the
-/// read-ahead's token or by `cancel` is `FS_INSPECT_E_CANCELLED`.
+/// An `index` past the entries is `FS_INSPECT_E_NOT_FOUND`; a node that is not a regular file
+/// is as `fs_inspect_fs_open` reports it. A cancel of the read-ahead's token or of `cancel` is
+/// `FS_INSPECT_E_CANCELLED`; `*out` reads under both. Free `*out` with `fs_inspect_file_free`;
+/// it may outlive `ra`.
 #[unsafe(no_mangle)]
-pub extern "C" fn fs_inspect_read_ahead_read(
+pub extern "C" fn fs_inspect_read_ahead_open(
     ra: *const FsInspectReadAhead,
     listing: *const FsInspectListing,
     index: usize,
-    out: *mut *mut FsInspectBuf,
+    out: *mut *mut FsInspectFile,
     cancel: *const FsInspectCancel,
 ) -> FsInspectStatus {
     guard(|| {
@@ -132,51 +149,8 @@ pub extern "C" fn fs_inspect_read_ahead_read(
         let l = listing_ref(listing)?;
         out_arg(out, "out")?;
         entry_index(l, index)?;
-        let got = crate::cancel::under(cancel, |c| a.ahead.read(&l.listing, index as u64, c))?;
-        match got {
-            Some(data) => shared_buf_out(out, data),
-            None => put(out, "out", std::ptr::null_mut()),
-        }
-    })
-}
-
-/// Open entry `index` of `listing` without reading: settle what `fs_inspect_read_ahead_read`
-/// would do with it. `*answer` is one of:
-///
-/// - `FS_INSPECT_AHEAD_KEPT`: the file was read ahead. `*kept` is its content, which the
-///   read-ahead gives up. Free it with `fs_inspect_buf_free`.
-/// - `FS_INSPECT_AHEAD_ALONE`: the caller reads the file itself. `*kept` is NULL.
-/// - `FS_INSPECT_AHEAD_BATCH`: call `fs_inspect_read_ahead_read`, which reads the file with the
-///   next batch. `*kept` is NULL.
-///
-/// A caller that must not block, such as an event loop, calls this first and moves only
-/// `FS_INSPECT_AHEAD_BATCH` to a thread that may block. An `index` past the entries is
-/// `FS_INSPECT_E_NOT_FOUND`.
-#[unsafe(no_mangle)]
-pub extern "C" fn fs_inspect_read_ahead_try_open(
-    ra: *const FsInspectReadAhead,
-    listing: *const FsInspectListing,
-    index: usize,
-    answer: *mut u32,
-    kept: *mut *mut FsInspectBuf,
-) -> FsInspectStatus {
-    guard(|| {
-        let a = handle(ra, "read_ahead")?;
-        let l = listing_ref(listing)?;
-        if answer.is_null() {
-            return Err(FfiError::null("answer"));
-        }
-        if kept.is_null() {
-            return Err(FfiError::null("kept"));
-        }
-        entry_index(l, index)?;
-        let got = a.ahead.try_open(&l.listing, index as u64)?;
-        put(answer, "answer", code(got.kind()))?;
-        match got {
-            fs_inspect::fs::Answer::Kept(data) => shared_buf_out(kept, data),
-            fs_inspect::fs::Answer::Alone | fs_inspect::fs::Answer::Batch => put(kept, "kept", std::ptr::null_mut()),
-            _ => put(kept, "kept", std::ptr::null_mut()),
-        }
+        let file = crate::cancel::under(cancel, |c| a.ahead.open(&l.listing, index as u64, c))?;
+        boxed(out, FsInspectFile { file })
     })
 }
 

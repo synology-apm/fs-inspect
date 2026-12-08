@@ -7,6 +7,7 @@
 use fs_inspect_btrfs::BtrfsFs;
 use fs_inspect_core::ns::{self, NodeKind};
 use fs_inspect_core::{DriverContext, Name, Namespace, RootId, StreamId, VolumePath};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_testkit::SparseSource;
 use fs_inspect_testkit::lookup::file;
 use std::sync::Arc;
@@ -32,7 +33,7 @@ fn at(ns: &Arc<dyn Namespace>, path: &str) -> Option<fs_inspect_core::DirEntry> 
 /// Whether the file at `path` gives a mapping (segments mapped one to one).
 fn mapped(ns: &Arc<dyn Namespace>, path: &str) -> bool {
     let e = at(ns, path).unwrap();
-    let segs = ns.clone().open(e.node, StreamId::MAIN).unwrap().segments().unwrap();
+    let segs = ns.clone().open(e.node, StreamId::MAIN).unwrap().segments(NO_CONTEXT).unwrap();
     segs.iter().any(|s| s.physical().is_some())
 }
 
@@ -128,8 +129,8 @@ fn btrfs_compressed() {
         assert!(!ranges.is_empty(), "{image}");
         let reader = ns.clone().open(e.node, StreamId::MAIN).unwrap();
         let mut all = vec![0u8; reader.len() as usize];
-        reader.read_exact_at(0, &mut all).unwrap();
-        let segments = reader.segments().unwrap();
+        reader.read_exact_at(0, &mut all, NO_CONTEXT).unwrap();
+        let segments = reader.segments(NO_CONTEXT).unwrap();
         assert!(
             segments.iter().any(|s| matches!(s.kind, fs_inspect_core::SegmentKind::Encoded { .. })),
             "{image}: {segments:?}"

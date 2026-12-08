@@ -8,6 +8,7 @@ use fs_inspect_core::StructureKind;
 use fs_inspect_core::block::BlockReader;
 use fs_inspect_core::{DiagCode, Error, Finding, FindingKind, Integrity, Limits, Outcome, Result, Role, Site};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, ItemWindow, plan, read_runs};
 
 /// A per-group bitmap.
@@ -52,7 +53,7 @@ pub struct Volume {
 /// bitmap block) does. A primary with a wrong checksum and no backup that holds is used,
 /// reported.
 fn read_superblock(src: &DynSource, integrity: &Integrity) -> Result<(Superblock, Vec<u8>, u64)> {
-    let raw = src.read_vec(SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE)?;
+    let raw = src.read_vec(SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE, NO_CONTEXT)?;
     let site = Site::new(StructureKind::ExtSuperblock);
     let holds = |sb: &Superblock, at: u64| {
         Geometry::new(sb).is_ok() && integrity.ok(Role::Select, site.at(at), || sb.checksum_ok.unwrap_or(true).into())
@@ -69,7 +70,7 @@ fn read_superblock(src: &DynSource, integrity: &Integrity) -> Result<(Superblock
         if at.checked_add(SUPERBLOCK_SIZE as u64).is_none_or(|end| end > src.size()) {
             continue;
         }
-        let b = match src.read_vec(at, SUPERBLOCK_SIZE) {
+        let b = match src.read_vec(at, SUPERBLOCK_SIZE, NO_CONTEXT) {
             Ok(b) => b,
             Err(e) if e.scope() == Scope::Unit => continue,
             Err(e) => return Err(e),
@@ -159,7 +160,7 @@ impl Volume {
             items.push((self.block_offset(blk).map_err(|e| damaged(i, blk, e))?, bs, i));
         }
         let mut blocks: Vec<Option<Vec<u8>>> = vec![None; items.len()];
-        read_runs::<_, Error>(&*self.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
+        read_runs::<_, Error>(&*self.src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
             blocks[i as usize] = b.map(<[u8]>::to_vec);
             Ok(())
         })?;
@@ -224,7 +225,7 @@ impl Volume {
         if n > 1
             && let Some(fs_inspect_core::ByteRange { offset: off, .. }) = self.run_bytes(first, n)
         {
-            match self.src.read_exact_at(off, buf) {
+            match self.src.read_exact_at(off, buf, NO_CONTEXT) {
                 Ok(()) => return Ok(vec![true; n as usize]),
                 Err(e) if e.is_cancelled() => return Err(Error::cancelled()),
                 Err(_) => {}

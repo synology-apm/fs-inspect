@@ -572,12 +572,12 @@ mod tests {
         );
         let fs = crate::format::fs::open_recovered(Arc::new(src), &DriverContext::default()).unwrap();
         let root = NodeId::new(0, 2);
-        let find = |dir: NodeId, n: &str| fs.lookup(dir, &Name::from(n)).unwrap().map(|e| e.node);
+        let find = |dir: NodeId, n: &str| fs.lookup(dir, &Name::from(n)).unwrap().map(|(e, _)| e.node);
         let sub = find(find(root, "fc").unwrap(), "newdir").unwrap();
         let ino = u32::try_from(sub.id).unwrap();
         assert!(fs.fc().dirs[&ino].fresh.is_some(), "made by a fast commit");
         let mut names = Vec::new();
-        fs.read_dir(sub, &mut |e| {
+        fs.read_dir(sub, &mut |e, _| {
             names.push(e.name.to_string());
             ControlFlow::Continue(())
         })
@@ -590,7 +590,7 @@ mod tests {
         // A listing stopped early, in the blocks and among the names added.
         for stop in [1, 4] {
             let mut n = 0;
-            fs.read_dir(sub, &mut |_| {
+            fs.read_dir(sub, &mut |_, _| {
                 n += 1;
                 if n == stop { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
             })

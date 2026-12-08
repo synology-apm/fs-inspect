@@ -6,6 +6,7 @@
 //! `allocated_in`, so fs-inspect sees exactly what it would see in the raw file.
 //! [`SparseImage`] is an image being built in memory that stores only the blocks written to it.
 
+use fs_inspect_io::ReadContext;
 use fs_inspect_io::SourceError;
 use fs_inspect_io::sparse::SparseFile;
 use fs_inspect_io::{BlockSource, check_range};
@@ -38,8 +39,8 @@ impl SparseSource {
 }
 
 impl BlockSource for SparseSource {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-        self.0.read_exact_at(offset, buf)
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+        self.0.read_exact_at(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.0.size()
@@ -131,7 +132,7 @@ impl SparseImage {
 }
 
 impl BlockSource for SparseImage {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], _: &ReadContext) -> Result<(), SourceError> {
         check_range(offset, buf.len(), self.len)?;
         buf.fill(0);
         let end = offset + buf.len() as u64;
@@ -150,6 +151,7 @@ impl BlockSource for SparseImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs_inspect_io::NO_CONTEXT;
 
     #[test]
     fn written_file_reads_back_from_disk() {
@@ -161,7 +163,7 @@ mod tests {
         let path = tmp.path().join("img.fsbs");
         write(&path, img.size(), &img.pieces()).unwrap();
         let back = SparseSource::open(&path);
-        let all = |s: &dyn BlockSource| s.read_vec(0, s.size() as usize).unwrap();
+        let all = |s: &dyn BlockSource| s.read_vec(0, s.size() as usize, NO_CONTEXT).unwrap();
         assert_eq!(all(&*back), all(&img));
         assert_eq!(back.file().runs().count(), 2, "adjacent blocks are one run");
         let mut dense = vec![0u8; 3 * BLOCK];

@@ -22,7 +22,7 @@ use fs_inspect_io::ahead::HelperReads;
 use std::sync::{Mutex, PoisonError};
 
 use crate::device::PartitionEntry;
-use crate::fs::{FsHandle, Name, NodeId, NodeKind, RootId, RootInfo, RootKind, StreamId};
+use crate::fs::{DirOptions, File, FsHandle, Name, NodeId, NodeKind, RootId, RootInfo, RootKind, StreamId};
 use crate::set::{
     ContainerInfo, ContainerKind, DeviceRef, DiskSet, LogicalInfo, Readability, VolumeEntry, VolumeIndex,
     VolumeLocation,
@@ -33,8 +33,8 @@ use fs_inspect_guest::fstab::{self, FstabEntry, Spec};
 use fs_inspect_guest::mounted_devices::{self, WinDevice};
 use fs_inspect_guest::regf::Hive;
 
-/// The largest SYSTEM hive read (servers' reach a few hundred MiB only with huge driver
-/// stores; desktops' are 10 to 30 MiB).
+/// The largest SYSTEM hive accepted (servers' reach a few hundred MiB only with huge driver
+/// stores; desktops' are 10 to 30 MiB). Only the cells on the way to `MountedDevices` are read.
 const MAX_HIVE: u64 = 256 << 20;
 /// The largest fstab read.
 const MAX_FSTAB: u64 = 1 << 20;
@@ -170,13 +170,13 @@ impl<'a> Search<'a> {
         let opening = vols.iter().filter(|v| searched(v).is_some()).map(|v| v.index);
         let depth = set.queue_depth();
         fs_inspect_io::ahead::try_map(depth, HelperReads::Ahead, opening, &|vi| s.open(vi).map(drop))?;
-        let mut windows: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut windows: Vec<(usize, File)> = Vec::new();
         let mut linux: Vec<(usize, Vec<FstabEntry>)> = Vec::new();
         for (v, os) in vols.iter().filter_map(|v| Some((v, searched(v)?))) {
             match os {
                 GuestOs::Windows => {
                     let Some(root) = s.open(v.index)?.and_then(|o| o.default_root()) else { continue };
-                    if let Some(hive) = s.read(v.index, root, "Windows/System32/config/SYSTEM", MAX_HIVE)? {
+                    if let Some(hive) = s.open_file(v.index, root, "Windows/System32/config/SYSTEM", MAX_HIVE)? {
                         windows.push((s.systems.len(), hive));
                         s.systems.push(GuestSystem { os: GuestOs::Windows, volume: v.index, root });
                     }
@@ -223,7 +223,7 @@ impl<'a> Search<'a> {
             }
         }
         for (si, hive) in windows {
-            s.windows_mounts(si, &hive)?;
+            s.windows_mounts(si, hive)?;
         }
         for (si, entries) in linux {
             s.linux_mounts(si, &entries)?;
@@ -281,16 +281,33 @@ impl<'a> Search<'a> {
         Ok(Opened { info, fs, roots })
     }
 
-    /// File `path` of root `root` of volume `vi`, at most `max` bytes; `None` when it is not
-    /// there. A file that is there but cannot be read for what its volume holds ([`Scope::Unit`])
+    /// File `path` of root `root` of volume `vi`, opened; `None` when it is not there. A file
+    /// over `max` bytes, or that cannot be opened for what its volume holds ([`Scope::Unit`]),
     /// is reported and `None`; any other error stops the search.
-    fn read(&self, vi: VolumeIndex, root: RootId, path: &str, max: u64) -> Result<Option<Vec<u8>>> {
+    fn open_file(&self, vi: VolumeIndex, root: RootId, path: &str, max: u64) -> Result<Option<File>> {
         let Some(o) = self.open(vi)? else { return Ok(None) };
         let (Some(h), Some(r)) = (o.fs.as_ref(), o.roots.iter().find(|r| r.root == RootId(root.0))) else {
             return Ok(None);
         };
-        match read_file(h, r.node, path, max) {
-            Ok(b) => Ok(b),
+        let opened = open_file(h, r.node, path).and_then(|f| match f {
+            Some(f) if f.size() > max => Err(Error::limit(format!("{path} is {} bytes, more than {max}", f.size()))),
+            f => Ok(f),
+        });
+        self.of_volume(vi, path, opened).map(Option::flatten)
+    }
+
+    /// File `path` of root `root` of volume `vi`, at most `max` bytes, read whole; `None` as
+    /// [`open_file`](Self::open_file) has it, or when it cannot be read.
+    fn read(&self, vi: VolumeIndex, root: RootId, path: &str, max: u64) -> Result<Option<Vec<u8>>> {
+        let Some(f) = self.open_file(vi, root, path, max)? else { return Ok(None) };
+        self.of_volume(vi, path, f.read_whole())
+    }
+
+    /// `result` of reading `path` on volume `vi`: an error of what the volume holds
+    /// ([`Scope::Unit`]) is reported and `None`; any other is returned.
+    fn of_volume<T>(&self, vi: VolumeIndex, path: &str, result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Ok(v) => Ok(Some(v)),
             Err(e) => match e.scope() {
                 Scope::Unit => {
                     self.diag.warn(DiagCode::GuestConfig, format!("volume {vi}: {path} cannot be read: {e}"));
@@ -316,17 +333,12 @@ impl<'a> Search<'a> {
         self.diag.report(Severity::Info, DiagCode::GuestConfig, message);
     }
 
-    /// Windows system `si`'s drive letters, from its SYSTEM hive.
-    fn windows_mounts(&mut self, si: usize, hive: &[u8]) -> Result<()> {
+    /// Windows system `si`'s drive letters, from its SYSTEM hive `hive`, read as far as its
+    /// `MountedDevices` key.
+    fn windows_mounts(&mut self, si: usize, hive: File) -> Result<()> {
         let at = self.systems[si].volume;
-        let letters = match Hive::open(hive).and_then(|h| mounted_devices::drive_letters(&h)) {
-            Ok(l) => l,
-            Err(e) => {
-                self.diag.warn(DiagCode::GuestConfig, format!("volume {at}: the SYSTEM hive cannot be read: {e}"));
-                self.unread(at, e.kind());
-                return Ok(());
-            }
-        };
+        let read = Hive::open(hive).and_then(|h| mounted_devices::drive_letters(&h));
+        let Some(letters) = self.of_volume(at, "the SYSTEM hive", read)? else { return Ok(()) };
         for (letter, dev) in letters {
             let found = match &dev {
                 WinDevice::Gpt(guid) => self.first(|v, _| {
@@ -508,24 +520,20 @@ fn searched(v: &VolumeEntry) -> Option<GuestOs> {
     }
 }
 
-/// Regular file `path` (names separated by `/`) under directory `dir`, at most `max` bytes;
-/// `None` when no regular file is there.
-fn read_file(h: &FsHandle, dir: NodeId, path: &str, max: u64) -> Result<Option<Vec<u8>>> {
+/// Regular file `path` (names separated by `/`) under directory `dir`, opened; `None` when no
+/// regular file is there.
+fn open_file(h: &FsHandle, dir: NodeId, path: &str) -> Result<Option<File>> {
     let names: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
     let mut node = dir;
     for (i, name) in names.iter().enumerate() {
         let want = if i + 1 == names.len() { NodeKind::File } else { NodeKind::Dir };
-        let Some(e) = h.lookup(node, &Name::new(name), None)? else { return Ok(None) };
-        if h.stat(e.node, None)?.kind != want {
+        let Some(l) = h.lookup(node, &Name::new(name), &DirOptions::default(), None)? else { return Ok(None) };
+        if h.stat(l.entry.node, None)?.kind != want {
             return Ok(None);
         }
-        node = e.node;
+        node = l.entry.node;
     }
-    let f = h.open(node, StreamId::MAIN, None)?;
-    if f.size() > max {
-        return Err(Error::limit(format!("{path} is {} bytes, more than {max}", f.size())));
-    }
-    Ok(Some(f.read_whole()?))
+    h.open(node, StreamId::MAIN, None).map(Some)
 }
 
 fn partition_guid(v: &VolumeEntry) -> Option<&str> {

@@ -27,10 +27,10 @@ fn seen(fs: &FsHandle) -> Seen {
     let mut files = Vec::new();
     for b in &fs.walker(root, &WalkOptions::default().with_want(Want::STAT), None).unwrap() {
         for w in b.unwrap() {
-            let size = w.info.as_ref().map(|i| i.as_ref().unwrap().stat.size);
+            let size = w.listed.info.as_ref().map(|i| i.as_ref().unwrap().stat.size);
             walked.push((w.path.clone(), size));
-            if w.entry.kind == Some(NodeKind::File) {
-                files.push(w.entry.node);
+            if w.listed.entry.kind == Some(NodeKind::File) {
+                files.push(w.listed.entry.node);
             }
         }
     }

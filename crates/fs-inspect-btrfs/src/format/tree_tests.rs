@@ -240,7 +240,7 @@ fn a_child_that_does_not_match_its_parent_is_refused() {
 }
 
 #[test]
-fn leaves_are_cached_together_for_the_keys_asked_for() {
+fn each_key_s_leaf_is_found_and_those_read_ahead_are_cached() {
     let (l1, l2, l3, top) = (L + 0x1000, L + 0x2000, L + 0x3000, L);
     let r = reader(&[
         (top, internal(top, 1, &[(10, l1), (30, l2), (50, l3)])),
@@ -248,18 +248,86 @@ fn leaves_are_cached_together_for_the_keys_asked_for() {
         (l2, leaf(l2, &[30])),
         (l3, leaf(l3, &[50])),
     ]);
-    assert_eq!(r.cache_leaves(root(top, 1), &[]), 0);
-    // A leaf root has no leaves under it to read ahead: one key counts as covered.
-    assert_eq!(r.cache_leaves(root(l1, 0), &[k(10), k(11)]), 2);
-    assert_eq!(r.cache_leaves(root(top, 1), &[k(10), k(30), k(55)]), 3);
+    assert!(r.leaves(root(top, 1), &[]).unwrap().is_empty());
+    // A leaf root has no leaves under it to read ahead.
+    assert_eq!(r.leaves(root(l1, 0), &[k(10), k(11)]).unwrap(), [Some(vec![]), Some(vec![])]);
+    let found = r.leaves(root(top, 1), &[k(10), k(30), k(55)]).unwrap();
+    assert_eq!(found, [Some(vec![(l1, 0, GEN)]), Some(vec![(l2, 0, GEN)]), Some(vec![(l3, 0, GEN)])]);
+    r.read_ahead(&found.into_iter().flatten().flatten().collect::<Vec<_>>()).unwrap();
     for l in [l1, l2, l3] {
         assert!(r.is_cached(l), "{l:#x}");
     }
+    // Cached leaves are found too: a hold takes them from the cache.
+    assert_eq!(r.leaves(root(top, 1), &[k(10)]).unwrap(), [Some(vec![(l1, 0, GEN)])]);
     // A damaged leaf is left to the read that follows, which reports it.
     let mut bad = leaf(l2, &[30]);
     put_u64(&mut bad, 48, l3);
     let r = reader(&[(top, internal(top, 1, &[(10, l1), (30, l2)])), (l1, leaf(l1, &[10])), (l2, bad)]);
-    assert_eq!(r.cache_leaves(root(top, 1), &[k(10), k(30)]), 2);
+    r.read_ahead(&[(l1, 0, GEN), (l2, 0, GEN)]).unwrap();
     assert!(!r.is_cached(l2));
     corrupt_saying(TreePath::search(&r, root(top, 1), k(30), 100), "header bytenr");
+    // A root deeper than a tree goes is an error.
+    corrupt_saying(r.leaves(root(top, MAX_LEVEL + 1), &[k(10)]), "too deep");
+}
+
+#[test]
+fn a_cancel_while_finding_leaves_is_returned() {
+    use fs_inspect_io::cancel::{CancelSource, CancelToken};
+    let (l1, top) = (L + 0x1000, L);
+    let base = reader(&[(top, internal(top, 1, &[(10, l1)])), (l1, leaf(l1, &[10]))]);
+    let token = CancelToken::new();
+    token.cancel();
+    let r = TreeReader::new(
+        Arc::new(CancelSource::new(base.source().clone(), token)),
+        base.map().clone(),
+        NS as u32,
+        CsumType::Crc32c,
+        FSID,
+        Diagnostics::new(),
+        base.integrity().clone(),
+    );
+    assert!(r.leaves(root(top, 1), &[k(10)]).unwrap_err().is_cancelled());
+}
+
+/// The keys go down together, a level at a time: the root, then every node of the level below
+/// in one read, then the leaves in one, however many keys and nodes.
+#[test]
+fn leaves_are_found_a_level_at_a_time() {
+    use fs_inspect_io::CountingSource;
+    let top = L;
+    let mids: Vec<u64> = (1..=4).map(|i| L + i * 0x1000).collect();
+    let leaves: Vec<u64> = (5..13).map(|i| L + i * 0x1000).collect();
+    let mut nodes = vec![(top, encode::internal(top, 2, 5, GEN, &[]))];
+    let mut top_ptrs = Vec::new();
+    for (m, &mid) in mids.iter().enumerate() {
+        let below = &leaves[m * 2..m * 2 + 2];
+        let firsts: Vec<u64> = (0..2).map(|j| 100 * (m as u64 * 2 + j) + 10).collect();
+        top_ptrs.push((k(firsts[0]), mid, GEN));
+        nodes.push((mid, internal(mid, 1, &[(firsts[0], below[0]), (firsts[1], below[1])])));
+        for (j, &l) in below.iter().enumerate() {
+            nodes.push((l, leaf(l, &[firsts[j], firsts[j] + 1])));
+        }
+    }
+    nodes[0].1 = encode::internal(top, 2, 5, GEN, &top_ptrs);
+    let base = reader(&nodes);
+    let counting = CountingSource::new(base.source().clone());
+    let r = TreeReader::new(
+        counting.clone(),
+        base.map().clone(),
+        NS as u32,
+        CsumType::Crc32c,
+        FSID,
+        Diagnostics::new(),
+        base.integrity().clone(),
+    );
+    let keys: Vec<Key> = (0..8).flat_map(|i| [k(100 * i + 10), k(100 * i + 11)]).collect();
+    let found: Vec<_> = r.leaves(root(top, 2), &keys).unwrap().into_iter().flatten().flatten().collect();
+    assert_eq!(found.len(), keys.len());
+    let mut distinct = found.clone();
+    distinct.dedup();
+    r.read_ahead(&distinct).unwrap();
+    assert_eq!(counting.stats().reads, 3);
+    for l in leaves {
+        assert!(r.is_cached(l), "{l:#x}");
+    }
 }

@@ -102,7 +102,7 @@ fn each_browsing_call_stops_at_its_own_token() {
     let calls: Vec<(&str, Box<Call<'_>>)> = vec![
         ("stat", Box::new(|fs| fs.stat(file, c).map(drop))),
         ("info", Box::new(|fs| fs.info(file, Want::ALL, c).map(drop))),
-        ("lookup", Box::new(|fs| fs.lookup(dir, &"a.bin".into(), c).map(drop))),
+        ("lookup", Box::new(|fs| fs.lookup(dir, &"a.bin".into(), &DirOptions::default(), c).map(drop))),
         ("resolve", Box::new(|fs| fs.resolve(root, "/dir/a.bin", c).map(drop))),
         ("open", Box::new(|fs| fs.open(file, StreamId::MAIN, c).map(drop))),
         ("info names", Box::new(|fs| fs.info(file, Want::NAMES, c).map(drop))),
@@ -190,9 +190,9 @@ fn a_set_token_covers_everything_of_the_set() {
     is_cancelled("a map under a cancelled set", vol.map(&VolumeMapOptions::default(), None));
 }
 
-/// A read-ahead's batch stops at the read-ahead's token or the call's, with
-/// [`ErrorKind::Cancelled`](fs_inspect::ErrorKind): nothing is read ahead, and the next batch
-/// starts where the cancelled one did.
+/// A read-ahead's batch stops at the read-ahead's token or the token of the read running it,
+/// with [`ErrorKind::Cancelled`](fs_inspect::ErrorKind): nothing is read ahead, and the next
+/// batch starts where the cancelled one did.
 #[test]
 fn a_read_ahead_stops_at_its_token_or_the_call_s() {
     let v = volume();
@@ -201,22 +201,28 @@ fn a_read_ahead_stops_at_its_token_or_the_call_s() {
     let listing = fs.dir(fs.roots(None).unwrap()[0].node, &opts, None).collect(None).unwrap();
     let find = |s: &str| listing.find(&s.parse().unwrap()).unwrap();
     let (first, small) = (find("frag.bin"), find("small.txt"));
-    // Reading the folder's second file reads a batch: here one that reads it.
-    let read = |handle: Option<&CancelToken>, call: Option<&CancelToken>| {
+    // Reading the folder's second file opened reads a batch: here one that reads it.
+    let open = |handle: Option<&CancelToken>| {
         let ahead = fs.read_ahead(&ReadAheadOptions::default(), handle);
-        assert!(ahead.read(&listing, first, None).unwrap().is_none(), "the first opening reads alone");
-        let got = ahead.read(&listing, small, call);
-        (got, ahead)
+        ahead.open(&listing, first, None).unwrap();
+        assert_eq!(ahead.stats().batches, 0, "the first opening reads alone");
+        let file = ahead.open(&listing, small, None).unwrap();
+        (file, ahead)
     };
-    let (got, ahead) = read(Some(&CancelToken::new()), Some(&CancelToken::new()));
-    assert_eq!(got.unwrap().map(|d| d.len()), Some(10));
+    let read = |file: &fs_inspect::fs::File, call: Option<&CancelToken>| file.read_at(0, &mut [0u8; 64], call);
+    let (file, ahead) = open(Some(&CancelToken::new()));
+    assert_eq!(read(&file, Some(&CancelToken::new())).unwrap(), 10);
     assert!(ahead.stats().files_read > 0, "with the folder's other small files");
-    let (got, ahead) = read(None, Some(&cancelled()));
-    is_cancelled("the call's token", got);
+    let (file, ahead) = open(None);
+    is_cancelled("the call's token", read(&file, Some(&cancelled())));
     assert_eq!(ahead.stats().files_read, 0);
-    // Not cancelled again, the same opening reads the batch the cancelled one did not.
-    assert_eq!(ahead.read(&listing, small, None).unwrap().map(|d| d.len()), Some(10));
-    let (got, ahead) = read(Some(&cancelled()), None);
-    is_cancelled("the read-ahead's token", got);
+    // Not cancelled again, the same file reads the batch the cancelled one did not.
+    assert_eq!(read(&file, None).unwrap(), 10);
+    assert!(ahead.stats().files_read > 1);
+    let token = CancelToken::new();
+    let (file, ahead) = open(Some(&token));
+    token.cancel();
+    is_cancelled("the read-ahead's token", read(&file, None));
     assert_eq!(ahead.stats().files_read, 0);
+    is_cancelled("an opening under the read-ahead's token", ahead.open(&listing, small, None));
 }

@@ -56,9 +56,7 @@ def test_errors_pickle(ntfs: fi.Fs) -> None:
     assert str(again) == str(located) == "corrupt structure: bad (superblock at 0x400)"
 
 
-def error_and_text(
-    kind: str, message: str, space: str | None = None, offset: int = 0
-) -> tuple[fi.FsInspectError, str]:
+def error_and_text(kind: str, message: str, space: str | None = None, offset: int = 0) -> tuple[fi.FsInspectError, str]:
     """The library's error of ``kind`` saying ``message`` (found in ``superblock`` at
     ``offset`` of ``space``), as raised, and its text as the library writes it."""
     got: tuple[fi.FsInspectError, str] = _native._error_and_text(kind, message, space, offset)  # type: ignore[attr-defined]

@@ -72,7 +72,7 @@ class Mem(fi.Source):
     def size(self) -> int:
         return len(self.data)
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
         buf[:] = self.data[offset : offset + len(buf)]
         return len(buf)
 

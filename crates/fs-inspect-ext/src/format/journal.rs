@@ -726,6 +726,7 @@ mod tests {
     use fs_inspect_core::ErrorKind;
     use fs_inspect_core::patch::{PatchBuilder, PatchSource};
     use fs_inspect_core::store::Scratch;
+    use fs_inspect_io::NO_CONTEXT;
     use fs_inspect_io::{BlockSource, MemSource};
     use std::sync::Arc;
 
@@ -844,7 +845,7 @@ mod tests {
         log.replay(BS, &mut b)?;
         let src = PatchSource::new(Arc::new(MemSource::new(img)), Arc::new(b.finish(size)?))?;
         let mut out = vec![0u8; 16 * BS as usize];
-        src.read_exact_at(0, &mut out).map_err(Error::io)?;
+        src.read_exact_at(0, &mut out, NO_CONTEXT).map_err(Error::io)?;
         Ok(out)
     }
 

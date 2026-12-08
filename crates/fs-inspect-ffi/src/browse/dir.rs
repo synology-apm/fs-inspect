@@ -4,7 +4,7 @@
 use super::*;
 use crate::errors::{FsInspectItemErrors, ItemError, clear_item_errors, put_item_errors};
 use crate::support::{StridedStruct, put_strided, strided_struct};
-use fs_inspect::fs::{Listing, WalkEntry, Walker};
+use fs_inspect::fs::{Listed, Listing, WalkEntry, Walker};
 use std::collections::VecDeque;
 
 /// `fs_inspect_dir_entry.encoding`: what `raw` holds.
@@ -44,6 +44,9 @@ pub struct FsInspectDirEntry {
     /// on (`\#` is not an escape, so no name ends that way). `fs_inspect_dir_find` and
     /// `fs_inspect_listing_find` take this identity.
     pub occurrence: u32,
+    /// With `FS_INSPECT_DIR_FLAG_ENTRY_STAT`: what the directory shows of the entry; NULL when
+    /// not asked for or not read (the call's item errors say why).
+    pub entry_stat: *const FsInspectEntryStat,
 }
 
 strided_struct!(FsInspectDirEntry, occurrence);
@@ -53,6 +56,12 @@ strided_struct!(FsInspectDirEntry, occurrence);
 /// batch are read together, in the order their records are on the volume: far fewer reads than
 /// a `fs_inspect_fs_stat` of each entry.
 pub const FS_INSPECT_DIR_FLAG_STAT: u32 = 1;
+
+/// `fs_inspect_dir_options.flags`, `fs_inspect_walk_options.flags`: also give each entry's
+/// `fs_inspect_entry_stat` (the entry's `entry_stat`): the record's stat where the entry's record
+/// is read (with `FS_INSPECT_DIR_FLAG_STAT`, where its directory keeps no copy, or for a cloud
+/// file), else the copy its directory keeps (FAT, exFAT, NTFS), with no record read.
+pub const FS_INSPECT_DIR_FLAG_ENTRY_STAT: u32 = 1 << 2;
 
 /// How a directory is listed; all-zero (or NULL) is names only.
 #[repr(C)]
@@ -74,11 +83,13 @@ impl Default for FsInspectDirOptions {
     }
 }
 
-/// What an entry's info is read with (`FS_INSPECT_DIR_FLAG_STAT` in `flags`, the field `what`;
-/// `allowed`: the flags the call knows): [`Want::NONE`] names only.
-fn listing_want(what: &str, flags: u32, allowed: u32) -> FfiResult<Want> {
-    unknown_bits(what, flags, allowed)?;
-    Ok(if flags & FS_INSPECT_DIR_FLAG_STAT != 0 { Want::STAT } else { Want::NONE })
+/// The options a listing's `flags` (the field `what`; `allowed`: the flags the call knows
+/// besides `FS_INSPECT_DIR_FLAG_STAT` and `FS_INSPECT_DIR_FLAG_ENTRY_STAT`) ask for; none: names
+/// only.
+pub(super) fn listing_options(what: &str, flags: u32, allowed: u32) -> FfiResult<DirOptions> {
+    unknown_bits(what, flags, allowed | FS_INSPECT_DIR_FLAG_STAT | FS_INSPECT_DIR_FLAG_ENTRY_STAT)?;
+    let want = if flags & FS_INSPECT_DIR_FLAG_STAT != 0 { Want::STAT } else { Want::NONE };
+    Ok(DirOptions::default().with_want(want).with_entry_stat(flags & FS_INSPECT_DIR_FLAG_ENTRY_STAT != 0))
 }
 
 /// An entry for C, with what its pointers point at.
@@ -88,20 +99,23 @@ struct EntryC {
     raw: Vec<u8>,
     encoding: u32,
     stat: Option<FsInspectStat>,
+    entry_stat: Option<FsInspectEntryStat>,
     occurrence: u32,
 }
 
-type Info = Option<fs_inspect::Result<fs_inspect::fs::NodeInfo>>;
-
 impl EntryC {
-    /// Hold `e`, its stat (if read) and its occurrence (0: not counted).
-    fn new(e: &DirEntry, info: &Info, occurrence: u32) -> Self {
-        let (raw, encoding) = name_raw(&e.name);
-        let stat = match info {
+    /// Hold `l`'s name, its stat and entry stat (if read) and its occurrence.
+    fn new(l: &Listed) -> Self {
+        let (raw, encoding) = name_raw(&l.entry.name);
+        let stat = match &l.info {
             Some(Ok(i)) => Some(stat_c(&i.stat)),
             _ => None,
         };
-        EntryC { name: cstring(&e.name.escape()), raw, encoding, stat, occurrence }
+        let entry_stat = match &l.entry_stat {
+            Some(Ok(s)) => Some(entry_stat_c(s)),
+            _ => None,
+        };
+        EntryC { name: cstring(&l.entry.name.escape()), raw, encoding, stat, entry_stat, occurrence: l.occurrence }
     }
 
     /// `e` as C sees it, pointing into `self`.
@@ -116,13 +130,22 @@ impl EntryC {
             node: e.node.into(),
             stat: self.stat.as_ref().map_or(std::ptr::null(), |s| s as *const FsInspectStat),
             occurrence: self.occurrence,
+            entry_stat: self.entry_stat.as_ref().map_or(std::ptr::null(), |s| s as *const FsInspectEntryStat),
         }
     }
 }
 
-/// The item errors of entries whose info could not be read, by their index.
-fn info_errors<'a>(infos: impl Iterator<Item = &'a Info>) -> Vec<ItemError> {
-    infos.enumerate().filter_map(|(i, info)| info.as_ref()?.as_ref().err().map(|e| ItemError::new(i, e))).collect()
+/// The error an entry's info or entry stat failed with (both come from its record).
+fn read_error(l: &Listed) -> Option<&fs_inspect::Error> {
+    fn err<T>(r: &Option<fs_inspect::Result<T>>) -> Option<&fs_inspect::Error> {
+        r.as_ref()?.as_ref().err()
+    }
+    err(&l.info).or_else(|| err(&l.entry_stat))
+}
+
+/// The item errors of entries whose info or entry stat could not be read, by their index.
+pub(super) fn info_errors<'a>(entries: impl Iterator<Item = &'a Listed>) -> Vec<ItemError> {
+    entries.enumerate().filter_map(|(i, l)| read_error(l).map(|e| ItemError::new(i, e))).collect()
 }
 
 /// A name as stored, and its `FS_INSPECT_NAME_*`.
@@ -199,12 +222,8 @@ pub extern "C" fn fs_inspect_dir_open(
 ) -> FsInspectStatus {
     guard(|| {
         let o = if opts.is_null() { FsInspectDirOptions::default() } else { read_sized(opts, "opts")? };
-        let want = listing_want("fs_inspect_dir_options.flags", o.flags, FS_INSPECT_DIR_FLAG_STAT)?;
-        let cursor = fs_ref(fs)?.fs.dir(
-            dir.into(),
-            &DirOptions::default().with_want(want),
-            crate::cancel::token(cancel).as_ref(),
-        );
+        let options = listing_options("fs_inspect_dir_options.flags", o.flags, 0)?;
+        let cursor = fs_ref(fs)?.fs.dir(dir.into(), &options, crate::cancel::token(cancel).as_ref());
         boxed(out, FsInspectDir { cursor, held: Vec::new() })
     })
 }
@@ -241,12 +260,12 @@ pub extern "C" fn fs_inspect_dir_read(
             return put(n_written, "n_written", 0);
         }
         let batch = d.run(cancel, |c, t| c.read(cap, t))?;
-        d.held = batch.iter().map(|l| EntryC::new(&l.entry, &l.info, l.occurrence)).collect();
+        d.held = batch.iter().map(EntryC::new).collect();
         for (i, (l, h)) in batch.iter().zip(&d.held).enumerate() {
             put_strided(entries, elem_size, i, h.c(&l.entry));
         }
         put(n_written, "n_written", batch.len())?;
-        put_item_errors(errors, info_errors(batch.iter().map(|l| &l.info)));
+        put_item_errors(errors, info_errors(batch.iter()));
         Ok(())
     })
 }
@@ -315,7 +334,7 @@ pub extern "C" fn fs_inspect_dir_collect(
         d.held.clear();
         out_arg(out, "out")?;
         let listing = d.run(cancel, |c, t| c.collect(t))?;
-        let errs = info_errors(listing.entries().iter().map(|l| &l.info));
+        let errs = info_errors(listing.entries().iter());
         boxed(out, FsInspectListing::new(listing))?;
         put_item_errors(errors, errs);
         Ok(())
@@ -341,8 +360,8 @@ pub struct FsInspectListing {
 }
 
 impl FsInspectListing {
-    fn new(listing: Listing) -> Self {
-        let held = listing.entries().iter().map(|l| EntryC::new(&l.entry, &l.info, l.occurrence)).collect();
+    pub(super) fn new(listing: Listing) -> Self {
+        let held = listing.entries().iter().map(EntryC::new).collect();
         FsInspectListing { listing, held }
     }
 }
@@ -475,8 +494,9 @@ pub extern "C" fn fs_inspect_listing_order_read(
 }
 
 /// Copy up to `cap` entries, from position `start`, into `buf`, as a read-ahead sees them
-/// (`fs_inspect_read_ahead_read`). `*n_written` is how many; 0 at or past the end. A file is
-/// `readable` when it was listed with its stat and its content is on the volume.
+/// (`fs_inspect_read_ahead_open`). `*n_written` is how many; 0 at or past the end. A file is
+/// `readable` when it was listed with its stat or entry stat (`FS_INSPECT_DIR_FLAG_STAT`,
+/// `_ENTRY_STAT`) and its content is on the volume.
 #[unsafe(no_mangle)]
 pub extern "C" fn fs_inspect_listing_siblings_read(
     l: *const FsInspectListing,
@@ -522,10 +542,11 @@ pub struct FsInspectWalkOptions {
     /// directory's entries, then enters its subdirectories in turn, holding no whole listing.
     /// `_PREORDER` enters a directory right after its own entry, as `tree` prints.
     pub order: u32,
-    /// `FS_INSPECT_DIR_FLAG_STAT`, `FS_INSPECT_WALK_FLAG_KEEP_GOING`.
+    /// `FS_INSPECT_DIR_FLAG_STAT`, `FS_INSPECT_DIR_FLAG_ENTRY_STAT`,
+    /// `FS_INSPECT_WALK_FLAG_KEEP_GOING`.
     pub flags: u32,
-    /// The most entries a batch holds when stats are read (a batch's stats are read together);
-    /// 0: the default.
+    /// The most entries a batch holds when records are read (for stats or entry stats; a batch's
+    /// are read together); 0: the default.
     pub batch: u32,
 }
 
@@ -545,7 +566,8 @@ impl Default for FsInspectWalkOptions {
 pub struct FsInspectWalkEntry {
     /// Levels below the top (the top directory's entries: 0).
     pub depth: usize,
-    /// Its path from the top: names escaped as `name`, each after a `/`. NUL terminated.
+    /// Its path from the top: the ids of the entries on the way (a name escaped as `name`,
+    /// `\#n` after a repeat), each after a `/`. NUL terminated.
     pub path: *const c_char,
     /// The name, as `fs_inspect_dir_entry.name`.
     pub name: *const c_char,
@@ -567,6 +589,12 @@ pub struct FsInspectWalkEntry {
     /// With `FS_INSPECT_DIR_FLAG_STAT`: its metadata; NULL when not asked for or not read (the
     /// batch's item errors say why; the walk goes on).
     pub stat: *const FsInspectStat,
+    /// With `FS_INSPECT_DIR_FLAG_ENTRY_STAT`: what its directory shows of it, as
+    /// `fs_inspect_dir_entry.entry_stat`.
+    pub entry_stat: *const FsInspectEntryStat,
+    /// Which of its directory's names exactly alike it is, as
+    /// `fs_inspect_dir_entry.occurrence`: `path` names a repeat by it.
+    pub occurrence: u32,
 }
 
 strided_struct!(FsInspectWalkEntry, stat);
@@ -600,13 +628,11 @@ pub extern "C" fn fs_inspect_fs_walk(
         let f = fs_ref(fs)?;
         out_arg(out, "out")?;
         let o = if opts.is_null() { FsInspectWalkOptions::default() } else { read_sized(opts, "opts")? };
+        let listing = listing_options("fs_inspect_walk_options.flags", o.flags, FS_INSPECT_WALK_FLAG_KEEP_GOING)?;
         let mut wo = WalkOptions::default()
             .with_max_depth((o.max_depth != 0).then_some(o.max_depth as usize))
-            .with_want(listing_want(
-                "fs_inspect_walk_options.flags",
-                o.flags,
-                FS_INSPECT_DIR_FLAG_STAT | FS_INSPECT_WALK_FLAG_KEEP_GOING,
-            )?)
+            .with_want(listing.want)
+            .with_entry_stat(listing.entry_stat)
             .with_on_error(if o.flags & FS_INSPECT_WALK_FLAG_KEEP_GOING != 0 {
                 fs_inspect::fs::OnError::SkipAndReport
             } else {
@@ -669,10 +695,10 @@ pub extern "C" fn fs_inspect_walk_next_batch(
         }
         let take = cap.min(w.pending.len());
         let handed: Vec<WalkEntry> = w.pending.drain(..take).collect();
-        w.held = handed.iter().map(|e| (EntryC::new(&e.entry, &e.info, 0), cstring(&e.path))).collect();
+        w.held = handed.iter().map(|e| (EntryC::new(&e.listed), cstring(&e.path))).collect();
         let mut errs = Vec::new();
         for (i, (e, (c, path))) in handed.iter().zip(&w.held).enumerate() {
-            let d = c.c(&e.entry);
+            let d = c.c(&e.listed.entry);
             let r = FsInspectWalkEntry {
                 depth: e.depth,
                 path: path.as_ptr(),
@@ -685,9 +711,11 @@ pub extern "C" fn fs_inspect_walk_next_batch(
                 failed: e.failed.is_some(),
                 node: d.node,
                 stat: d.stat,
+                entry_stat: d.entry_stat,
+                occurrence: d.occurrence,
             };
             put_strided(entries, elem_size, i, r);
-            if let Some(err) = e.failed.as_ref().or_else(|| e.info.as_ref().and_then(|r| r.as_ref().err())) {
+            if let Some(err) = e.failed.as_ref().or_else(|| read_error(&e.listed)) {
                 errs.push(ItemError::new(i, err));
             }
         }

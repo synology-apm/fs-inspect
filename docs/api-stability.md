@@ -16,7 +16,7 @@ rules under [C ABI](#c-abi).
 
 | What | Items | Promise |
 |---|---|---|
-| `fs-inspect` (the facade) | `DiskSet` (with `DiskSpec`, `SetDisk`, `DiskProblem`, `OpenOptions`, `Device`, `VolumeEntry`, `PartitionInfo` and its `PartitionType`, `guest` and its `Guest`, `GuestSystem`, `GuestMount`, `GuestOs`, `MountPoint`), `catalog` (`Catalog`, `CatalogVolume` and its `CatalogState`, `CatalogRoot`, `CatalogGroup`, `CatalogDisk`, `CatalogMount`, `CatalogProblem`; the name rules of its module docs), `Volume`, `Map`, `Bitmap`, `ExcludePattern`; `layout` (`DiskLayout`); `FsHandle` (`roots` and `RootInfo` with its `RootAccess`, `visible_roots`, `lookup`, `dir` and `DirCursor`, `stat`, `info`, `usage`, `walker`, `read_ahead` and `ReadAhead`), `File`; `export`, `verify`; `Error`; `BlockSource` and `io` (the sources fs-inspect builds on), `range` (`RangeSet` and the streaming operations); the `Named` trait (every enum's stable names and codes); `Limits`; `CancelToken`, `set_cache_budget` and `cache_bytes`, `set_max_helper_threads` (process-wide) | semver |
+| `fs-inspect` (the facade) | `DiskSet` (with `DiskSpec`, `SetDisk`, `DiskProblem`, `OpenOptions`, `Device`, `VolumeEntry`, `PartitionInfo` and its `PartitionType`, `guest` and its `Guest`, `GuestSystem`, `GuestMount`, `GuestOs`, `MountPoint`), `catalog` (`Catalog`, `CatalogVolume` and its `CatalogState`, `CatalogRoot`, `CatalogGroup`, `CatalogDisk`, `CatalogMounts` and its `CatalogMount` and `MountsProblem`; the name and mount rules of its module docs), `Volume`, `Map`, `Bitmap`, `ExcludePattern`; `layout` (`DiskLayout`); `FsHandle` (`roots` and `RootInfo` with its `RootAccess`, `visible_roots`, `lookup`, `dir` and `DirCursor`, `stat`, `info`, `usage`, `walker`, `read_ahead` and `ReadAhead`), `File`; `export`, `verify`; `Error`; `BlockSource` and `io` (the sources fs-inspect builds on), `range` (`RangeSet` and the streaming operations); the `Named` trait (every enum's stable names and codes); `Limits`; `CancelToken`, `set_cache_budget` and `cache_bytes`, `set_max_helper_threads` (process-wide) | semver |
 | `fs_inspect::change` (feature `change`, off by default) | Change tracking: `tracker`, the trackers' contract and helpers (`FsScanner`, `ScanSession`, `Baseline`, `FileState`, `Evidence`, `TypedScanner`, ...) | semver; the persisted format as [below](#persisted-format) |
 | The C ABI (`fs_inspect.h`, built from `fs-inspect-ffi`) | Its functions, structs and constants | [its own rules](#c-abi) |
 | The Python package (`fs_inspect`, built from `fs-inspect-py`) | The names of `fs_inspect` and `fs_inspect.aio` | the facade's ([below](#python-binding)) |
@@ -92,7 +92,7 @@ used more precise (smaller), never turn a block that must be used into unused.
   may add methods.
 - **Open traits**: `BlockSource` (a caller's own source of bytes) and the trackers' contract
   (`fs_inspect::change`) are implemented by callers. A new method needs a default that keeps
-  the old behaviour, as `read_parts` and `allocated_in` have; renaming a method or changing
+  the old behaviour, as `read_batch` and `allocated_in` have; renaming a method or changing
   its signature is a major change.
 - **Errors**: `ErrorKind` and `Scope` are exhaustive: a caller matches every kind, and maps
   each to its own without a fallback. A new kind (or a kind moved to another scope) is a
@@ -141,9 +141,9 @@ How a caller checks the version and sets `struct_size` is in
   hand. The Rust doc comments of functions and structs become the header's comments; the
   opening comment, and the C name of each type, are in `crates/fs-inspect-ffi/cbindgen.toml`
   (a new type needs its `fs_inspect_*` name there, and no type may share a name with a
-  function). The enumeration constants come from `src/codes.rs`, written by the `codes_gen`
-  test from the name registry (`UPDATE_GOLDEN=1 cargo test -p fs-inspect-ffi --lib codes_gen`);
-  a newly registered enum also needs its C prefix in `src/codes_gen.rs`. After a change, run
+  function). The enumeration constants come from `src/codes.rs`, written by the `registry`
+  test from the name registry (`UPDATE_GOLDEN=1 cargo test -p fs-inspect-ffi --test registry`);
+  a newly registered enum also needs its C prefix in `tests/registry.rs`. After a change, run
   `cargo xtask gen header` and commit the header with the code (see
   [below](#public-api-snapshots)); `cargo xtask test` also compiles the programs of
   `crates/fs-inspect-ffi/tests/c` against it.

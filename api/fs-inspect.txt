@@ -30,8 +30,10 @@ pub use fs_inspect::LogicalIndex
 pub use fs_inspect::MemberIndex
 pub use fs_inspect::MemberRole
 pub use fs_inspect::MemberRoleKind
+pub use fs_inspect::NO_CONTEXT
 pub use fs_inspect::Named
 pub use fs_inspect::PartitionScheme
+pub use fs_inspect::ReadContext
 pub use fs_inspect::Readability
 pub use fs_inspect::ReplaySummary
 pub use fs_inspect::Result
@@ -44,29 +46,6 @@ pub use fs_inspect::cache_bytes
 pub use fs_inspect::disk_id
 pub use fs_inspect::set_cache_budget
 pub mod fs_inspect::catalog
-#[non_exhaustive] pub enum fs_inspect::catalog::CatalogProblem
-pub fs_inspect::catalog::CatalogProblem::GuestUnknown(fs_inspect::DiskProblem)
-pub fs_inspect::catalog::CatalogProblem::GuestUnread
-pub fs_inspect::catalog::CatalogProblem::GuestUnread::volume: fs_inspect_core::place::VolumeIndex
-pub fs_inspect::catalog::CatalogProblem::GuestUnread::why: fs_inspect::DiskProblem
-impl fs_inspect::catalog::CatalogProblem
-pub const fn fs_inspect::catalog::CatalogProblem::kind(&self) -> fs_inspect::catalog::CatalogProblemKind
-#[non_exhaustive] pub enum fs_inspect::catalog::CatalogProblemKind
-pub fs_inspect::catalog::CatalogProblemKind::GuestUnknown
-pub fs_inspect::catalog::CatalogProblemKind::GuestUnread
-impl core::fmt::Display for fs_inspect::catalog::CatalogProblemKind
-pub fn fs_inspect::catalog::CatalogProblemKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl fs_inspect_io::names::Named for fs_inspect::catalog::CatalogProblemKind
-pub const fs_inspect::catalog::CatalogProblemKind::ALL: &'static [fs_inspect::catalog::CatalogProblemKind]
-pub const fs_inspect::catalog::CatalogProblemKind::RETIRED: &'static [u32]
-pub const fs_inspect::catalog::CatalogProblemKind::WHAT: &'static str
-pub fn fs_inspect::catalog::CatalogProblemKind::as_str(self) -> &'static str
-pub fn fs_inspect::catalog::CatalogProblemKind::code(self) -> u32
-pub fn fs_inspect::catalog::CatalogProblemKind::doc(self) -> &'static str
-impl serde_core::ser::Serialize for fs_inspect::catalog::CatalogProblemKind
-pub fn fs_inspect::catalog::CatalogProblemKind::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
-impl<'de> serde_core::de::Deserialize<'de> for fs_inspect::catalog::CatalogProblemKind
-pub fn fs_inspect::catalog::CatalogProblemKind::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
 #[non_exhaustive] pub enum fs_inspect::catalog::CatalogState
 pub fs_inspect::catalog::CatalogState::Readable
 pub fs_inspect::catalog::CatalogState::Readable::readability: fs_inspect_volmgr::map::Readability
@@ -133,10 +112,32 @@ impl serde_core::ser::Serialize for fs_inspect::catalog::MountByKind
 pub fn fs_inspect::catalog::MountByKind::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
 impl<'de> serde_core::de::Deserialize<'de> for fs_inspect::catalog::MountByKind
 pub fn fs_inspect::catalog::MountByKind::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
+#[non_exhaustive] pub enum fs_inspect::catalog::MountsProblem
+pub fs_inspect::catalog::MountsProblem::GuestUnknown(fs_inspect::DiskProblem)
+pub fs_inspect::catalog::MountsProblem::GuestUnread
+pub fs_inspect::catalog::MountsProblem::GuestUnread::volume: fs_inspect_core::place::VolumeIndex
+pub fs_inspect::catalog::MountsProblem::GuestUnread::why: fs_inspect::DiskProblem
+impl fs_inspect::catalog::MountsProblem
+pub const fn fs_inspect::catalog::MountsProblem::kind(&self) -> fs_inspect::catalog::MountsProblemKind
+#[non_exhaustive] pub enum fs_inspect::catalog::MountsProblemKind
+pub fs_inspect::catalog::MountsProblemKind::GuestUnknown
+pub fs_inspect::catalog::MountsProblemKind::GuestUnread
+impl core::fmt::Display for fs_inspect::catalog::MountsProblemKind
+pub fn fs_inspect::catalog::MountsProblemKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl fs_inspect_io::names::Named for fs_inspect::catalog::MountsProblemKind
+pub const fs_inspect::catalog::MountsProblemKind::ALL: &'static [fs_inspect::catalog::MountsProblemKind]
+pub const fs_inspect::catalog::MountsProblemKind::RETIRED: &'static [u32]
+pub const fs_inspect::catalog::MountsProblemKind::WHAT: &'static str
+pub fn fs_inspect::catalog::MountsProblemKind::as_str(self) -> &'static str
+pub fn fs_inspect::catalog::MountsProblemKind::code(self) -> u32
+pub fn fs_inspect::catalog::MountsProblemKind::doc(self) -> &'static str
+impl serde_core::ser::Serialize for fs_inspect::catalog::MountsProblemKind
+pub fn fs_inspect::catalog::MountsProblemKind::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+impl<'de> serde_core::de::Deserialize<'de> for fs_inspect::catalog::MountsProblemKind
+pub fn fs_inspect::catalog::MountsProblemKind::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
 #[non_exhaustive] pub struct fs_inspect::catalog::Catalog
 pub fs_inspect::catalog::Catalog::disks: alloc::vec::Vec<fs_inspect::catalog::CatalogDisk>
 pub fs_inspect::catalog::Catalog::groups: alloc::vec::Vec<fs_inspect::catalog::CatalogGroup>
-pub fs_inspect::catalog::Catalog::problems: alloc::vec::Vec<fs_inspect::catalog::CatalogProblem>
 pub fs_inspect::catalog::Catalog::volumes: alloc::vec::Vec<fs_inspect::catalog::CatalogVolume>
 #[non_exhaustive] pub struct fs_inspect::catalog::CatalogDisk
 pub fs_inspect::catalog::CatalogDisk::problem: core::option::Option<fs_inspect::DiskProblem>
@@ -152,8 +153,13 @@ pub fn fs_inspect::catalog::CatalogGroupIndex::fmt(&self, &mut core::fmt::Format
 #[non_exhaustive] pub struct fs_inspect::catalog::CatalogMount
 pub fs_inspect::catalog::CatalogMount::at: fs_inspect::guest::MountPoint
 pub fs_inspect::catalog::CatalogMount::by: fs_inspect::catalog::MountBy
+pub fs_inspect::catalog::CatalogMount::volume: fs_inspect::catalog::CatalogVolumeId
+#[non_exhaustive] pub struct fs_inspect::catalog::CatalogMounts
+pub fs_inspect::catalog::CatalogMounts::mounts: alloc::vec::Vec<fs_inspect::catalog::CatalogMount>
+pub fs_inspect::catalog::CatalogMounts::problems: alloc::vec::Vec<fs_inspect::catalog::MountsProblem>
 #[non_exhaustive] pub struct fs_inspect::catalog::CatalogRoot
 pub fs_inspect::catalog::CatalogRoot::fs: fs_inspect::fs::FsHandle
+pub fs_inspect::catalog::CatalogRoot::fs_kind: fs_inspect_core::fs::FsKind
 pub fs_inspect::catalog::CatalogRoot::node: fs_inspect_core::ns::NodeId
 #[non_exhaustive] pub struct fs_inspect::catalog::CatalogVolume
 pub fs_inspect::catalog::CatalogVolume::disks: alloc::vec::Vec<fs_inspect_core::place::DiskIndex>
@@ -161,7 +167,6 @@ pub fs_inspect::catalog::CatalogVolume::fs_kind: core::option::Option<fs_inspect
 pub fs_inspect::catalog::CatalogVolume::group: fs_inspect::catalog::CatalogGroupIndex
 pub fs_inspect::catalog::CatalogVolume::id: fs_inspect::catalog::CatalogVolumeId
 pub fs_inspect::catalog::CatalogVolume::label: core::option::Option<alloc::string::String>
-pub fs_inspect::catalog::CatalogVolume::mount: core::option::Option<fs_inspect::catalog::CatalogMount>
 pub fs_inspect::catalog::CatalogVolume::name: alloc::string::String
 pub fs_inspect::catalog::CatalogVolume::size: core::option::Option<u64>
 pub fs_inspect::catalog::CatalogVolume::state: fs_inspect::catalog::CatalogState
@@ -405,6 +410,7 @@ pub fs_inspect::export::ExportOptions::max_depth: core::option::Option<usize>
 pub fs_inspect::export::ExportOptions::metadata: bool
 pub fs_inspect::export::ExportOptions::names: fs_inspect::export::NamePolicy
 pub fs_inspect::export::ExportOptions::on_error: fs_inspect::export::OnError
+pub fs_inspect::export::ExportOptions::read_context: fs_inspect_io::context::ReadContext
 pub fs_inspect::export::ExportOptions::security: bool
 pub fs_inspect::export::ExportOptions::sparse: fs_inspect::export::Sparse
 pub fs_inspect::export::ExportOptions::streams: fs_inspect::export::Streams
@@ -418,6 +424,7 @@ pub fn fs_inspect::export::ExportOptions::with_max_depth(self, core::option::Opt
 pub fn fs_inspect::export::ExportOptions::with_metadata(self, bool) -> Self
 pub fn fs_inspect::export::ExportOptions::with_names(self, fs_inspect::export::NamePolicy) -> Self
 pub fn fs_inspect::export::ExportOptions::with_on_error(self, fs_inspect::export::OnError) -> Self
+pub fn fs_inspect::export::ExportOptions::with_read_context(self, fs_inspect_io::context::ReadContext) -> Self
 pub fn fs_inspect::export::ExportOptions::with_security(self, bool) -> Self
 pub fn fs_inspect::export::ExportOptions::with_sparse(self, fs_inspect::export::Sparse) -> Self
 pub fn fs_inspect::export::ExportOptions::with_streams(self, fs_inspect::export::Streams) -> Self
@@ -521,6 +528,7 @@ pub use fs_inspect::fs::CloudProvider
 pub use fs_inspect::fs::CloudProviderKind
 pub use fs_inspect::fs::DirEntry
 pub use fs_inspect::fs::EntryId
+pub use fs_inspect::fs::EntryStat
 pub use fs_inspect::fs::Hydration
 pub use fs_inspect::fs::LinkTarget
 pub use fs_inspect::fs::LinkTargetKind
@@ -551,29 +559,6 @@ pub use fs_inspect::fs::WinAttrs
 pub use fs_inspect::fs::Xattr
 pub use fs_inspect::fs::XattrNs
 pub use fs_inspect::fs::acl
-#[non_exhaustive] pub enum fs_inspect::fs::Answer
-pub fs_inspect::fs::Answer::Alone
-pub fs_inspect::fs::Answer::Batch
-pub fs_inspect::fs::Answer::Kept(alloc::rcs::arc::Arc<[u8]>)
-impl fs_inspect::fs::Answer
-pub const fn fs_inspect::fs::Answer::kind(&self) -> fs_inspect::fs::AnswerKind
-#[non_exhaustive] pub enum fs_inspect::fs::AnswerKind
-pub fs_inspect::fs::AnswerKind::Alone
-pub fs_inspect::fs::AnswerKind::Batch
-pub fs_inspect::fs::AnswerKind::Kept
-impl core::fmt::Display for fs_inspect::fs::AnswerKind
-pub fn fs_inspect::fs::AnswerKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl fs_inspect_io::names::Named for fs_inspect::fs::AnswerKind
-pub const fs_inspect::fs::AnswerKind::ALL: &'static [fs_inspect::fs::AnswerKind]
-pub const fs_inspect::fs::AnswerKind::RETIRED: &'static [u32]
-pub const fs_inspect::fs::AnswerKind::WHAT: &'static str
-pub fn fs_inspect::fs::AnswerKind::as_str(self) -> &'static str
-pub fn fs_inspect::fs::AnswerKind::code(self) -> u32
-pub fn fs_inspect::fs::AnswerKind::doc(self) -> &'static str
-impl serde_core::ser::Serialize for fs_inspect::fs::AnswerKind
-pub fn fs_inspect::fs::AnswerKind::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
-impl<'de> serde_core::de::Deserialize<'de> for fs_inspect::fs::AnswerKind
-pub fn fs_inspect::fs::AnswerKind::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
 #[non_exhaustive] pub enum fs_inspect::fs::DirOrder
 pub fs_inspect::fs::DirOrder::DirsFirst
 pub fs_inspect::fs::DirOrder::Ids
@@ -671,8 +656,10 @@ pub fn fs_inspect::fs::DirCursor::collect(&mut self, core::option::Option<&fs_in
 impl core::fmt::Debug for fs_inspect::fs::DirCursor
 pub fn fs_inspect::fs::DirCursor::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct fs_inspect::fs::DirOptions
+pub fs_inspect::fs::DirOptions::entry_stat: bool
 pub fs_inspect::fs::DirOptions::want: fs_inspect_core::ns::Want
 impl fs_inspect::fs::DirOptions
+pub fn fs_inspect::fs::DirOptions::with_entry_stat(self, bool) -> Self
 pub fn fs_inspect::fs::DirOptions::with_want(self, fs_inspect_core::ns::Want) -> Self
 pub struct fs_inspect::fs::File
 impl fs_inspect::fs::File
@@ -683,14 +670,19 @@ pub fn fs_inspect::fs::File::copy_range(&self, fs_inspect_io::range::ByteRange, 
 pub fn fs_inspect::fs::File::extents(&self, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<alloc::vec::Vec<fs_inspect::fs::FileExtent>>
 pub fn fs_inspect::fs::File::queue_depth(&self) -> usize
 pub fn fs_inspect::fs::File::read_at(&self, u64, &mut [u8], core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<usize>
+pub fn fs_inspect::fs::File::read_ranges(&self, &mut [(u64, &mut [u8])], core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<()>
 pub fn fs_inspect::fs::File::size(&self) -> u64
 pub fn fs_inspect::fs::File::stat(&self) -> &fs_inspect_core::ns::Stat
+pub fn fs_inspect::fs::File::with_read_context(&self, fs_inspect_io::context::ReadContext) -> fs_inspect::fs::File
 impl alloc::io::read::Read for fs_inspect::fs::File
 pub fn fs_inspect::fs::File::read(&mut self, &mut [u8]) -> core::io::error::Result<usize>
 impl core::fmt::Debug for fs_inspect::fs::File
 pub fn fs_inspect::fs::File::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::io::seek::Seek for fs_inspect::fs::File
 pub fn fs_inspect::fs::File::seek(&mut self, core::io::seek::SeekFrom) -> core::io::error::Result<u64>
+impl fs_inspect_guest::ConfigFile for fs_inspect::fs::File
+pub fn fs_inspect::fs::File::read_exact_at(&self, u64, &mut [u8]) -> fs_inspect_io::error::Result<()>
+pub fn fs_inspect::fs::File::size(&self) -> u64
 #[non_exhaustive] pub struct fs_inspect::fs::FileExtent
 pub fs_inspect::fs::FileExtent::kind: fs_inspect::fs::ExtentKind
 pub fs_inspect::fs::FileExtent::range: fs_inspect_io::range::ByteRange
@@ -698,7 +690,7 @@ pub struct fs_inspect::fs::FsHandle
 impl fs_inspect::fs::FsHandle
 pub fn fs_inspect::fs::FsHandle::dir(&self, fs_inspect_core::ns::NodeId, &fs_inspect::fs::DirOptions, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect::fs::DirCursor
 pub fn fs_inspect::fs::FsHandle::info(&self, fs_inspect_core::ns::NodeId, fs_inspect_core::ns::Want, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect_core::ns::NodeInfo>
-pub fn fs_inspect::fs::FsHandle::lookup(&self, fs_inspect_core::ns::NodeId, &fs_inspect_core::name::Name, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<core::option::Option<fs_inspect_core::ns::DirEntry>>
+pub fn fs_inspect::fs::FsHandle::lookup(&self, fs_inspect_core::ns::NodeId, &fs_inspect_core::name::Name, &fs_inspect::fs::DirOptions, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<core::option::Option<fs_inspect::fs::Listed>>
 pub fn fs_inspect::fs::FsHandle::open(&self, fs_inspect_core::ns::NodeId, fs_inspect_core::ns::StreamId, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect::fs::File>
 pub fn fs_inspect::fs::FsHandle::read_xattr(&self, fs_inspect_core::ns::NodeId, &fs_inspect_core::name::Name, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<core::option::Option<alloc::vec::Vec<u8>>>
 pub fn fs_inspect::fs::FsHandle::resolve(&self, fs_inspect_core::ns::RootId, &str, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect_core::ns::DirEntry>
@@ -717,6 +709,7 @@ impl core::fmt::Debug for fs_inspect::fs::FsHandle
 pub fn fs_inspect::fs::FsHandle::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct fs_inspect::fs::Listed
 pub fs_inspect::fs::Listed::entry: fs_inspect_core::ns::DirEntry
+pub fs_inspect::fs::Listed::entry_stat: core::option::Option<fs_inspect_io::error::Result<fs_inspect_core::ns::EntryStat>>
 pub fs_inspect::fs::Listed::info: core::option::Option<fs_inspect_io::error::Result<fs_inspect_core::ns::NodeInfo>>
 pub fs_inspect::fs::Listed::occurrence: u32
 impl fs_inspect::fs::Listed
@@ -731,6 +724,7 @@ pub fn fs_inspect::fs::Listing::is_empty(&self) -> bool
 pub fn fs_inspect::fs::Listing::is_whole(&self) -> bool
 pub fn fs_inspect::fs::Listing::len(&self) -> usize
 pub fn fs_inspect::fs::Listing::memory_bytes(&self) -> usize
+pub fn fs_inspect::fs::Listing::of_lookup(fs_inspect_core::ns::NodeId, fs_inspect::fs::Listed) -> fs_inspect::fs::Listing
 pub fn fs_inspect::fs::Listing::order(&self, fs_inspect::fs::DirOrder) -> alloc::vec::Vec<u64>
 pub fn fs_inspect::fs::Listing::position(&self, fs_inspect_core::ns::NodeId) -> core::option::Option<u64>
 pub fn fs_inspect::fs::Listing::siblings(&self) -> &alloc::rcs::arc::Arc<[fs_inspect::fs::Sibling]>
@@ -739,19 +733,20 @@ impl fs_inspect::fs::ReadAhead
 pub fn fs_inspect::fs::ReadAhead::clear(&self)
 pub fn fs_inspect::fs::ReadAhead::forget(&self, fs_inspect_core::ns::NodeId)
 pub fn fs_inspect::fs::ReadAhead::is_kept(&self, fs_inspect_core::ns::NodeId) -> bool
-pub fn fs_inspect::fs::ReadAhead::read(&self, &fs_inspect::fs::Listing, u64, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<core::option::Option<alloc::rcs::arc::Arc<[u8]>>>
+pub fn fs_inspect::fs::ReadAhead::open(&self, &fs_inspect::fs::Listing, u64, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect::fs::File>
 pub fn fs_inspect::fs::ReadAhead::stats(&self) -> fs_inspect::fs::ReadAheadStats
-pub fn fs_inspect::fs::ReadAhead::try_open(&self, &fs_inspect::fs::Listing, u64) -> fs_inspect_io::error::Result<fs_inspect::fs::Answer>
 #[non_exhaustive] pub struct fs_inspect::fs::ReadAheadOptions
 pub fs_inspect::fs::ReadAheadOptions::batch_bytes: u64
 pub fs_inspect::fs::ReadAheadOptions::batch_files: usize
 pub fs_inspect::fs::ReadAheadOptions::file_max: u64
 pub fs_inspect::fs::ReadAheadOptions::kept_bytes: u64
+pub fs_inspect::fs::ReadAheadOptions::read_context: fs_inspect_io::context::ReadContext
 impl fs_inspect::fs::ReadAheadOptions
 pub fn fs_inspect::fs::ReadAheadOptions::with_batch_bytes(self, u64) -> Self
 pub fn fs_inspect::fs::ReadAheadOptions::with_batch_files(self, usize) -> Self
 pub fn fs_inspect::fs::ReadAheadOptions::with_file_max(self, u64) -> Self
 pub fn fs_inspect::fs::ReadAheadOptions::with_kept_bytes(self, u64) -> Self
+pub fn fs_inspect::fs::ReadAheadOptions::with_read_context(self, fs_inspect_io::context::ReadContext) -> Self
 impl core::default::Default for fs_inspect::fs::ReadAheadOptions
 pub fn fs_inspect::fs::ReadAheadOptions::default() -> Self
 #[non_exhaustive] pub struct fs_inspect::fs::ReadAheadStats
@@ -773,18 +768,19 @@ pub fs_inspect::fs::Usage::total_bytes: u64
 pub fs_inspect::fs::Usage::unit: u64
 #[non_exhaustive] pub struct fs_inspect::fs::WalkEntry
 pub fs_inspect::fs::WalkEntry::depth: usize
-pub fs_inspect::fs::WalkEntry::entry: fs_inspect_core::ns::DirEntry
 pub fs_inspect::fs::WalkEntry::failed: core::option::Option<fs_inspect_io::error::Error>
-pub fs_inspect::fs::WalkEntry::info: core::option::Option<fs_inspect_io::error::Result<fs_inspect_core::ns::NodeInfo>>
+pub fs_inspect::fs::WalkEntry::listed: fs_inspect::fs::Listed
 pub fs_inspect::fs::WalkEntry::path: alloc::string::String
 #[non_exhaustive] pub struct fs_inspect::fs::WalkOptions
 pub fs_inspect::fs::WalkOptions::batch: usize
+pub fs_inspect::fs::WalkOptions::entry_stat: bool
 pub fs_inspect::fs::WalkOptions::max_depth: core::option::Option<usize>
 pub fs_inspect::fs::WalkOptions::on_error: fs_inspect::export::OnError
 pub fs_inspect::fs::WalkOptions::order: fs_inspect::fs::Order
 pub fs_inspect::fs::WalkOptions::want: fs_inspect_core::ns::Want
 impl fs_inspect::fs::WalkOptions
 pub fn fs_inspect::fs::WalkOptions::with_batch(self, usize) -> Self
+pub fn fs_inspect::fs::WalkOptions::with_entry_stat(self, bool) -> Self
 pub fn fs_inspect::fs::WalkOptions::with_max_depth(self, core::option::Option<usize>) -> Self
 pub fn fs_inspect::fs::WalkOptions::with_on_error(self, fs_inspect::export::OnError) -> Self
 pub fn fs_inspect::fs::WalkOptions::with_order(self, fs_inspect::fs::Order) -> Self
@@ -865,10 +861,12 @@ pub use fs_inspect::io::FileSource
 pub use fs_inspect::io::MemSource
 pub use fs_inspect::io::OutOfRange
 pub use fs_inspect::io::ReadEvent
+pub use fs_inspect::io::RunBuf
 pub use fs_inspect::io::SourceError
 pub use fs_inspect::io::SourceErrorKind
 pub use fs_inspect::io::checked
 pub use fs_inspect::io::parts_of
+pub use fs_inspect::io::read_each
 pub use fs_inspect::io::sparse
 pub mod fs_inspect::layout
 #[non_exhaustive] pub enum fs_inspect::layout::AreaContent
@@ -978,6 +976,7 @@ pub use fs_inspect::unstable::driver::Confidence
 pub use fs_inspect::unstable::driver::Driver
 pub use fs_inspect::unstable::driver::DriverContext
 pub use fs_inspect::unstable::driver::Filesystem
+pub use fs_inspect::unstable::driver::InfoSink
 pub use fs_inspect::unstable::driver::Namespace
 pub use fs_inspect::unstable::driver::RangeCursor
 pub use fs_inspect::unstable::driver::SNIFF_BYTES
@@ -996,11 +995,17 @@ pub fn fs_inspect::unstable::driver::scan_volume(fs_inspect_io::DynSource, alloc
 pub fn fs_inspect::unstable::driver::tracker(alloc::rcs::arc::Arc<dyn fs_inspect_core::fs::Filesystem>) -> core::option::Option<fs_inspect_change::error::Result<alloc::boxed::Box<dyn fs_inspect_change::scanner::FsScanner>>>
 pub mod fs_inspect::unstable::io
 pub use fs_inspect::unstable::io::AlignedSource
+pub use fs_inspect::unstable::io::BackingFn
+pub use fs_inspect::unstable::io::CallGate
+pub use fs_inspect::unstable::io::CallPass
 pub use fs_inspect::unstable::io::CancelSource
 pub use fs_inspect::unstable::io::CountingSource
 pub use fs_inspect::unstable::io::OffsetSource
+pub use fs_inspect::unstable::io::Place
+pub use fs_inspect::unstable::io::PlaceFn
 pub use fs_inspect::unstable::io::ReadEventExt
 pub use fs_inspect::unstable::io::check_call
+pub use fs_inspect::unstable::io::read_mapped
 pub use fs_inspect::unstable::io::thread_slot
 pub mod fs_inspect::unstable::io::batch
 pub use fs_inspect::unstable::io::batch::BATCH_BYTES
@@ -1025,9 +1030,11 @@ pub fs_inspect::verify::Stopped::error: fs_inspect_io::error::Error
 #[non_exhaustive] pub struct fs_inspect::verify::VerifyOptions
 pub fs_inspect::verify::VerifyOptions::data: bool
 pub fs_inspect::verify::VerifyOptions::max_findings: usize
+pub fs_inspect::verify::VerifyOptions::read_context: fs_inspect_io::context::ReadContext
 impl fs_inspect::verify::VerifyOptions
 pub fn fs_inspect::verify::VerifyOptions::with_data(self, bool) -> Self
 pub fn fs_inspect::verify::VerifyOptions::with_max_findings(self, usize) -> Self
+pub fn fs_inspect::verify::VerifyOptions::with_read_context(self, fs_inspect_io::context::ReadContext) -> Self
 impl core::default::Default for fs_inspect::verify::VerifyOptions
 pub fn fs_inspect::verify::VerifyOptions::default() -> Self
 #[non_exhaustive] pub struct fs_inspect::verify::VerifyReport
@@ -1080,7 +1087,6 @@ pub fs_inspect::DiskProblem::Damaged
 pub fs_inspect::DiskProblem::DataMissing
 pub fs_inspect::DiskProblem::Encrypted
 pub fs_inspect::DiskProblem::MembersMissing
-pub fs_inspect::DiskProblem::Unrecognized
 pub fs_inspect::DiskProblem::Unsupported
 impl fs_inspect::DiskProblem
 pub const fn fs_inspect::DiskProblem::error_kind(self) -> fs_inspect_io::error::ErrorKind
@@ -1414,6 +1420,8 @@ impl fs_inspect::DiskSet
 pub fn fs_inspect::DiskSet::guest(&self, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<&fs_inspect::guest::Guest>
 impl fs_inspect::DiskSet
 pub fn fs_inspect::DiskSet::map(&self, impl core::convert::Into<fs_inspect_core::place::DeviceRef>, &fs_inspect::DeviceMapOptions, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect::Map>
+impl fs_inspect::DiskSet
+pub fn fs_inspect::DiskSet::mounts(&self, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect::catalog::CatalogMounts>
 impl fs_inspect::DiskSet
 pub fn fs_inspect::DiskSet::verify(&self, &fs_inspect::verify::VerifyOptions, core::option::Option<&fs_inspect_io::cancel::CancelToken>) -> fs_inspect_io::error::Result<fs_inspect::verify::VerifyReport>
 impl core::fmt::Debug for fs_inspect::DiskSet
@@ -1803,7 +1811,7 @@ pub fs_inspect_core::fs::Sniff::volume_size: u64
 pub const fs_inspect_core::fs::SNIFF_BYTES: usize
 pub trait fs_inspect_core::fs::Filesystem: crate::sealed::Fs + core::any::Any + core::marker::Send + core::marker::Sync + core::fmt::Debug
 pub fn fs_inspect_core::fs::Filesystem::allocated(alloc::rcs::arc::Arc<Self>) -> fs_inspect_io::error::Result<alloc::boxed::Box<dyn fs_inspect_core::cursor::RangeCursor>>
-pub fn fs_inspect_core::fs::Filesystem::consistency(&self) -> fs_inspect_core::fs::Consistency
+pub fn fs_inspect_core::fs::Filesystem::consistency(&self) -> fs_inspect_io::error::Result<fs_inspect_core::fs::Consistency>
 pub fn fs_inspect_core::fs::Filesystem::default_excludes(&self) -> &'static [fs_inspect_core::exclude::DefaultExclude]
 pub fn fs_inspect_core::fs::Filesystem::default_ranges(&self) -> fs_inspect_io::error::Result<alloc::vec::Vec<fs_inspect_io::range::ByteRange>>
 pub fn fs_inspect_core::fs::Filesystem::file_map(&self) -> core::option::Option<&dyn fs_inspect_core::files::FileMap>
@@ -2387,6 +2395,22 @@ pub fn fs_inspect_core::ns::DirEntry::unnamed(fs_inspect_core::ns::NodeId, core:
 impl fs_inspect_core::ns::DirEntryExt for fs_inspect_core::ns::DirEntry
 pub fn fs_inspect_core::ns::DirEntry::new(fs_inspect_core::name::Name, fs_inspect_core::ns::NodeId, core::option::Option<fs_inspect_core::ns::NodeKind>) -> fs_inspect_core::ns::DirEntry
 pub fn fs_inspect_core::ns::DirEntry::with_cloud(self, bool) -> fs_inspect_core::ns::DirEntry
+#[non_exhaustive] pub struct fs_inspect_core::ns::EntryStat
+pub fs_inspect_core::ns::EntryStat::allocated: core::option::Option<u64>
+pub fs_inspect_core::ns::EntryStat::kind: fs_inspect_core::ns::NodeKind
+pub fs_inspect_core::ns::EntryStat::presence: fs_inspect_core::ns::Presence
+pub fs_inspect_core::ns::EntryStat::size: u64
+pub fs_inspect_core::ns::EntryStat::times: fs_inspect_core::ns::Times
+pub fs_inspect_core::ns::EntryStat::unix: core::option::Option<fs_inspect_core::ns::UnixMode>
+pub fs_inspect_core::ns::EntryStat::windows: core::option::Option<fs_inspect_core::ns::WinAttrs>
+impl core::convert::From<&fs_inspect_core::ns::Stat> for fs_inspect_core::ns::EntryStat
+pub fn fs_inspect_core::ns::EntryStat::from(&fs_inspect_core::ns::Stat) -> fs_inspect_core::ns::EntryStat
+pub struct fs_inspect_core::ns::InfoSink<'a>
+impl<'a> fs_inspect_core::ns::InfoSink<'a>
+pub fn fs_inspect_core::ns::InfoSink<'a>::give(&mut self, usize, fs_inspect_io::error::Result<fs_inspect_core::ns::NodeInfo>) -> fs_inspect_io::error::Result<core::ops::control_flow::ControlFlow<()>>
+pub fn fs_inspect_core::ns::InfoSink<'a>::new(&'a mut dyn core::ops::function::FnMut(usize, fs_inspect_io::error::Result<fs_inspect_core::ns::NodeInfo>) -> core::ops::control_flow::ControlFlow<()>) -> fs_inspect_core::ns::InfoSink<'a>
+impl core::fmt::Debug for fs_inspect_core::ns::InfoSink<'_>
+pub fn fs_inspect_core::ns::InfoSink<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct fs_inspect_core::ns::NodeFlags(_)
 impl fs_inspect_core::ns::NodeFlags
 pub const fs_inspect_core::ns::NodeFlags::APPEND_ONLY: fs_inspect_core::ns::NodeFlags
@@ -2471,6 +2495,8 @@ pub fs_inspect_core::ns::Stat::unix: core::option::Option<fs_inspect_core::ns::U
 pub fs_inspect_core::ns::Stat::windows: core::option::Option<fs_inspect_core::ns::WinAttrs>
 impl fs_inspect_core::ns::Stat
 pub fn fs_inspect_core::ns::Stat::presence(&self) -> fs_inspect_core::ns::Presence
+impl core::convert::From<&fs_inspect_core::ns::Stat> for fs_inspect_core::ns::EntryStat
+pub fn fs_inspect_core::ns::EntryStat::from(&fs_inspect_core::ns::Stat) -> fs_inspect_core::ns::EntryStat
 impl fs_inspect_core::ns::StatExt for fs_inspect_core::ns::Stat
 pub fn fs_inspect_core::ns::Stat::new(fs_inspect_core::ns::NodeId, fs_inspect_core::ns::NodeKind, u64) -> fs_inspect_core::ns::Stat
 pub struct fs_inspect_core::ns::StreamId(_)
@@ -2557,12 +2583,12 @@ pub trait fs_inspect_core::ns::Namespace: crate::sealed::Ns + core::marker::Send
 pub fn fs_inspect_core::ns::Namespace::case_insensitive(&self, u64) -> bool
 pub fn fs_inspect_core::ns::Namespace::exclusion_ranges(&self, fs_inspect_core::ns::NodeId) -> fs_inspect_io::error::Result<alloc::vec::Vec<fs_inspect_io::range::ByteRange>>
 pub fn fs_inspect_core::ns::Namespace::hold(&self) -> fs_inspect_core::ns::Hold
-pub fn fs_inspect_core::ns::Namespace::lookup(&self, fs_inspect_core::ns::NodeId, &fs_inspect_core::name::Name) -> fs_inspect_io::error::Result<core::option::Option<fs_inspect_core::ns::DirEntry>>
+pub fn fs_inspect_core::ns::Namespace::lookup(&self, fs_inspect_core::ns::NodeId, &fs_inspect_core::name::Name) -> fs_inspect_io::error::Result<core::option::Option<fs_inspect_core::ns::Found>>
 pub fn fs_inspect_core::ns::Namespace::node_info(&self, fs_inspect_core::ns::NodeId, fs_inspect_core::ns::Want) -> fs_inspect_io::error::Result<fs_inspect_core::ns::NodeInfo>
-pub fn fs_inspect_core::ns::Namespace::node_infos(alloc::rcs::arc::Arc<Self>, &[fs_inspect_core::ns::NodeId], fs_inspect_core::ns::Want, &mut dyn core::ops::function::FnMut(usize, fs_inspect_io::error::Result<fs_inspect_core::ns::NodeInfo>) -> core::ops::control_flow::ControlFlow<()>) -> fs_inspect_io::error::Result<()>
+pub fn fs_inspect_core::ns::Namespace::node_infos(alloc::rcs::arc::Arc<Self>, &[fs_inspect_core::ns::NodeId], fs_inspect_core::ns::Want, &mut fs_inspect_core::ns::InfoSink<'_>) -> fs_inspect_io::error::Result<()>
 pub fn fs_inspect_core::ns::Namespace::open(alloc::rcs::arc::Arc<Self>, fs_inspect_core::ns::NodeId, fs_inspect_core::ns::StreamId) -> fs_inspect_io::error::Result<alloc::boxed::Box<dyn fs_inspect_core::read::FileReader>>
 pub fn fs_inspect_core::ns::Namespace::path_roots(&self) -> fs_inspect_io::error::Result<alloc::vec::Vec<fs_inspect_core::ns::RootInfo>>
-pub fn fs_inspect_core::ns::Namespace::read_dir(&self, fs_inspect_core::ns::NodeId, &mut dyn core::ops::function::FnMut(fs_inspect_core::ns::DirEntry) -> core::ops::control_flow::ControlFlow<()>) -> fs_inspect_io::error::Result<()>
+pub fn fs_inspect_core::ns::Namespace::read_dir(&self, fs_inspect_core::ns::NodeId, &mut dyn core::ops::function::FnMut(fs_inspect_core::ns::DirEntry, core::option::Option<fs_inspect_core::ns::EntryStat>) -> core::ops::control_flow::ControlFlow<()>) -> fs_inspect_io::error::Result<()>
 pub fn fs_inspect_core::ns::Namespace::read_xattr(&self, fs_inspect_core::ns::NodeId, &fs_inspect_core::name::Name) -> fs_inspect_io::error::Result<core::option::Option<alloc::vec::Vec<u8>>>
 pub fn fs_inspect_core::ns::Namespace::roots(&self) -> fs_inspect_io::error::Result<alloc::vec::Vec<fs_inspect_core::ns::RootInfo>>
 pub trait fs_inspect_core::ns::NodeInfoExt: core::marker::Sized
@@ -3496,6 +3522,16 @@ pub fn fs_inspect_core::name::EntryId::fmt(&self, &mut core::fmt::Formatter<'_>)
 impl core::str::traits::FromStr for fs_inspect_core::name::EntryId
 pub type fs_inspect_core::name::EntryId::Err = fs_inspect_io::error::Error
 pub fn fs_inspect_core::name::EntryId::from_str(&str) -> fs_inspect_io::error::Result<fs_inspect_core::name::EntryId>
+#[non_exhaustive] pub struct fs_inspect_core::EntryStat
+pub fs_inspect_core::EntryStat::allocated: core::option::Option<u64>
+pub fs_inspect_core::EntryStat::kind: fs_inspect_core::ns::NodeKind
+pub fs_inspect_core::EntryStat::presence: fs_inspect_core::ns::Presence
+pub fs_inspect_core::EntryStat::size: u64
+pub fs_inspect_core::EntryStat::times: fs_inspect_core::ns::Times
+pub fs_inspect_core::EntryStat::unix: core::option::Option<fs_inspect_core::ns::UnixMode>
+pub fs_inspect_core::EntryStat::windows: core::option::Option<fs_inspect_core::ns::WinAttrs>
+impl core::convert::From<&fs_inspect_core::ns::Stat> for fs_inspect_core::ns::EntryStat
+pub fn fs_inspect_core::ns::EntryStat::from(&fs_inspect_core::ns::Stat) -> fs_inspect_core::ns::EntryStat
 #[non_exhaustive] pub struct fs_inspect_core::Finding
 pub fs_inspect_core::Finding::id: core::option::Option<u64>
 pub fs_inspect_core::Finding::kind: fs_inspect_core::integrity::FindingKind
@@ -3514,6 +3550,12 @@ pub fs_inspect_core::FsInfo::unit: u64
 pub fs_inspect_core::FsInfo::uuid: core::option::Option<alloc::string::String>
 impl fs_inspect_core::fs::FsInfoExt for fs_inspect_core::fs::FsInfo
 pub fn fs_inspect_core::fs::FsInfo::new(fs_inspect_core::fs::FsKind, u64, u64, core::option::Option<alloc::string::String>, core::option::Option<alloc::string::String>) -> fs_inspect_core::fs::FsInfo
+pub struct fs_inspect_core::InfoSink<'a>
+impl<'a> fs_inspect_core::ns::InfoSink<'a>
+pub fn fs_inspect_core::ns::InfoSink<'a>::give(&mut self, usize, fs_inspect_io::error::Result<fs_inspect_core::ns::NodeInfo>) -> fs_inspect_io::error::Result<core::ops::control_flow::ControlFlow<()>>
+pub fn fs_inspect_core::ns::InfoSink<'a>::new(&'a mut dyn core::ops::function::FnMut(usize, fs_inspect_io::error::Result<fs_inspect_core::ns::NodeInfo>) -> core::ops::control_flow::ControlFlow<()>) -> fs_inspect_core::ns::InfoSink<'a>
+impl core::fmt::Debug for fs_inspect_core::ns::InfoSink<'_>
+pub fn fs_inspect_core::ns::InfoSink<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct fs_inspect_core::Limits
 pub fs_inspect_core::Limits::max_alloc: u64
 pub fs_inspect_core::Limits::max_attr_list_bytes: u64
@@ -3656,6 +3698,8 @@ pub fs_inspect_core::Stat::unix: core::option::Option<fs_inspect_core::ns::UnixM
 pub fs_inspect_core::Stat::windows: core::option::Option<fs_inspect_core::ns::WinAttrs>
 impl fs_inspect_core::ns::Stat
 pub fn fs_inspect_core::ns::Stat::presence(&self) -> fs_inspect_core::ns::Presence
+impl core::convert::From<&fs_inspect_core::ns::Stat> for fs_inspect_core::ns::EntryStat
+pub fn fs_inspect_core::ns::EntryStat::from(&fs_inspect_core::ns::Stat) -> fs_inspect_core::ns::EntryStat
 impl fs_inspect_core::ns::StatExt for fs_inspect_core::ns::Stat
 pub fn fs_inspect_core::ns::Stat::new(fs_inspect_core::ns::NodeId, fs_inspect_core::ns::NodeKind, u64) -> fs_inspect_core::ns::Stat
 pub struct fs_inspect_core::StreamId(_)
@@ -3765,7 +3809,7 @@ pub fn fs_inspect_core::ns::DirEntry::new(fs_inspect_core::name::Name, fs_inspec
 pub fn fs_inspect_core::ns::DirEntry::with_cloud(self, bool) -> fs_inspect_core::ns::DirEntry
 pub trait fs_inspect_core::Filesystem: crate::sealed::Fs + core::any::Any + core::marker::Send + core::marker::Sync + core::fmt::Debug
 pub fn fs_inspect_core::Filesystem::allocated(alloc::rcs::arc::Arc<Self>) -> fs_inspect_io::error::Result<alloc::boxed::Box<dyn fs_inspect_core::cursor::RangeCursor>>
-pub fn fs_inspect_core::Filesystem::consistency(&self) -> fs_inspect_core::fs::Consistency
+pub fn fs_inspect_core::Filesystem::consistency(&self) -> fs_inspect_io::error::Result<fs_inspect_core::fs::Consistency>
 pub fn fs_inspect_core::Filesystem::default_excludes(&self) -> &'static [fs_inspect_core::exclude::DefaultExclude]
 pub fn fs_inspect_core::Filesystem::default_ranges(&self) -> fs_inspect_io::error::Result<alloc::vec::Vec<fs_inspect_io::range::ByteRange>>
 pub fn fs_inspect_core::Filesystem::file_map(&self) -> core::option::Option<&dyn fs_inspect_core::files::FileMap>
@@ -3788,12 +3832,12 @@ pub trait fs_inspect_core::Namespace: crate::sealed::Ns + core::marker::Send + c
 pub fn fs_inspect_core::Namespace::case_insensitive(&self, u64) -> bool
 pub fn fs_inspect_core::Namespace::exclusion_ranges(&self, fs_inspect_core::ns::NodeId) -> fs_inspect_io::error::Result<alloc::vec::Vec<fs_inspect_io::range::ByteRange>>
 pub fn fs_inspect_core::Namespace::hold(&self) -> fs_inspect_core::ns::Hold
-pub fn fs_inspect_core::Namespace::lookup(&self, fs_inspect_core::ns::NodeId, &fs_inspect_core::name::Name) -> fs_inspect_io::error::Result<core::option::Option<fs_inspect_core::ns::DirEntry>>
+pub fn fs_inspect_core::Namespace::lookup(&self, fs_inspect_core::ns::NodeId, &fs_inspect_core::name::Name) -> fs_inspect_io::error::Result<core::option::Option<fs_inspect_core::ns::Found>>
 pub fn fs_inspect_core::Namespace::node_info(&self, fs_inspect_core::ns::NodeId, fs_inspect_core::ns::Want) -> fs_inspect_io::error::Result<fs_inspect_core::ns::NodeInfo>
-pub fn fs_inspect_core::Namespace::node_infos(alloc::rcs::arc::Arc<Self>, &[fs_inspect_core::ns::NodeId], fs_inspect_core::ns::Want, &mut dyn core::ops::function::FnMut(usize, fs_inspect_io::error::Result<fs_inspect_core::ns::NodeInfo>) -> core::ops::control_flow::ControlFlow<()>) -> fs_inspect_io::error::Result<()>
+pub fn fs_inspect_core::Namespace::node_infos(alloc::rcs::arc::Arc<Self>, &[fs_inspect_core::ns::NodeId], fs_inspect_core::ns::Want, &mut fs_inspect_core::ns::InfoSink<'_>) -> fs_inspect_io::error::Result<()>
 pub fn fs_inspect_core::Namespace::open(alloc::rcs::arc::Arc<Self>, fs_inspect_core::ns::NodeId, fs_inspect_core::ns::StreamId) -> fs_inspect_io::error::Result<alloc::boxed::Box<dyn fs_inspect_core::read::FileReader>>
 pub fn fs_inspect_core::Namespace::path_roots(&self) -> fs_inspect_io::error::Result<alloc::vec::Vec<fs_inspect_core::ns::RootInfo>>
-pub fn fs_inspect_core::Namespace::read_dir(&self, fs_inspect_core::ns::NodeId, &mut dyn core::ops::function::FnMut(fs_inspect_core::ns::DirEntry) -> core::ops::control_flow::ControlFlow<()>) -> fs_inspect_io::error::Result<()>
+pub fn fs_inspect_core::Namespace::read_dir(&self, fs_inspect_core::ns::NodeId, &mut dyn core::ops::function::FnMut(fs_inspect_core::ns::DirEntry, core::option::Option<fs_inspect_core::ns::EntryStat>) -> core::ops::control_flow::ControlFlow<()>) -> fs_inspect_io::error::Result<()>
 pub fn fs_inspect_core::Namespace::read_xattr(&self, fs_inspect_core::ns::NodeId, &fs_inspect_core::name::Name) -> fs_inspect_io::error::Result<core::option::Option<alloc::vec::Vec<u8>>>
 pub fn fs_inspect_core::Namespace::roots(&self) -> fs_inspect_io::error::Result<alloc::vec::Vec<fs_inspect_core::ns::RootInfo>>
 pub trait fs_inspect_core::NodeInfoExt: core::marker::Sized
@@ -3857,6 +3901,11 @@ impl fs_inspect_core::ns::XattrExt for fs_inspect_core::ns::Xattr
 pub fn fs_inspect_core::ns::Xattr::new(fs_inspect_core::name::Name, fs_inspect_core::ns::XattrNs, u64, impl core::ops::function::FnOnce() -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>>) -> fs_inspect_io::error::Result<fs_inspect_core::ns::Xattr>
 
 // re-exported from fs-inspect-io
+pub enum fs_inspect_io::batch::Place
+pub fs_inspect_io::batch::Place::At
+pub fs_inspect_io::batch::Place::At::offset: u64
+pub fs_inspect_io::batch::Place::At::target: usize
+pub fs_inspect_io::batch::Place::Zeros
 pub struct fs_inspect_io::batch::Run<T>
 pub fs_inspect_io::batch::Run::items: alloc::vec::Vec<(u64, u64, T)>
 pub fs_inspect_io::batch::Run::length: u64
@@ -3864,7 +3913,11 @@ pub fs_inspect_io::batch::Run::offset: u64
 pub const fs_inspect_io::batch::BATCH_BYTES: u64
 pub const fs_inspect_io::batch::GAP_BYTES: u64
 pub fn fs_inspect_io::batch::plan<T>(alloc::vec::Vec<(u64, u64, T)>, u64, u64) -> alloc::vec::Vec<fs_inspect_io::batch::Run<T>>
-pub fn fs_inspect_io::batch::read_runs<T, E: core::convert::From<fs_inspect_io::error::SourceError>>(&dyn fs_inspect_io::BlockSource, impl core::iter::traits::collect::IntoIterator<Item = fs_inspect_io::batch::Run<T>>, &mut fs_inspect_io::batch::ItemFn<'_, T, E>) -> core::result::Result<(), E>
+pub fn fs_inspect_io::batch::read_each<S: fs_inspect_io::BlockSource + ?core::marker::Sized>(&S, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::batch::read_mapped(&mut [fs_inspect_io::RunBuf<'_>], &mut fs_inspect_io::batch::PlaceFn<'_>, &mut fs_inspect_io::batch::BackingFn<'_>) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::batch::read_runs<T, E: core::convert::From<fs_inspect_io::error::SourceError>>(&dyn fs_inspect_io::BlockSource, &fs_inspect_io::ReadContext, impl core::iter::traits::collect::IntoIterator<Item = fs_inspect_io::batch::Run<T>>, &mut fs_inspect_io::batch::ItemFn<'_, T, E>) -> core::result::Result<(), E>
+pub type fs_inspect_io::batch::BackingFn<'a> = (dyn core::ops::function::FnMut(usize, &mut [fs_inspect_io::RunBuf<'_>]) -> core::result::Result<(), fs_inspect_io::error::SourceError> + 'a)
+pub type fs_inspect_io::batch::PlaceFn<'a> = (dyn core::ops::function::FnMut(u64, u64) -> core::result::Result<(u64, fs_inspect_io::batch::Place), fs_inspect_io::error::SourceError> + 'a)
 pub struct fs_inspect_io::cancel::CancelSource<S>
 impl<S: fs_inspect_io::BlockSource> fs_inspect_io::cancel::CancelSource<S>
 pub fn fs_inspect_io::cancel::CancelSource<S>::new(S, fs_inspect_io::cancel::CancelToken) -> Self
@@ -3872,9 +3925,9 @@ impl<S: fs_inspect_io::BlockSource> fs_inspect_io::BlockSource for fs_inspect_io
 pub fn fs_inspect_io::cancel::CancelSource<S>::alignment(&self) -> u32
 pub fn fs_inspect_io::cancel::CancelSource<S>::allocated_in(&self, fs_inspect_io::ByteRange) -> core::result::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::cancel::CancelSource<S>::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::cancel::CancelSource<S>::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::cancel::CancelSource<S>::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::cancel::CancelSource<S>::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::cancel::CancelSource<S>::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::cancel::CancelSource<S>::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::cancel::CancelSource<S>::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::cancel::CancelSource<S>::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::cancel::CancelSource<S>::size(&self) -> u64
 impl<S> core::fmt::Debug for fs_inspect_io::cancel::CancelSource<S>
@@ -4120,9 +4173,9 @@ impl fs_inspect_io::BlockSource for fs_inspect_io::sparse::SparseFile
 pub fn fs_inspect_io::sparse::SparseFile::alignment(&self) -> u32
 pub fn fs_inspect_io::sparse::SparseFile::allocated_in(&self, fs_inspect_io::ByteRange) -> fs_inspect_io::error::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::sparse::SparseFile::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::sparse::SparseFile::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::sparse::SparseFile::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::sparse::SparseFile::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::sparse::SparseFile::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::sparse::SparseFile::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::sparse::SparseFile::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::sparse::SparseFile::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::sparse::SparseFile::size(&self) -> u64
 pub struct fs_inspect_io::sparse::Writer<W: core::io::write::Write + core::io::seek::Seek>
@@ -4249,9 +4302,9 @@ impl<S: fs_inspect_io::BlockSource> fs_inspect_io::BlockSource for fs_inspect_io
 pub fn fs_inspect_io::AlignedSource<S>::alignment(&self) -> u32
 pub fn fs_inspect_io::AlignedSource<S>::allocated_in(&self, fs_inspect_io::ByteRange) -> core::result::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::AlignedSource<S>::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::AlignedSource<S>::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::AlignedSource<S>::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::AlignedSource<S>::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::AlignedSource<S>::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::AlignedSource<S>::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::AlignedSource<S>::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::AlignedSource<S>::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::AlignedSource<S>::size(&self) -> u64
 impl<S> core::fmt::Debug for fs_inspect_io::AlignedSource<S>
@@ -4270,6 +4323,14 @@ impl core::convert::From<core::ops::range::Range<u64>> for fs_inspect_io::ByteRa
 pub fn fs_inspect_io::ByteRange::from(core::ops::range::Range<u64>) -> fs_inspect_io::ByteRange
 impl core::fmt::Debug for fs_inspect_io::ByteRange
 pub fn fs_inspect_io::ByteRange::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct fs_inspect_io::CallGate
+impl fs_inspect_io::CallGate
+pub fn fs_inspect_io::CallGate::enter(&self) -> fs_inspect_io::CallPass<'_>
+pub fn fs_inspect_io::CallGate::limit(&self) -> core::num::nonzero::NonZeroUsize
+pub fn fs_inspect_io::CallGate::new(core::num::nonzero::NonZeroUsize) -> fs_inspect_io::CallGate
+pub struct fs_inspect_io::CallPass<'a>(_)
+impl core::ops::drop::Drop for fs_inspect_io::CallPass<'_>
+pub fn fs_inspect_io::CallPass<'_>::drop(&mut self)
 pub struct fs_inspect_io::CancelSource<S>
 impl<S: fs_inspect_io::BlockSource> fs_inspect_io::cancel::CancelSource<S>
 pub fn fs_inspect_io::cancel::CancelSource<S>::new(S, fs_inspect_io::cancel::CancelToken) -> Self
@@ -4277,9 +4338,9 @@ impl<S: fs_inspect_io::BlockSource> fs_inspect_io::BlockSource for fs_inspect_io
 pub fn fs_inspect_io::cancel::CancelSource<S>::alignment(&self) -> u32
 pub fn fs_inspect_io::cancel::CancelSource<S>::allocated_in(&self, fs_inspect_io::ByteRange) -> core::result::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::cancel::CancelSource<S>::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::cancel::CancelSource<S>::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::cancel::CancelSource<S>::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::cancel::CancelSource<S>::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::cancel::CancelSource<S>::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::cancel::CancelSource<S>::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::cancel::CancelSource<S>::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::cancel::CancelSource<S>::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::cancel::CancelSource<S>::size(&self) -> u64
 impl<S> core::fmt::Debug for fs_inspect_io::cancel::CancelSource<S>
@@ -4303,9 +4364,9 @@ impl fs_inspect_io::BlockSource for fs_inspect_io::CountingSource
 pub fn fs_inspect_io::CountingSource::alignment(&self) -> u32
 pub fn fs_inspect_io::CountingSource::allocated_in(&self, fs_inspect_io::ByteRange) -> core::result::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::CountingSource::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::CountingSource::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::CountingSource::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::CountingSource::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::CountingSource::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::CountingSource::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::CountingSource::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::CountingSource::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::CountingSource::size(&self) -> u64
 pub struct fs_inspect_io::Error(_)
@@ -4358,9 +4419,9 @@ impl fs_inspect_io::BlockSource for fs_inspect_io::FileSource
 pub fn fs_inspect_io::FileSource::alignment(&self) -> u32
 pub fn fs_inspect_io::FileSource::allocated_in(&self, fs_inspect_io::ByteRange) -> fs_inspect_io::error::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::FileSource::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::FileSource::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::FileSource::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::FileSource::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::FileSource::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::FileSource::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::FileSource::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::FileSource::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::FileSource::size(&self) -> u64
 #[non_exhaustive] pub struct fs_inspect_io::IoCounts
@@ -4394,9 +4455,9 @@ impl fs_inspect_io::BlockSource for fs_inspect_io::MemSource
 pub fn fs_inspect_io::MemSource::alignment(&self) -> u32
 pub fn fs_inspect_io::MemSource::allocated_in(&self, fs_inspect_io::ByteRange) -> fs_inspect_io::error::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::MemSource::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::MemSource::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::MemSource::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::MemSource::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::MemSource::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::MemSource::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::MemSource::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::MemSource::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::MemSource::size(&self) -> u64
 pub struct fs_inspect_io::OffsetSource<S>
@@ -4406,13 +4467,23 @@ impl<S: fs_inspect_io::BlockSource> fs_inspect_io::BlockSource for fs_inspect_io
 pub fn fs_inspect_io::OffsetSource<S>::alignment(&self) -> u32
 pub fn fs_inspect_io::OffsetSource<S>::allocated_in(&self, fs_inspect_io::ByteRange) -> core::result::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::OffsetSource<S>::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::OffsetSource<S>::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::OffsetSource<S>::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::OffsetSource<S>::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::OffsetSource<S>::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::OffsetSource<S>::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::OffsetSource<S>::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::OffsetSource<S>::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::OffsetSource<S>::size(&self) -> u64
 impl<S> core::fmt::Debug for fs_inspect_io::OffsetSource<S>
 pub fn fs_inspect_io::OffsetSource<S>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct fs_inspect_io::ReadContext(_)
+impl fs_inspect_io::ReadContext
+pub fn fs_inspect_io::ReadContext::get<T: core::any::Any>(&self) -> core::option::Option<&T>
+pub fn fs_inspect_io::ReadContext::is_none(&self) -> bool
+pub fn fs_inspect_io::ReadContext::new<T: core::any::Any + core::marker::Send + core::marker::Sync>(T) -> fs_inspect_io::ReadContext
+impl core::cmp::Eq for fs_inspect_io::ReadContext
+impl core::cmp::PartialEq for fs_inspect_io::ReadContext
+pub fn fs_inspect_io::ReadContext::eq(&self, &fs_inspect_io::ReadContext) -> bool
+impl core::fmt::Debug for fs_inspect_io::ReadContext
+pub fn fs_inspect_io::ReadContext::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct fs_inspect_io::ReadEvent
 pub fs_inspect_io::ReadEvent::length: u64
 pub fs_inspect_io::ReadEvent::offset: u64
@@ -4423,6 +4494,12 @@ pub fs_inspect_io::ReadEvent::thread: u32
 pub fs_inspect_io::ReadEvent::took: core::time::Duration
 impl fs_inspect_io::ReadEventExt for fs_inspect_io::ReadEvent
 pub fn fs_inspect_io::ReadEvent::new(core::time::Duration, core::time::Duration, u64, u64, u32, &'static str, bool) -> fs_inspect_io::ReadEvent
+pub struct fs_inspect_io::RunBuf<'a>
+pub fs_inspect_io::RunBuf::buf: &'a mut [u8]
+pub fs_inspect_io::RunBuf::offset: u64
+pub fs_inspect_io::RunBuf::parts: &'a [core::ops::range::Range<usize>]
+impl fs_inspect_io::RunBuf<'_>
+pub fn fs_inspect_io::RunBuf<'_>::range(&self) -> fs_inspect_io::ByteRange
 pub struct fs_inspect_io::SourceError
 impl fs_inspect_io::error::SourceError
 pub fn fs_inspect_io::error::SourceError::cancelled() -> Self
@@ -4445,83 +4522,85 @@ impl core::fmt::Debug for fs_inspect_io::error::SourceError
 pub fn fs_inspect_io::error::SourceError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for fs_inspect_io::error::SourceError
 pub fn fs_inspect_io::error::SourceError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<S: fs_inspect_io::BlockSource> fs_inspect_io::SplitFileSource<S>
 pub const fs_inspect_io::DEFAULT_QUEUE_DEPTH: core::num::nonzero::NonZeroUsize
+pub const fs_inspect_io::NO_CONTEXT: &fs_inspect_io::ReadContext
 pub trait fs_inspect_io::BlockSource: core::marker::Send + core::marker::Sync + core::fmt::Debug
 pub fn fs_inspect_io::BlockSource::alignment(&self) -> u32
 pub fn fs_inspect_io::BlockSource::allocated_in(&self, fs_inspect_io::ByteRange) -> fs_inspect_io::error::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::BlockSource::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::BlockSource::read_exact_at(&self, u64, &mut [u8]) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::BlockSource::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::BlockSource::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::BlockSource::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::BlockSource::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::BlockSource::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::BlockSource::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::BlockSource::size(&self) -> u64
 impl fs_inspect_io::BlockSource for fs_inspect_io::CountingSource
 pub fn fs_inspect_io::CountingSource::alignment(&self) -> u32
 pub fn fs_inspect_io::CountingSource::allocated_in(&self, fs_inspect_io::ByteRange) -> core::result::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::CountingSource::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::CountingSource::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::CountingSource::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::CountingSource::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::CountingSource::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::CountingSource::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::CountingSource::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::CountingSource::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::CountingSource::size(&self) -> u64
 impl fs_inspect_io::BlockSource for fs_inspect_io::FileSource
 pub fn fs_inspect_io::FileSource::alignment(&self) -> u32
 pub fn fs_inspect_io::FileSource::allocated_in(&self, fs_inspect_io::ByteRange) -> fs_inspect_io::error::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::FileSource::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::FileSource::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::FileSource::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::FileSource::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::FileSource::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::FileSource::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::FileSource::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::FileSource::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::FileSource::size(&self) -> u64
 impl fs_inspect_io::BlockSource for fs_inspect_io::MemSource
 pub fn fs_inspect_io::MemSource::alignment(&self) -> u32
 pub fn fs_inspect_io::MemSource::allocated_in(&self, fs_inspect_io::ByteRange) -> fs_inspect_io::error::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::MemSource::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::MemSource::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::MemSource::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::MemSource::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::MemSource::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::MemSource::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::MemSource::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::MemSource::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::MemSource::size(&self) -> u64
 impl fs_inspect_io::BlockSource for fs_inspect_io::sparse::SparseFile
 pub fn fs_inspect_io::sparse::SparseFile::alignment(&self) -> u32
 pub fn fs_inspect_io::sparse::SparseFile::allocated_in(&self, fs_inspect_io::ByteRange) -> fs_inspect_io::error::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::sparse::SparseFile::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::sparse::SparseFile::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::sparse::SparseFile::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::sparse::SparseFile::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::sparse::SparseFile::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::sparse::SparseFile::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::sparse::SparseFile::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::sparse::SparseFile::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::sparse::SparseFile::size(&self) -> u64
 impl<S: fs_inspect_io::BlockSource> fs_inspect_io::BlockSource for fs_inspect_io::AlignedSource<S>
 pub fn fs_inspect_io::AlignedSource<S>::alignment(&self) -> u32
 pub fn fs_inspect_io::AlignedSource<S>::allocated_in(&self, fs_inspect_io::ByteRange) -> core::result::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::AlignedSource<S>::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::AlignedSource<S>::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::AlignedSource<S>::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::AlignedSource<S>::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::AlignedSource<S>::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::AlignedSource<S>::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::AlignedSource<S>::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::AlignedSource<S>::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::AlignedSource<S>::size(&self) -> u64
 impl<S: fs_inspect_io::BlockSource> fs_inspect_io::BlockSource for fs_inspect_io::OffsetSource<S>
 pub fn fs_inspect_io::OffsetSource<S>::alignment(&self) -> u32
 pub fn fs_inspect_io::OffsetSource<S>::allocated_in(&self, fs_inspect_io::ByteRange) -> core::result::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::OffsetSource<S>::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::OffsetSource<S>::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::OffsetSource<S>::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::OffsetSource<S>::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::OffsetSource<S>::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::OffsetSource<S>::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::OffsetSource<S>::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::OffsetSource<S>::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::OffsetSource<S>::size(&self) -> u64
 impl<S: fs_inspect_io::BlockSource> fs_inspect_io::BlockSource for fs_inspect_io::cancel::CancelSource<S>
 pub fn fs_inspect_io::cancel::CancelSource<S>::alignment(&self) -> u32
 pub fn fs_inspect_io::cancel::CancelSource<S>::allocated_in(&self, fs_inspect_io::ByteRange) -> core::result::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
 pub fn fs_inspect_io::cancel::CancelSource<S>::queue_depth(&self) -> core::option::Option<core::num::nonzero::NonZeroUsize>
-pub fn fs_inspect_io::cancel::CancelSource<S>::read_exact_at(&self, u64, &mut [u8]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::cancel::CancelSource<S>::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> core::result::Result<(), fs_inspect_io::error::SourceError>
-pub fn fs_inspect_io::cancel::CancelSource<S>::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn fs_inspect_io::cancel::CancelSource<S>::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::cancel::CancelSource<S>::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> core::result::Result<(), fs_inspect_io::error::SourceError>
+pub fn fs_inspect_io::cancel::CancelSource<S>::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 pub fn fs_inspect_io::cancel::CancelSource<S>::sector_size(&self) -> core::option::Option<u32>
 pub fn fs_inspect_io::cancel::CancelSource<S>::size(&self) -> u64
 pub fn alloc::rcs::arc::Arc<T>::allocated_in(&self, fs_inspect_io::ByteRange) -> fs_inspect_io::error::Result<core::option::Option<alloc::vec::Vec<fs_inspect_io::ByteRange>>, fs_inspect_io::error::SourceError>
-pub fn alloc::rcs::arc::Arc<T>::read_exact_at(&self, u64, &mut [u8]) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
-pub fn alloc::rcs::arc::Arc<T>::read_parts(&self, u64, &mut [u8], &[core::ops::range::Range<usize>]) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
-pub fn alloc::rcs::arc::Arc<T>::read_vec(&self, u64, usize) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
+pub fn alloc::rcs::arc::Arc<T>::read_batch(&self, &mut [fs_inspect_io::RunBuf<'_>], &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
+pub fn alloc::rcs::arc::Arc<T>::read_exact_at(&self, u64, &mut [u8], &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<(), fs_inspect_io::error::SourceError>
+pub fn alloc::rcs::arc::Arc<T>::read_vec(&self, u64, usize, &fs_inspect_io::ReadContext) -> fs_inspect_io::error::Result<alloc::vec::Vec<u8>, fs_inspect_io::error::Error>
 impl fs_inspect_io::IoStatsExt for fs_inspect_io::IoStats
 pub fn fs_inspect_io::IoStats::read(&self, u64)
 pub trait fs_inspect_io::ReadEventExt: core::marker::Sized

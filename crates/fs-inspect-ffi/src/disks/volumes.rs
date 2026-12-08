@@ -4,6 +4,7 @@
 use super::*;
 use crate::cancel::{FsInspectCancel, under};
 use crate::io::FsInspectRanges;
+use fs_inspect::NO_CONTEXT;
 use fs_inspect::Named;
 use fs_inspect::{
     BlockSource, CancelToken, DiskIndex, PartitionRole, PartitionTable, Volume, VolumeIndex, VolumeLocation,
@@ -724,7 +725,7 @@ pub(crate) fn read_exact(
     let out = unsafe { std::slice::from_raw_parts_mut(buf, len) };
     // One read: the call's token is checked before it (the set's stops it at any time).
     under(cancel, |c| c.map_or(Ok(()), CancelToken::check))?;
-    src.read_exact_at(offset, out).map_err(fs_inspect::Error::from)?;
+    src.read_exact_at(offset, out, NO_CONTEXT).map_err(fs_inspect::Error::from)?;
     Ok(())
 }
 

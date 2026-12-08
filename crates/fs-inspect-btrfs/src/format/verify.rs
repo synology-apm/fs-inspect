@@ -15,12 +15,13 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::StructureKind;
 use fs_inspect_core::checksum::Verdict;
 use fs_inspect_core::{Error, Finding, FindingKind, Outcome, Result, Role, Site, VerifyScope};
+use fs_inspect_io::ReadContext;
 use std::collections::HashSet;
 
 /// The checks; damage is a finding, anything else stops them.
 pub(crate) fn verify(fs: &BtrfsFs, scope: &VerifyScope) -> Result<()> {
     let sb = fs.superblock();
-    let mut v = Verifier { fs, seen: HashSet::new() };
+    let mut v = Verifier { fs, ctx: &scope.read_context, seen: HashSet::new() };
     let tree_root = Root { bytenr: sb.root, level: sb.root_level, generation: Some(sb.generation) };
     v.tree(Root { bytenr: sb.chunk_root, level: sb.chunk_root_level, generation: Some(sb.chunk_root_generation) })?;
     v.tree(tree_root)?;
@@ -41,6 +42,8 @@ const RUN: usize = 256;
 
 struct Verifier<'a> {
     fs: &'a BtrfsFs,
+    /// The context a read of data blocks carries.
+    ctx: &'a ReadContext,
     /// Nodes read (by logical address).
     seen: HashSet<u64>,
 }
@@ -151,7 +154,7 @@ impl Verifier<'_> {
         // Each copy's bytes (`Err`: why it cannot be read).
         let mut read = Vec::new();
         for &p in &copies {
-            read.push(match r.source().read_vec(p, len as usize) {
+            read.push(match r.source().read_vec(p, len as usize, self.ctx) {
                 Ok(b) => Ok(b),
                 Err(e) if e.scope() == Scope::Unit => Err(e.to_string()),
                 Err(e) => return Err(e),
@@ -448,7 +451,7 @@ mod tests {
         let sb = fs.superblock();
         let copies = r.map().map(sb.root, u64::from(r.nodesize())).unwrap();
         assert_eq!(copies.len(), 2);
-        let mut b = volume().read_vec(copies[0], r.nodesize() as usize).unwrap();
+        let mut b = volume().read_vec(copies[0], r.nodesize() as usize, fs_inspect_io::NO_CONTEXT).unwrap();
         let generation = u64::from_le_bytes(b[0x50..0x58].try_into().unwrap());
         b[0x50..0x58].copy_from_slice(&(generation + 1).to_le_bytes());
         let c = r.csum().compute(&b[32..]).unwrap();

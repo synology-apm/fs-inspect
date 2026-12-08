@@ -26,6 +26,7 @@ use fs_inspect_core::bytes::{be_u16_at, be_u32_at, be_u64_at};
 use fs_inspect_core::{ByteRange, Error, Result};
 use fs_inspect_core::{Role, Site};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
 
 /// Margin past the current log head: the last record (log buffers are at most 256 KiB) and
@@ -88,7 +89,7 @@ pub fn dated(
             pos += n;
         }
     }
-    read_runs::<_, Error>(&**src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |(off, len), b| {
+    read_runs::<_, Error>(&**src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |(off, len), b| {
         if let Some(b) = b {
             return cx.piece(off, b, &mut out);
         }
@@ -111,7 +112,7 @@ pub fn dated(
 /// Read `len` bytes at `off`: `None` when they cannot be read (damage).
 fn read_or_damage(src: &DynSource, off: u64, len: u64) -> Result<Option<Vec<u8>>> {
     let mut v = vec![0u8; len as usize];
-    match src.read_exact_at(off, &mut v) {
+    match src.read_exact_at(off, &mut v, NO_CONTEXT) {
         Ok(()) => Ok(Some(v)),
         Err(e) if e.scope() == Scope::Unit => Ok(None),
         Err(e) => Err(e.into()),

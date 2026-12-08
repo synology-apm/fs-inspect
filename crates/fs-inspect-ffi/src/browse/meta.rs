@@ -4,26 +4,10 @@
 use super::*;
 use crate::cancel::under;
 /// Opaque handle: bytes the library made (an extended attribute's value, a cloud provider's
-/// data, a file read ahead, a report as JSON).
+/// data, a report as JSON).
 #[derive(Debug)]
 pub struct FsInspectBuf {
-    data: BufData,
-}
-
-/// What a buffer holds: its own bytes, or bytes shared with what keeps them (a read-ahead).
-#[derive(Debug)]
-enum BufData {
-    Owned(Vec<u8>),
-    Shared(Arc<[u8]>),
-}
-
-impl FsInspectBuf {
-    fn bytes(&self) -> &[u8] {
-        match &self.data {
-            BufData::Owned(v) => v,
-            BufData::Shared(a) => a,
-        }
-    }
+    data: Vec<u8>,
 }
 
 /// The bytes of `buf`: `*data` (valid until `fs_inspect_buf_free`) and `*len`.
@@ -34,7 +18,7 @@ pub extern "C" fn fs_inspect_buf_get_bytes(
     len: *mut usize,
 ) -> FsInspectStatus {
     guard(|| {
-        let b = handle(buf, "buf")?.bytes();
+        let b = &handle(buf, "buf")?.data;
         put(data, "data", b.as_ptr())?;
         put(len, "len", b.len())
     })
@@ -47,12 +31,7 @@ pub extern "C" fn fs_inspect_buf_free(buf: *mut FsInspectBuf) {
 }
 
 fn buf_out(out: *mut *mut FsInspectBuf, data: Vec<u8>) -> FfiResult {
-    boxed(out, FsInspectBuf { data: BufData::Owned(data) })
-}
-
-/// `*out` = a buffer sharing `data`.
-pub(super) fn shared_buf_out(out: *mut *mut FsInspectBuf, data: Arc<[u8]>) -> FfiResult {
-    boxed(out, FsInspectBuf { data: BufData::Shared(data) })
+    boxed(out, FsInspectBuf { data })
 }
 
 pub(crate) fn json_out(out: *mut *mut FsInspectBuf, v: &impl serde::Serialize) -> FfiResult {

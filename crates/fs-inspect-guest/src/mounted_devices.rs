@@ -49,12 +49,9 @@ pub fn drive_letters(hive: &Hive) -> Result<Vec<(char, WinDevice)>> {
         return Ok(Vec::new());
     };
     let mut out: Vec<(char, WinDevice)> = key
-        .values()?
+        .values_where(|name| drive_letter(name).is_some())?
         .into_iter()
-        .filter_map(|v| {
-            let letter = drive_letter(&v.name)?;
-            Some((letter, WinDevice::decode(&v.data)))
-        })
+        .filter_map(|v| Some((drive_letter(&v.name)?, WinDevice::decode(&v.data))))
         .collect();
     out.sort_by_key(|(l, _)| *l);
     out.dedup_by_key(|(l, _)| *l);

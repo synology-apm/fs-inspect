@@ -1,13 +1,14 @@
 //! Every enum a caller sees, with each value's stable name, code and documentation. It is the
-//! one list that the C header's constants (`codes_gen`) and `cargo xtask gen bindings` are
-//! generated from and checked against. A tool of the workspace, not part of the C API.
+//! one list that the C header's constants (`src/codes.rs`, `tests/registry.rs`) and `cargo xtask
+//! gen bindings` are generated from and checked against; `tests/registry.rs` checks its rules.
+//! A tool of the workspace, not part of the C API.
 
 use fs_inspect::Named;
-use fs_inspect::catalog::{CatalogProblemKind, CatalogStateKind, GroupOfKind, MountByKind};
+use fs_inspect::catalog::{CatalogStateKind, GroupOfKind, MountByKind, MountsProblemKind};
 use fs_inspect::export::{CloudPolicy, HardLinks, NamePolicy, OnError, Sparse, Streams, Symlinks, ZipCompression};
 use fs_inspect::fs::{
-    AnswerKind, Checksums, CloudProviderKind, DirOrder, ExtentKind, Hydration, LinkTargetKind, NodeKind, Order,
-    PinState, Presence, RootAccessKind, RootKind, SecurityKind, VolumeRole, XattrNs,
+    Checksums, CloudProviderKind, DirOrder, ExtentKind, Hydration, LinkTargetKind, NodeKind, Order, PinState, Presence,
+    RootAccessKind, RootKind, SecurityKind, VolumeRole, XattrNs,
 };
 use fs_inspect::guest::{GuestOs, MountPointKind};
 use fs_inspect::io::SourceErrorKind;
@@ -147,7 +148,7 @@ pub fn all() -> Vec<EnumTable> {
         table::<PartitionTableKind>("PartitionTableKind"),
         table::<SetDiskKind>("SetDiskKind"),
         table::<CatalogStateKind>("CatalogStateKind"),
-        table::<CatalogProblemKind>("CatalogProblemKind"),
+        table::<MountsProblemKind>("MountsProblemKind"),
         table::<GroupOfKind>("GroupOfKind"),
         table::<MountByKind>("MountByKind"),
         table::<MountPointKind>("MountPointKind"),
@@ -158,30 +159,9 @@ pub fn all() -> Vec<EnumTable> {
         table::<SecurityKind>("SecurityKind"),
         table::<RootAccessKind>("RootAccessKind"),
         table::<AreaContentKind>("AreaContentKind"),
-        table::<AnswerKind>("AnswerKind"),
         table::<PartitionEntryKind>("PartitionEntryKind"),
         table::<DiskIdKind>("DiskIdKind"),
     ];
     all.sort_by_key(|t| t.name);
     all
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    #[test]
-    fn every_enum_keeps_the_registry_rules() {
-        let all = super::all();
-        let problems: Vec<_> = all.iter().flat_map(|t| t.problems.iter()).collect();
-        assert!(problems.is_empty(), "{problems:#?}");
-        for w in all.windows(2) {
-            assert!(w[0].name < w[1].name, "{} listed twice", w[0].name);
-        }
-        for t in &all {
-            for v in &t.values {
-                assert!(!t.what.is_empty(), "{}", t.name);
-                assert!(!v.variant.contains(' '), "{}::{}", t.name, v.variant);
-            }
-        }
-    }
 }

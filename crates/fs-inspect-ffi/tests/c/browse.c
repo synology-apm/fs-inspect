@@ -120,12 +120,16 @@ int main(int argc, char **argv) {
     fs_inspect_dir_free(dir);
     if (!seen) return fail("PATH's first name not listed in the root", 0);
 
-    /* Looked up by its listed name, as a FUSE lookup does. */
-    fs_inspect_node looked;
-    fs_inspect_stat lst = {.struct_size = sizeof lst};
-    CHECK(fs_inspect_fs_lookup(fs, root.node, (const uint8_t *)first, first_len, 0, &looked, NULL));
-    CHECK(fs_inspect_fs_stat(fs, looked, &lst, NULL));
-    if (looked.id != first_node.id || lst.node.id != first_node.id) return fail("lookup found another node", 0);
+    /* Looked up by its listed name with its stat, as a FUSE lookup does: a one-entry listing. */
+    fs_inspect_dir_options with_stat = {.struct_size = sizeof with_stat, .flags = FS_INSPECT_DIR_FLAG_STAT};
+    fs_inspect_listing *found = NULL;
+    CHECK(fs_inspect_fs_lookup(fs, root.node, (const uint8_t *)first, first_len, 0, &with_stat, &found, NULL, NULL));
+    fs_inspect_dir_entry looked;
+    size_t found_n = 0;
+    CHECK(fs_inspect_listing_read(found, 0, &looked, 1, sizeof looked, &found_n));
+    if (found_n != 1 || looked.node.id != first_node.id || !looked.stat || looked.stat->node.id != first_node.id)
+        return fail("lookup found another node", 0);
+    fs_inspect_listing_free(found);
     fs_inspect_usage usage = {.struct_size = sizeof usage};
     CHECK(fs_inspect_fs_usage(fs, &usage, NULL));
     if (usage.free_bytes >= usage.total_bytes) return fail("usage: nothing used", 0);
@@ -168,6 +172,22 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < got; i++) sum += buf[i];
         total += got;
     }
+    /* The same bytes as one vectored read, its halves asked in reverse; reads that overlap,
+       or whose buffers do, are refused. */
+    uint8_t *all = malloc(len + 1);
+    if (all == NULL) return fail("malloc", 0);
+    fs_inspect_file_read halves[2] = {{len / 2, all + len / 2, len - len / 2}, {0, all, len / 2}};
+    CHECK(fs_inspect_file_read_ranges(r, halves, 2, NULL));
+    uint64_t sum2 = 0;
+    for (uint64_t i = 0; i < len; i++) sum2 += all[i];
+    free(all);
+    if (sum2 != sum) return fail("read_ranges read other bytes", 0);
+    fs_inspect_file_read overlap[2] = {{0, buf, 16}, {8, buf + 16, 16}};
+    if (fs_inspect_file_read_ranges(r, overlap, 2, NULL) != FS_INSPECT_E_INVALID_ARGUMENT)
+        return fail("overlapping reads not refused", 0);
+    fs_inspect_file_read shared[2] = {{0, buf, 16}, {100, buf + 8, 16}};
+    if (fs_inspect_file_read_ranges(r, shared, 2, NULL) != FS_INSPECT_E_INVALID_ARGUMENT)
+        return fail("reads sharing memory not refused", 0);
     fs_inspect_file_free(r);
     if (total != want || len != want || sum != served.sum) {
         fprintf(stderr, "read %" PRIu64 " bytes (length %" PRIu64 "), want %" PRIu64 "\n", total, len, want);

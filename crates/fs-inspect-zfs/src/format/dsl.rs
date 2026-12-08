@@ -9,6 +9,7 @@ use crate::format::reader::BlockReader;
 use crate::format::{dnode::Dnode, zap};
 use fs_inspect_core::bytes::u64_at;
 use fs_inspect_core::{Error, Result};
+use fs_inspect_io::NO_CONTEXT;
 use std::collections::HashMap;
 
 /// `dsl_dataset_phys_t` (the bonus of a DSL dataset object).
@@ -196,24 +197,30 @@ pub fn shared_txg(r: &BlockReader, mos: &Objset, head: &Dataset, budget: &mut u6
 pub fn all_datasets(r: &BlockReader, mos: &Objset, budget: &mut u64) -> Result<Vec<Dataset>> {
     let mut out = Vec::new();
     let per = (mos.meta.datablksz / SLOT as u64) as usize;
-    for_each_l0(r, &mos.meta, budget, &mut |blkid, bp| {
-        let b = r.read(bp)?;
-        let mut i = 0;
-        while i < per {
-            let obj = blkid * per as u64 + i as u64;
-            match crate::format::dnode::Dnode::parse(&b, i * SLOT) {
-                Ok(Some(d)) => {
-                    if d.bonustype == ot::DSL_DATASET {
-                        out.push(Dataset::parse(obj, &d.bonus)?);
+    for_each_l0(
+        r,
+        &mos.meta,
+        budget,
+        &mut |blkid, bp| {
+            let b = r.read(bp, NO_CONTEXT)?;
+            let mut i = 0;
+            while i < per {
+                let obj = blkid * per as u64 + i as u64;
+                match crate::format::dnode::Dnode::parse(&b, i * SLOT) {
+                    Ok(Some(d)) => {
+                        if d.bonustype == ot::DSL_DATASET {
+                            out.push(Dataset::parse(obj, &d.bonus)?);
+                        }
+                        i += d.slots;
                     }
-                    i += d.slots;
+                    Ok(None) => i += 1,
+                    Err(e) => return Err(e.at("MOS dnode", obj)),
                 }
-                Ok(None) => i += 1,
-                Err(e) => return Err(e.at("MOS dnode", obj)),
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+        NO_CONTEXT,
+    )?;
     Ok(out)
 }
 
@@ -285,20 +292,30 @@ pub fn bpobj_for_each(
         // The list's blocks, read together (the pointers come in no particular order).
         let per = d.datablksz / 128;
         let mut l0: Vec<(u64, BlkPtr)> = Vec::new();
-        for_each_l0(r, &d, budget, &mut |blkid, bp| {
-            if blkid.saturating_mul(per) < num {
-                l0.push((blkid, *bp));
-            }
-            Ok(())
-        })?;
+        for_each_l0(
+            r,
+            &d,
+            budget,
+            &mut |blkid, bp| {
+                if blkid.saturating_mul(per) < num {
+                    l0.push((blkid, *bp));
+                }
+                Ok(())
+            },
+            NO_CONTEXT,
+        )?;
         let bps: Vec<BlkPtr> = l0.iter().map(|e| e.1).collect();
-        r.read_batch(&bps, &mut |k, b| {
-            let (b, blkid) = (b?, l0[k].0);
-            for i in 0..per.min(num - blkid * per) {
-                f(&BlkPtr::parse(&b, (i * 128) as usize)?)?;
-            }
-            Ok(())
-        })?;
+        r.read_batch(
+            &bps,
+            &mut |k, b| {
+                let (b, blkid) = (b?, l0[k].0);
+                for i in 0..per.min(num - blkid * per) {
+                    f(&BlkPtr::parse(&b, (i * 128) as usize)?)?;
+                }
+                Ok(())
+            },
+            NO_CONTEXT,
+        )?;
         // Sub-lists: `subobjs` (an object of u64 bpobj numbers) and its count.
         let subobjs = if d.bonus.len() >= 40 { u64_at(&d.bonus, 32)? } else { 0 };
         let nsub = if d.bonus.len() >= 48 { u64_at(&d.bonus, 40)? } else { 0 };

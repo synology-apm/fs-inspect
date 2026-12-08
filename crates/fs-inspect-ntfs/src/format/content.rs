@@ -18,12 +18,14 @@ use crate::format::runlist::Run;
 use crate::format::wof::WofAlgorithm;
 use fs_inspect_codec::{lznt1, lzx, xpress};
 use fs_inspect_core::io::DynSource;
-use fs_inspect_core::read::{ChunkedReader, Chunks, ExtentReader, FileReader, MemReader, push_segment};
-use fs_inspect_core::{ByteRange, Error, FileExtent, Result, Segment, SegmentKind};
+use fs_inspect_core::read::{Codec, ExtentReader, FileReader, Layout, MemReader, Piece, Store, Stored};
+use fs_inspect_core::{ByteRange, Error, FileExtent, Result};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
+use std::ops::Range;
 use std::sync::Arc;
 
-/// A reader of stream `s` of a file. `absent`: its sparse runs are data a cloud provider
-/// holds ([`SegmentKind::Absent`]), not zeros.
+/// A reader of stream `s` of a file. `absent`: its sparse runs (a compressed stream's: its
+/// units with no cluster) are data a cloud provider holds ([`Store::Absent`]), not zeros.
 pub(crate) fn stream_reader(fs: &Arc<NtfsFs>, s: &Stream, absent: bool) -> Result<Box<dyn FileReader>> {
     let (size, initialized, compression_unit, runs) = match &s.body {
         StreamBody::Resident { data } => return Ok(Box::new(MemReader::new(data.clone()))),
@@ -41,8 +43,15 @@ pub(crate) fn stream_reader(fs: &Arc<NtfsFs>, s: &Stream, absent: bool) -> Resul
             .checked_shl(u32::from(*compression_unit))
             .filter(|&u| u <= 1 << 20)
             .ok_or_else(|| Error::corrupt(format!("ntfs: a compression unit of 2^{compression_unit} clusters")))?;
-        let c = Lznt1 { src, cs, unit, size: *size, initialized: *initialized, runs: runs.clone() };
-        return Ok(Box::new(ChunkedReader::new(c)));
+        return Ok(Box::new(Lznt1 {
+            src,
+            cs,
+            unit,
+            size: *size,
+            initialized: *initialized,
+            runs: runs.clone(),
+            absent,
+        }));
     }
     let r = ExtentReader::new(src, *size, &extents(runs, cs), 0)?.with_valid_length(*initialized);
     Ok(Box::new(if absent { r.with_absent_holes() } else { r }))
@@ -93,15 +102,17 @@ struct Lznt1 {
     size: u64,
     initialized: u64,
     runs: Vec<Run>,
+    /// Its units with no cluster are data a cloud provider holds.
+    absent: bool,
 }
 
 /// How a compression unit is stored.
 enum Unit {
     /// All its clusters allocated: the data as is.
     Stored,
-    /// The first `n` bytes allocated: an LZNT1 stream.
-    Compressed(u64),
-    /// Nothing allocated: zeros.
+    /// Its first clusters allocated: an LZNT1 stream.
+    Compressed,
+    /// Nothing allocated: zeros, or data a cloud provider holds.
     Sparse,
 }
 
@@ -115,67 +126,44 @@ impl Lznt1 {
         } else if allocated >= self.unit {
             Unit::Stored
         } else {
-            Unit::Compressed(allocated)
+            Unit::Compressed
         };
         (kind, phys)
     }
 }
 
-impl Chunks for Lznt1 {
+/// The [`Codec`] of an LZNT1 compression unit: the stream decoded, zeros past its end.
+struct Lznt1Codec;
+
+impl Codec for Lznt1Codec {
+    fn decode(&self, _: u64, stored: &[u8], out: &mut [u8]) -> Result<()> {
+        let got = lznt1::decompress(stored, out)?;
+        out[got..].fill(0);
+        Ok(())
+    }
+}
+
+impl fs_inspect_core::sealed::Reader for Lznt1 {}
+
+impl FileReader for Lznt1 {
     fn len(&self) -> u64 {
         self.size
     }
 
-    fn chunk_size(&self) -> u64 {
-        self.unit
-    }
-
-    fn decode(&self, index: u64, out: &mut [u8]) -> Result<()> {
-        let off = index * self.unit;
-        let (kind, phys) = self.unit(index);
-        match kind {
-            Unit::Sparse => out.fill(0),
-            Unit::Stored => {
-                let mut at = 0usize;
-                for r in &phys {
-                    let n = (r.length as usize).min(out.len() - at);
-                    self.src.read_exact_at(r.offset, &mut out[at..at + n])?;
-                    at += n;
-                }
-            }
-            Unit::Compressed(n) => {
-                let mut buf = vec![0u8; n as usize];
-                let mut at = 0usize;
-                for r in &phys {
-                    self.src.read_exact_at(r.offset, &mut buf[at..at + r.length as usize])?;
-                    at += r.length as usize;
-                }
-                let got = lznt1::decompress(&buf, out)?;
-                out[got..].fill(0);
-            }
-        }
-        // Past the valid data length: zeros.
-        if let Some(v) = self.initialized.checked_sub(off)
-            && (v as usize) < out.len()
-        {
-            out[v as usize..].fill(0);
-        } else if self.initialized < off {
-            out.fill(0);
-        }
-        Ok(())
-    }
-
-    fn segments(&self) -> Result<Vec<Segment>> {
-        let mut out = Vec::new();
-        let mut index = 0u64;
-        while index * self.unit < self.size {
+    /// Each unit: stored, its data; compressed, a [`Unit`](fs_inspect_core::read::Unit) of its
+    /// allocated clusters; sparse, a hole (absent: [`Store::Absent`]). Past the valid data
+    /// length, zeros.
+    fn layout(&self, range: Range<u64>, _: &ReadContext) -> Result<Layout> {
+        let codec: Arc<dyn Codec> = Arc::new(Lznt1Codec);
+        let mut pieces = Vec::new();
+        for index in range.start / self.unit..range.end.div_ceil(self.unit) {
             let logical = index * self.unit;
             let length = self.unit.min(self.size - logical);
             let (kind, phys) = self.unit(index);
             match kind {
-                Unit::Sparse => push_segment(&mut out, Segment { logical, length, kind: SegmentKind::Hole }),
-                Unit::Compressed(_) => {
-                    out.push(Segment { logical, length, kind: SegmentKind::Encoded { physical: phys } });
+                Unit::Sparse => {
+                    let store = if self.absent { Store::Absent } else { Store::Hole };
+                    pieces.push(Piece { logical, length, store });
                 }
                 Unit::Stored => {
                     let mut at = logical;
@@ -184,16 +172,45 @@ impl Chunks for Lznt1 {
                         if n == 0 {
                             break;
                         }
-                        let kind = SegmentKind::Data { physical: r.offset };
-                        push_segment(&mut out, Segment { logical: at, length: n, kind });
+                        pieces.push(Piece { logical: at, length: n, store: Store::Data { physical: r.offset } });
                         at += n;
                     }
                 }
+                Unit::Compressed => {
+                    let unit = fs_inspect_core::read::Unit {
+                        key: index,
+                        len: length as usize,
+                        stored: Stored::Ranges(phys),
+                        codec: codec.clone(),
+                    };
+                    pieces.push(Piece { logical, length, store: Store::Unit { unit: Arc::new(unit), at: 0 } });
+                }
             }
-            index += 1;
         }
-        Ok(out)
+        Ok(Layout { source: Some(self.src.clone()), pieces: past_valid(pieces, self.initialized) })
     }
+}
+
+/// `pieces` with what lies at or past `valid` (the valid data length) reading as zeros.
+fn past_valid(pieces: Vec<Piece>, valid: u64) -> Vec<Piece> {
+    let zero = |store: &Store, skip: u64| match store {
+        Store::Hole => Store::Hole,
+        Store::Data { physical } => Store::Zero { physical: Some(physical + skip) },
+        _ => Store::Zero { physical: None },
+    };
+    let mut out = Vec::with_capacity(pieces.len() + 1);
+    for p in pieces {
+        if p.end() <= valid {
+            out.push(p);
+        } else if p.logical >= valid {
+            out.push(Piece { store: zero(&p.store, 0), ..p });
+        } else {
+            let head = valid - p.logical;
+            out.push(Piece { logical: p.logical, length: head, store: p.store.clone() });
+            out.push(Piece { logical: valid, length: p.length - head, store: zero(&p.store, head) });
+        }
+    }
+    out
 }
 
 /// A WOF-compressed file: its `WofCompressedData` stream and chunk table.
@@ -219,7 +236,7 @@ impl Wof {
                 data.size()
             )));
         }
-        let table = fs.volume().read_stream(&data, 0, table_len)?;
+        let table = fs.volume().read_stream(&data, 0, table_len, NO_CONTEXT)?;
         let mut bounds = Vec::with_capacity(chunks as usize + 1);
         bounds.push(table_len);
         for e in table.chunks_exact(entry as usize) {
@@ -238,14 +255,19 @@ impl Wof {
         }
         Ok(Wof { fs, data, algorithm, size, bounds })
     }
+}
 
-    /// Chunk `index` from its stored bytes `src` into `out` (stored as is when as long).
-    fn decode_from(&self, index: u64, src: &[u8], out: &mut [u8]) -> Result<()> {
+/// The [`Codec`] of a WOF chunk: stored as is when as long as its data, else compressed by the
+/// file's algorithm.
+struct WofCodec(WofAlgorithm);
+
+impl Codec for WofCodec {
+    fn decode(&self, index: u64, src: &[u8], out: &mut [u8]) -> Result<()> {
         if src.len() == out.len() {
             out.copy_from_slice(src);
             return Ok(());
         }
-        let got = match self.algorithm {
+        let got = match self.0 {
             WofAlgorithm::Lzx => lzx::decompress(src, out, 32768, lzx::Flavor::Wim)?,
             _ => xpress::decompress_huffman(src, out)?,
         };
@@ -256,53 +278,47 @@ impl Wof {
     }
 }
 
-impl Chunks for Wof {
+impl fs_inspect_core::sealed::Reader for Wof {}
+
+impl FileReader for Wof {
     fn len(&self) -> u64 {
         self.size
     }
 
-    fn chunk_size(&self) -> u64 {
-        self.algorithm.chunk_size()
-    }
-
-    fn decode(&self, index: u64, out: &mut [u8]) -> Result<()> {
-        let i = index as usize;
-        let (start, end) = (self.bounds[i], self.bounds[i + 1]);
-        let src = self.fs.volume().read_stream(&self.data, start, end - start)?;
-        self.decode_from(index, &src, out)
-    }
-
-    /// The chunks from `first`, read together (they lie one after another in the stream).
-    fn decode_many(&self, first: u64, out: &mut [u8]) -> Result<()> {
-        let size = self.chunk_size() as usize;
-        let (first_i, count) = (first as usize, out.len().div_ceil(size));
-        let start = self.bounds[first_i];
-        let all = self.fs.volume().read_stream(&self.data, start, self.bounds[first_i + count] - start)?;
-        for (k, piece) in out.chunks_mut(size).enumerate() {
-            let i = first_i + k;
-            let (s, e) = ((self.bounds[i] - start) as usize, (self.bounds[i + 1] - start) as usize);
-            self.decode_from(first + k as u64, &all[s..e], piece)?;
-        }
-        Ok(())
-    }
-
-    fn segments(&self) -> Result<Vec<Segment>> {
-        let chunk = self.chunk_size();
-        let runs = self.data.runs();
+    /// Each chunk a [`Unit`](fs_inspect_core::read::Unit) of its bytes in the stream: held when
+    /// the stream is resident, else the volume ranges they lie in. A chunk past the stream's
+    /// valid data or over a sparse range is refused (unsupported).
+    fn layout(&self, range: Range<u64>, _: &ReadContext) -> Result<Layout> {
+        let chunk = self.algorithm.chunk_size();
+        let codec: Arc<dyn Codec> = Arc::new(WofCodec(self.algorithm));
         let cs = u64::from(self.fs.volume().geometry().cluster_size);
-        Ok((0..self.bounds.len().saturating_sub(1))
-            .map(|i| {
-                let logical = i as u64 * chunk;
-                let length = chunk.min(self.size - logical);
-                let kind = if self.data.is_resident() {
-                    SegmentKind::Inline
-                } else {
-                    let (s, e) = (self.bounds[i], self.bounds[i + 1]);
-                    SegmentKind::Encoded { physical: physical(runs, cs, s, e - s) }
-                };
-                Segment { logical, length, kind }
-            })
-            .collect())
+        let last = self.bounds.len().saturating_sub(1) as u64;
+        let mut pieces = Vec::new();
+        for i in range.start / chunk..range.end.div_ceil(chunk).min(last) {
+            let logical = i * chunk;
+            let length = chunk.min(self.size - logical);
+            let (s, e) = (self.bounds[i as usize], self.bounds[i as usize + 1]);
+            let stored = match &self.data.body {
+                StreamBody::Resident { data } => {
+                    let bytes = data
+                        .get(s as usize..e as usize)
+                        .ok_or_else(|| Error::corrupt("ntfs: a WOF chunk past its stream"))?;
+                    Stored::Held(bytes.into())
+                }
+                StreamBody::NonResident { initialized, .. } => {
+                    let phys = physical(self.data.runs(), cs, s, e - s);
+                    if e > *initialized || phys.iter().map(|r| r.length).sum::<u64>() != e - s {
+                        return Err(Error::unsupported(format!(
+                            "ntfs: WOF chunk {i} stored past the valid data or in a sparse range"
+                        )));
+                    }
+                    Stored::Ranges(phys)
+                }
+            };
+            let unit = fs_inspect_core::read::Unit { key: i, len: length as usize, stored, codec: codec.clone() };
+            pieces.push(Piece { logical, length, store: Store::Unit { unit: Arc::new(unit), at: 0 } });
+        }
+        Ok(Layout { source: Some(self.fs.volume().source().clone()), pieces })
     }
 }
 
@@ -314,6 +330,7 @@ mod tests {
     use crate::format::name::NtfsName;
     use crate::synth::{SyntheticVolume, VolumeSpec};
     use fs_inspect_core::{DriverContext, ErrorKind};
+    use fs_inspect_core::{Segment, SegmentKind};
 
     const CS: u64 = 1024;
 
@@ -355,7 +372,7 @@ mod tests {
 
     fn read_all(r: &dyn FileReader) -> Result<Vec<u8>> {
         let mut out = vec![0u8; r.len() as usize];
-        r.read_exact_at(0, &mut out)?;
+        r.read_exact_at(0, &mut out, NO_CONTEXT)?;
         Ok(out)
     }
 
@@ -408,7 +425,7 @@ mod tests {
         assert!(got[u + 8..].iter().all(|&b| b == 0), "the rest of the unit and the sparse one: zeros");
 
         assert_eq!(
-            r.segments().unwrap(),
+            r.segments(NO_CONTEXT).unwrap(),
             vec![
                 Segment { logical: 0, length: unit, kind: SegmentKind::Data { physical: lcn * CS } },
                 Segment {
@@ -419,6 +436,15 @@ mod tests {
                 Segment { logical: 2 * unit, length: unit - 100, kind: SegmentKind::Hole },
             ],
         );
+
+        // A cloud placeholder's: the unit with no cluster is the provider's, the compressed
+        // unit's unallocated tail still its zeros.
+        let held = stream_reader(&fs, &s, true).unwrap();
+        let segments = held.segments(NO_CONTEXT).unwrap();
+        assert_eq!(segments[1].kind, SegmentKind::Encoded { physical: vec![ByteRange::new((lcn + 16) * CS, CS)] });
+        assert_eq!(segments[2], Segment { logical: 2 * unit, length: unit - 100, kind: SegmentKind::Absent });
+        let e = read_all(&*held).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ContentUnavailable, "{e}");
 
         // Valid data ends 4 bytes into unit 1: the rest of it reads as zeros.
         let s = non_resident(attr_flags::COMPRESSED, size, unit + 4, 4, runs.clone());
@@ -486,18 +512,19 @@ mod tests {
 
         let (fs, lcn) = volume_with(&data);
         let wof = Wof::open(fs.clone(), resident(data.clone()), WofAlgorithm::Xpress4K, size).unwrap();
-        let r = ChunkedReader::new(wof);
-        assert_eq!(read_all(&r).unwrap(), want);
-        assert!(r.segments().unwrap().iter().all(|s| s.kind == SegmentKind::Inline));
+        let r: &dyn FileReader = &wof;
+        assert_eq!(read_all(r).unwrap(), want);
+        assert!(r.segments(NO_CONTEXT).unwrap().iter().all(|s| s.kind == SegmentKind::Inline));
 
         let len = data.len().div_ceil(CS as usize) as u64;
         let nr = non_resident(0, data.len() as u64, data.len() as u64, 0, vec![Run::Mapped { vcn: 0, lcn, len }]);
-        let r = ChunkedReader::new(Wof::open(fs.clone(), nr, WofAlgorithm::Xpress4K, size).unwrap());
-        assert_eq!(read_all(&r).unwrap(), want);
+        let r = Wof::open(fs.clone(), nr, WofAlgorithm::Xpress4K, size).unwrap();
+        let r: &dyn FileReader = &r;
+        assert_eq!(read_all(r).unwrap(), want);
         let mut one = vec![0u8; 3];
-        r.read_exact_at(4096 + 7, &mut one).unwrap();
+        r.read_exact_at(4096 + 7, &mut one, NO_CONTEXT).unwrap();
         assert_eq!(&one, b"wor", "one chunk read on its own");
-        let segs = r.segments().unwrap();
+        let segs = r.segments(NO_CONTEXT).unwrap();
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].kind, SegmentKind::Encoded { physical: vec![ByteRange::new(lcn * CS + 4, 4096)] });
         assert_eq!((segs[1].logical, segs[1].length), (4096, text.len() as u64));
@@ -509,7 +536,7 @@ mod tests {
             lzx_chunk.extend_from_slice(&1u32.to_le_bytes());
         }
         lzx_chunk.extend_from_slice(b"hello\0");
-        let r = ChunkedReader::new(Wof::open(fs, resident(lzx_chunk), WofAlgorithm::Lzx, 5).unwrap());
+        let r = Wof::open(fs, resident(lzx_chunk), WofAlgorithm::Lzx, 5).unwrap();
         assert_eq!(read_all(&r).unwrap(), b"hello");
     }
 
@@ -538,17 +565,19 @@ mod tests {
         assert!(e.to_string().contains("out of order"), "{e}");
 
         // An empty file has no chunks and reads as nothing.
-        let r = ChunkedReader::new(open(Vec::new(), 0).unwrap());
+        let r = open(Vec::new(), 0).unwrap();
+        let r: &dyn FileReader = &r;
         assert_eq!(r.len(), 0);
-        assert!(r.segments().unwrap().is_empty());
+        assert!(r.segments(NO_CONTEXT).unwrap().is_empty());
 
         // A stored chunk reads; an XPRESS chunk whose code table has no symbols does not.
         let data = wof_stream(&[vec![1u8; 4096], vec![0u8; 300]]);
-        let r = ChunkedReader::new(open(data, 4096 + 100).unwrap());
+        let r = open(data, 4096 + 100).unwrap();
+        let r: &dyn FileReader = &r;
         let mut buf = vec![0u8; 10];
-        r.read_exact_at(0, &mut buf).unwrap();
+        r.read_exact_at(0, &mut buf, NO_CONTEXT).unwrap();
         assert_eq!(buf, [1u8; 10]);
-        let e = r.read_exact_at(4096, &mut buf).unwrap_err();
+        let e = r.read_exact_at(4096, &mut buf, NO_CONTEXT).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
     }
 

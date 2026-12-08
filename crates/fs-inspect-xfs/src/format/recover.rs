@@ -43,6 +43,7 @@ use fs_inspect_core::patch::{PatchBuilder, PatchTable};
 use fs_inspect_core::store::{Arena, Scratch};
 use fs_inspect_core::{Error, ReplaySummary, Replayed, Result};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -471,7 +472,7 @@ impl<'a> Buffers<'a> {
             .collect();
         let (start, stop) = overlapping.iter().fold((at, end), |(lo, hi), &(s, n)| (lo.min(s), hi.max(s + n as u64)));
         if !(overlapping.len() == 1 && start == overlapping[0].0 && stop == start + overlapping[0].1 as u64) {
-            let mut buf = self.src.read_vec(start, (stop - start) as usize)?;
+            let mut buf = self.src.read_vec(start, (stop - start) as usize, NO_CONTEXT)?;
             for (s, _) in overlapping {
                 let old = self.release(s).unwrap_or_default();
                 let o = (s - start) as usize;
@@ -1489,7 +1490,7 @@ mod tests {
         assert_eq!(size(&apply_inode(&g, &src, vec![f52, log_dinode(2, 0, 0)], 5, &none, (off, blk)).unwrap()), 12345);
         // A flush count older than the one on disk: left alone (unless it wrapped).
         let mut img = vec![0u8; src.size() as usize];
-        src.read_exact_at(0, &mut img).unwrap();
+        src.read_exact_at(0, &mut img, NO_CONTEXT).unwrap();
         let at = (blk * BB) as usize + off;
         img[at + 30..at + 32].copy_from_slice(&5u16.to_be_bytes());
         let src5: DynSource = Arc::new(MemSource::new(img.clone()));

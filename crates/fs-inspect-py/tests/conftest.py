@@ -1,4 +1,6 @@
-"""Shared fixtures: the repository's `.fsbs` images through the `testkit` build."""
+"""Shared fixtures: the repository's `.fsbs` images through the `testkit` build, and the
+check after each test that no call that may wait for a read was made on an event loop's
+thread."""
 
 from __future__ import annotations
 
@@ -43,11 +45,23 @@ class MemSource(fi.Source):
     def size(self) -> int:
         return len(self.data)
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
         with self.lock:
             self.reads += 1
         buf[:] = self.data[offset : offset + len(buf)]
         return len(buf)
+
+
+@pytest.fixture(autouse=True)
+def _nothing_waits_on_a_loop_thread(request: pytest.FixtureRequest) -> Iterator[None]:
+    """No call made on an event loop's thread may wait for a read: what the async API calls
+    there returns at once. A test calling the sync API there on purpose is marked
+    ``loop_waits``."""
+    before: list[str] = _native._loop_waits()  # type: ignore[attr-defined]
+    yield
+    if request.node.get_closest_marker("loop_waits") is None:
+        waits = _native._loop_waits()[len(before) :]  # type: ignore[attr-defined]
+        assert not waits, f"calls on an event loop's thread that may wait for a read, made at {waits}"
 
 
 @pytest.fixture(scope="session")

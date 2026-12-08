@@ -163,9 +163,12 @@ diagnostic. Only a source that fails, a cancel, or disks that cannot be laid out
 `guest()` an error. Matching lives here because the set owns keys, disk ids, partition numbers
 and UUID formats. The rules are in the module docs of `crates/fs-inspect/src/guest.rs`.
 
-`DiskSet::catalog()` (module `catalog`) builds on it: every volume named as its guest shows
-it (`Local Disk (C:)`, `fedora (/)`, `Macintosh HD`) and grouped by disk and container. The
-naming rules are in the module docs of `crates/fs-inspect/src/catalog/mod.rs`. A catalog is
+`DiskSet::catalog()` (module `catalog`) names every volume from what the disks hold (`fedora`,
+`Macintosh HD`, `Recovery`, `Partition 3`) and groups it by disk and container. It
+does not build on the guest search: a name, and so a reference made of it, is the same whether
+a guest's configuration reads or not. `DiskSet::mounts()` builds on the search instead, and
+gives each catalog volume a guest mounts the one mount it is shown at (`C:`, `/`). The naming
+and mount rules are in the module docs of `crates/fs-inspect/src/catalog/mod.rs`. A catalog is
 data: it opens each file system to say what it is and whether it reads, and
 `DiskSet::browse(id)` hands out the one a volume's id names, the one the catalog opened
 ([Opening a volume](#disks-volumes-and-probing)).
@@ -178,7 +181,10 @@ store, a disk in another process) come through `DiskSpec::source`: the caller im
 credentials its own. The set reads it like any disk: VHD / VHDX by content unless `.raw()`,
 its reads counted by `OpenOptions::io_stats` and stopped by the set's cancel token. What the
 set checks for the source, and what the source still promises, is the implementer's contract
-in the docs of `BlockSource`.
+in the docs of `BlockSource`. Each read hands the source the caller's
+[read context](overview.md#read-context): a file handle's for a read of its bytes, none
+otherwise, so a source can treat a file's reads its own way (a store's cache
+policy) with one disk set and one metadata cache.
 
 ## Async callers
 

@@ -1,7 +1,10 @@
-//! A caller's `fs_inspect.Source` as a [`BlockSource`]: its `read_into(offset, buf)` fills the
-//! bytes and returns how many, the optional `data_ranges(offset, length)` tells which hold
-//! data, and the optional `read_parts(offset, buf, parts)` fills only some of them (each
-//! optional one used only when the class overrides `Source`'s).
+//! A caller's `fs_inspect.Source` as a [`BlockSource`]: its `read_into(offset, buf, context)`
+//! fills the bytes and returns how many, the optional `data_ranges(offset, length)` tells which
+//! hold data, and the optional `read_batch(runs, context)` fills the parts of many runs at once
+//! (each optional one used only when the class overrides `Source`'s). `context` is the object a
+//! read of a file's bytes carries (its handle's, given to `File.with_read_context`, or in an
+//! export's, a verification's or a read-ahead's options: [`Context`](crate::opts::Context)),
+//! `None` for every other read.
 //!
 //! What a read raises fails it with the kind its class tells ([`source_kind_of`]); the call it
 //! fails raises that exception again as it is. A read that fills fewer bytes than asked (or
@@ -20,9 +23,9 @@ use std::ffi::c_int;
 use std::sync::{Mutex, PoisonError};
 
 use std::num::NonZeroUsize;
-use std::ops::Range;
 
-use fs_inspect::io::SourceError;
+use crate::opts::Context;
+use fs_inspect::io::{RunBuf, SourceError};
 use fs_inspect::{BlockSource, ByteRange};
 use pyo3::exceptions::PyBufferError;
 use pyo3::ffi;
@@ -31,6 +34,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyList, PyMemoryView, PyType};
 
 use crate::errors::{PyCallbackError, invalid, source_kind_of};
+use fs_inspect::ReadContext;
 
 /// A Python source: its methods called as a [`BlockSource`]'s. The library reads it through
 /// `fs_inspect::io::checked` (every source a set is given is): reads within its size, valid
@@ -42,7 +46,7 @@ pub struct PySource {
     sector: Option<u32>,
     depth: Option<NonZeroUsize>,
     has_ranges: bool,
-    has_parts: bool,
+    has_batch: bool,
 }
 
 /// Python's error as a source's, for a read of `len` bytes at `offset`: of the kind the
@@ -72,7 +76,8 @@ fn source_class(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
 
 /// `obj` (a `fs_inspect.Source`) as a source: its `size`, `sector_size` and `queue_depth`
 /// (`None`: unknown, the default; 0 is refused), and whether its class overrides
-/// `data_ranges` and `read_parts`.
+/// `data_ranges` and `read_batch`. A `read_into` that cannot be called with `(offset, buf,
+/// context)` is a `TypeError`.
 pub fn py_source(obj: &Bound<'_, PyAny>) -> PyResult<PySource> {
     let py = obj.py();
     let base = source_class(py)?;
@@ -91,6 +96,7 @@ pub fn py_source(obj: &Bound<'_, PyAny>) -> PyResult<PySource> {
     if depth == Some(0) {
         return Err(invalid(py, "queue_depth is None (the default) or at least 1, not 0"));
     }
+    takes_a_read(obj)?;
     let overrides = |name: &str| -> PyResult<bool> { Ok(!obj.get_type().getattr(name)?.is(&base.getattr(name)?)) };
     Ok(PySource {
         obj: obj.clone().unbind(),
@@ -98,8 +104,24 @@ pub fn py_source(obj: &Bound<'_, PyAny>) -> PyResult<PySource> {
         sector,
         depth: depth.and_then(NonZeroUsize::new),
         has_ranges: overrides("data_ranges")?,
-        has_parts: overrides("read_parts")?,
+        has_batch: overrides("read_batch")?,
     })
+}
+
+/// That `obj.read_into` can be called with `(offset, buf, context)`, as every read calls it: a
+/// `TypeError` naming its parameters otherwise. A method whose signature Python cannot tell
+/// passes.
+fn takes_a_read(obj: &Bound<'_, PyAny>) -> PyResult<()> {
+    let py = obj.py();
+    let method = obj.getattr("read_into")?;
+    let Ok(sig) = py.import("inspect")?.call_method1("signature", (&method,)) else { return Ok(()) };
+    if sig.call_method1("bind", (0, py.None(), py.None())).is_ok() {
+        return Ok(());
+    }
+    let ty = obj.get_type().name()?;
+    Err(pyo3::exceptions::PyTypeError::new_err(format!(
+        "{ty}.read_into{sig} cannot be called as read_into(offset, buf, context)"
+    )))
 }
 
 /// That `read_into` returned `got` for a read of `len` bytes: fails unless it is `len`.
@@ -214,34 +236,53 @@ impl PySource {
         out: &mut [u8],
         call: impl FnOnce(&Bound<'_, PyMemoryView>) -> PyResult<()>,
     ) -> PyResult<()> {
-        let len = out.len();
-        let lent = Bound::new(py, Lent(Mutex::new(LentState { buf: take(len), len, views: 0, open: true })))?;
-        let view = PyMemoryView::from(lent.as_any())?;
-        let r = call(&view).map(|()| {
-            let s = lent.get().state();
-            out.copy_from_slice(&s.buf[..len]);
+        self.lend_all(py, &mut [out], |views| call(&views[0]))
+    }
+
+    /// [`lend`](Self::lend) of each of `outs` at once: `call` gets a view of each.
+    fn lend_all(
+        &self,
+        py: Python<'_>,
+        outs: &mut [&mut [u8]],
+        call: impl FnOnce(&[Bound<'_, PyMemoryView>]) -> PyResult<()>,
+    ) -> PyResult<()> {
+        let lent = (outs.iter())
+            .map(|o| {
+                let len = o.len();
+                Bound::new(py, Lent(Mutex::new(LentState { buf: take(len), len, views: 0, open: true })))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let views = lent.iter().map(|l| PyMemoryView::from(l.as_any())).collect::<PyResult<Vec<_>>>()?;
+        let r = call(&views).map(|()| {
+            for (out, l) in outs.iter_mut().zip(&lent) {
+                let s = l.get().state();
+                out.copy_from_slice(&s.buf[..out.len()]);
+            }
         });
-        // Our own view released; then no new one, and the memory back if none is left.
-        let _ = view.call_method0("release");
-        drop(view);
-        let back = {
-            let mut s = lent.get().state();
-            s.open = false;
-            (s.views == 0).then(|| std::mem::take(&mut s.buf))
-        };
-        if let Some(buf) = back {
-            give_back(buf);
+        // Our own views released; then no new one, and the memory back if none is left.
+        for view in views {
+            let _ = view.call_method0("release");
+        }
+        for l in &lent {
+            let back = {
+                let mut s = l.get().state();
+                s.open = false;
+                (s.views == 0).then(|| std::mem::take(&mut s.buf))
+            };
+            if let Some(buf) = back {
+                give_back(buf);
+            }
         }
         r
     }
 }
 
 impl BlockSource for PySource {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         let n = buf.len();
         Python::attach(|py| {
             self.lend(py, buf, |view| {
-                let got = self.obj.bind(py).call_method1("read_into", (offset, view))?;
+                let got = self.obj.bind(py).call_method1("read_into", (offset, view, Context::of(py, ctx)))?;
                 filled(py, &got, n)
             })
         })
@@ -274,18 +315,26 @@ impl BlockSource for PySource {
         }
     }
 
-    fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[Range<usize>]) -> Result<(), SourceError> {
-        if !self.has_parts {
-            return self.read_exact_at(offset, buf);
+    fn read_batch(&self, runs: &mut [RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+        if !self.has_batch {
+            return fs_inspect::io::read_each(self, runs, ctx);
         }
-        let n = buf.len();
+        let (first, n) = (runs.first().map_or(0, |r| r.offset), runs.iter().map(|r| r.buf.len()).sum());
+        let offsets: Vec<u64> = runs.iter().map(|r| r.offset).collect();
+        let parts: Vec<Vec<(u64, u64)>> = (runs.iter())
+            .map(|r| r.parts.iter().map(|p| (p.start as u64, (p.end - p.start) as u64)).collect())
+            .collect();
+        let mut bufs: Vec<&mut [u8]> = runs.iter_mut().map(|r| &mut *r.buf).collect();
         Python::attach(|py| {
-            let list = PyList::new(py, parts.iter().map(|p| (p.start as u64, (p.end - p.start) as u64)))?;
-            self.lend(py, buf, |view| {
-                self.obj.bind(py).call_method1("read_parts", (offset, view, list))?;
+            self.lend_all(py, &mut bufs, |views| {
+                let list = PyList::empty(py);
+                for ((offset, view), parts) in offsets.iter().zip(views).zip(&parts) {
+                    list.append((offset, view, PyList::new(py, parts)?))?;
+                }
+                self.obj.bind(py).call_method1("read_batch", (list, Context::of(py, ctx)))?;
                 Ok(())
             })
         })
-        .map_err(|e| failed(offset, n, e))
+        .map_err(|e| failed(first, n, e))
     }
 }

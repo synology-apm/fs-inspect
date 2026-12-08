@@ -31,6 +31,7 @@ use crate::format::objset::for_each_l0;
 use crate::format::zap::{self, ZBT_LEAF};
 use fs_inspect_core::bytes::u64_at;
 use fs_inspect_core::{ByteRange, Error, Result};
+use fs_inspect_io::NO_CONTEXT;
 
 /// Table flags (fast dedup): flat entries, a log.
 const FLAG_FLAT: u64 = 1;
@@ -113,23 +114,33 @@ pub fn new_ranges(fs: &ZfsFs, after: u64, out: &mut Vec<ByteRange>) -> Result<()
     for t in tables(fs)? {
         let d = fs.mos_object(t.obj)?;
         let mut blocks = Vec::new();
-        for_each_l0(fs.reader(), &d, &mut budget, &mut |_, bp| {
-            if bp.max_birth() > after {
-                blocks.push(*bp);
-            }
-            Ok(())
-        })?;
-        budget = budget.checked_sub(blocks.len() as u64).ok_or_else(|| Error::limit("too many dedup table blocks"))?;
-        fs.reader().read_batch(&blocks, &mut |_, b| {
-            let b = b?;
-            let mut add = |phys: &[u8]| -> Result<()> {
-                for d in new_copies(phys, after)? {
-                    fs.dva_range(&d, out);
+        for_each_l0(
+            fs.reader(),
+            &d,
+            &mut budget,
+            &mut |_, bp| {
+                if bp.max_birth() > after {
+                    blocks.push(*bp);
                 }
                 Ok(())
-            };
-            if t.log { log_records(&b, t.flat, &mut add) } else { zap_values(&b, t.flat, &mut add) }
-        })?;
+            },
+            NO_CONTEXT,
+        )?;
+        budget = budget.checked_sub(blocks.len() as u64).ok_or_else(|| Error::limit("too many dedup table blocks"))?;
+        fs.reader().read_batch(
+            &blocks,
+            &mut |_, b| {
+                let b = b?;
+                let mut add = |phys: &[u8]| -> Result<()> {
+                    for d in new_copies(phys, after)? {
+                        fs.dva_range(&d, out);
+                    }
+                    Ok(())
+                };
+                if t.log { log_records(&b, t.flat, &mut add) } else { zap_values(&b, t.flat, &mut add) }
+            },
+            NO_CONTEXT,
+        )?;
     }
     Ok(())
 }

@@ -9,6 +9,7 @@ use fs_inspect_change::testing::{self, Recorded};
 use fs_inspect_core::{ByteRange, CursorIter, DriverContext, Sniff};
 use fs_inspect_io::SourceError;
 use fs_inspect_io::{BlockSource, DynSource, OffsetSource};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,8 +26,8 @@ struct Patched {
 }
 
 impl BlockSource for Patched {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-        self.inner.read_exact_at(offset, buf)?;
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+        self.inner.read_exact_at(offset, buf, ctx)?;
         for (&at, &v) in self.bytes.range(offset..offset + buf.len() as u64) {
             buf[(at - offset) as usize] = v;
         }
@@ -79,7 +80,7 @@ fn read_errors_and_truncation() {
 fn patch_label(src: &DynSource, ring: bool, edits: &[(usize, u8)]) -> BTreeMap<u64, u8> {
     let mut out = BTreeMap::new();
     let (start, size, slot) = if ring { (RING_OFFSET, RING_SIZE, 4096) } else { (PHYS_OFFSET, PHYS_SIZE, PHYS_SIZE) };
-    let mut b = src.read_vec(start, size).unwrap();
+    let mut b = src.read_vec(start, size, NO_CONTEXT).unwrap();
     for &(at, v) in edits {
         b[at % size] = v;
     }
@@ -107,7 +108,7 @@ fn run_hostile(name: &str, block_edits: Vec<(u64, usize, u8)>, label: Option<(bo
         None => base.clone(),
     };
     hostile::EDITS.with(|e| *e.borrow_mut() = block_edits);
-    let head = src.read_vec(0, 1 << 17).unwrap();
+    let head = src.read_vec(0, 1 << 17, NO_CONTEXT).unwrap();
     let _ = crate::probe(&Sniff { head: &head, volume_size: src.size() });
     if let Ok(fs) = crate::open(src.clone(), &DriverContext::default()) {
         if let Ok(c) = fs.clone().allocated() {
@@ -281,7 +282,7 @@ fn a_resealed_intent_log_replays() {
 
 /// The golden line of a file system's [`Consistency`](fs_inspect_core::Consistency).
 fn consistency_line(fs: &dyn fs_inspect_core::Filesystem) -> String {
-    match fs.consistency() {
+    match fs.consistency().unwrap() {
         fs_inspect_core::Consistency::Clean => "  consistency: clean\n".into(),
         fs_inspect_core::Consistency::Inconsistent { why, .. } => format!("  consistency: inconsistent: {why}\n"),
         fs_inspect_core::Consistency::Unknown(why) => format!("  consistency: unknown: {why}\n"),

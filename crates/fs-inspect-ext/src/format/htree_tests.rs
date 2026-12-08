@@ -5,6 +5,7 @@
 
 use crate::format::fs::ExtFs;
 use fs_inspect_core::{DirEntry, DriverContext, Name, Namespace, NodeId, NodeKind};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{BlockSource, CountingSource, DynSource, MemSource};
 use fs_inspect_testkit::SparseSource;
 use std::ops::ControlFlow;
@@ -34,13 +35,13 @@ fn open(src: DynSource) -> ExtFs {
 fn image(path: &PathBuf) -> Vec<u8> {
     let src = SparseSource::open(path);
     let mut b = vec![0u8; src.size() as usize];
-    src.read_exact_at(0, &mut b).unwrap();
+    src.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
     b
 }
 
 fn list(fs: &ExtFs, dir: NodeId) -> Vec<DirEntry> {
     let mut out = Vec::new();
-    fs.read_dir(dir, &mut |e| {
+    fs.read_dir(dir, &mut |e, _| {
         out.push(e);
         ControlFlow::Continue(())
     })
@@ -103,7 +104,7 @@ fn compare(fs: &ExtFs) -> usize {
         for name in names.iter().step_by(step).cloned().chain(absent(&names, &mut seed)) {
             let n = Name::Bytes(name.clone());
             let linear = fs.linear_lookup(ino, &i, &raw, &n).unwrap();
-            assert_eq!(fs.lookup(dir, &n).unwrap(), linear, "{dir} {}", String::from_utf8_lossy(&name));
+            assert_eq!(fs.lookup(dir, &n).unwrap().map(|f| f.0), linear, "{dir} {}", String::from_utf8_lossy(&name));
             if fs.dx_lookup(ino, &i, &name, |_| ()).unwrap().is_some() {
                 indexed += 1;
             }
@@ -132,7 +133,7 @@ fn indexed_lookup_matches_a_scan() {
 
 /// The directory `name` under the root of `fs`: its node and its first block's byte offset.
 fn dir_block0(fs: &ExtFs, name: &[u8]) -> (NodeId, u64) {
-    let dir = fs.lookup(NodeId::new(0, 2), &Name::Bytes(name.to_vec())).unwrap().unwrap().node;
+    let dir = fs.lookup(NodeId::new(0, 2), &Name::Bytes(name.to_vec())).unwrap().unwrap().0.node;
     let (_, i, _) = fs.node(dir).unwrap();
     let vol = fs.volume();
     let runs = i.map(vol, u32::try_from(dir.id).unwrap(), 1).unwrap();
@@ -144,7 +145,7 @@ fn finds_all(fs: &ExtFs, dir: NodeId) {
     let entries = list(fs, dir);
     assert!(entries.len() >= 400);
     for e in entries.iter().step_by(entries.len() / 200 + 1) {
-        assert_eq!(fs.lookup(dir, &e.name).unwrap().as_ref(), Some(e));
+        assert_eq!(fs.lookup(dir, &e.name).unwrap().map(|f| f.0).as_ref(), Some(e));
     }
 }
 
@@ -224,7 +225,7 @@ fn a_listing_broken_off_reads_little() {
 
     let before = src.stats();
     let mut got = Vec::new();
-    fs.read_dir(dir, &mut |e| {
+    fs.read_dir(dir, &mut |e, _| {
         got.push(e);
         ControlFlow::Break(())
     })

@@ -18,6 +18,7 @@ use fs_inspect_core::{
 };
 use fs_inspect_core::{Role, Site};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
 use std::sync::Arc;
 
@@ -60,7 +61,7 @@ pub struct XfsFs {
     sb_crc_ok: bool,
     /// Where the log is (`Err`: why it cannot be read).
     log: std::result::Result<LogArea, LogState>,
-    /// The log's state, read once (set at open over a replay: clean).
+    /// The log's state, once read (set at open over a replay: clean).
     log_state: std::sync::OnceLock<LogState>,
     /// Opened over a replay ([`DriverContext::replayed`]): the volume as recovery leaves it.
     recovered: bool,
@@ -81,7 +82,7 @@ fn pick_superblock(src: &DynSource, primary: Superblock, integrity: &Integrity) 
         if !sb.is_v5() {
             return Ok(true);
         }
-        let sec = src.read_vec(at, usize::from(sb.sectsize).max(SB_MIN_BYTES))?;
+        let sec = src.read_vec(at, usize::from(sb.sectsize).max(SB_MIN_BYTES), NO_CONTEXT)?;
         Ok(integrity.ok(Role::Select, site.at(at), || crc_ok(&sec[..usize::from(sb.sectsize)], SB_CRC_OFF).into()))
     };
     let valid = primary.validate();
@@ -93,7 +94,7 @@ fn pick_superblock(src: &DynSource, primary: Superblock, integrity: &Integrity) 
     let diag = integrity.diagnostics();
     let at = u64::from(primary.agblocks).checked_mul(u64::from(primary.blocksize));
     if let Some(at) = at.filter(|&a| a > 0 && a.saturating_add(SB_MIN_BYTES as u64) <= src.size()) {
-        let read = src.read_vec(at, SB_MIN_BYTES);
+        let read = src.read_vec(at, SB_MIN_BYTES, NO_CONTEXT);
         let secondary = match read {
             Ok(b) => Superblock::parse(&b).ok(),
             Err(e) if e.scope() == Scope::Unit => None,
@@ -131,7 +132,7 @@ impl XfsFs {
             None => None,
         };
         let mut head = vec![0u8; SB_MIN_BYTES.max(512)];
-        src.read_exact_at(0, &mut head)?;
+        src.read_exact_at(0, &mut head, NO_CONTEXT)?;
         let primary = Superblock::parse(&head).map_err(|e| Error::format(format!("xfs: {e}")))?;
         let integrity = ctx.integrity();
         let (sb, sb_crc_ok) = pick_superblock(&src, primary, &integrity)?;
@@ -221,7 +222,7 @@ impl XfsFs {
             if other == ino {
                 return fork(ino, raw, d, attr);
             }
-            let raw = src.read_vec(self.inode_byte(other)?, self.inode_len())?;
+            let raw = src.read_vec(self.inode_byte(other)?, self.inode_len(), NO_CONTEXT)?;
             match inode::parse(&raw, g, other)? {
                 Some(d) => fork(other, &raw, &d, attr),
                 None => Err(Error::corrupt(format!("xfs XMI exchanging with inode {other}, not in use"))),
@@ -282,7 +283,7 @@ impl XfsFs {
             .sb()
             .ag_byte(agno, agbno as u64)
             .ok_or_else(|| Error::corrupt(format!("xfs: AG {agno} block {agbno} offset overflows")))?;
-        self.src.read_vec(off, self.geom.sb().blocksize as usize)
+        self.src.read_vec(off, self.geom.sb().blocksize as usize, NO_CONTEXT)
     }
 
     /// The AGF of `agno`, or `None` (after a diagnostic) when it cannot be trusted.
@@ -293,7 +294,7 @@ impl XfsFs {
             .ag_byte(agno, 0)
             .and_then(|o| o.checked_add(self.geom.sb().sectsize as u64))
             .ok_or_else(|| Error::corrupt("xfs: AGF offset overflows"))?;
-        let why = match self.src.read_vec(off, self.geom.sb().sectsize as usize) {
+        let why = match self.src.read_vec(off, self.geom.sb().sectsize as usize, NO_CONTEXT) {
             Ok(buf) => match Agf::parse(&buf, &self.geom, agno) {
                 Ok(agf) => return Ok(Some(agf)),
                 Err(e) => e.to_string(),
@@ -379,7 +380,7 @@ impl XfsFs {
             .enumerate()
             .filter_map(|(i, &b)| Some((self.geom.sb().ag_byte(agno, u64::from(b))?, bs, i)))
             .collect();
-        read_runs::<_, Error>(&*self.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut f)
+        read_runs::<_, Error>(&*self.src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut f)
     }
 }
 
@@ -597,12 +598,17 @@ impl XfsFs {
         self.log.as_ref().ok()
     }
 
-    /// Whether the log is clean (read once).
-    pub fn log_state(&self) -> &LogState {
-        self.log_state.get_or_init(|| match &self.log {
-            Ok(a) => a.inspect(),
+    /// Whether the log is clean, read once. `Err`: as `LogArea::inspect` fails, not kept (the
+    /// next call reads again).
+    pub fn log_state(&self) -> Result<&LogState> {
+        if let Some(s) = self.log_state.get() {
+            return Ok(s);
+        }
+        let state = match &self.log {
+            Ok(a) => a.inspect()?,
             Err(s) => s.clone(),
-        })
+        };
+        Ok(self.log_state.get_or_init(|| state))
     }
 }
 
@@ -615,14 +621,14 @@ impl Filesystem for XfsFs {
 
     /// The AGFs' free block counts, with the log clean and every AGF read whole.
     fn free_bytes(&self) -> Option<u64> {
-        if !matches!(self.log_state(), LogState::Clean { .. }) {
+        if !matches!(self.log_state(), Ok(LogState::Clean { .. })) {
             return None;
         }
         let sb = self.geom.sb();
         let mut free = 0u64;
         for agno in 0..sb.agcount {
             let off = sb.ag_byte(agno, 0)?.checked_add(u64::from(sb.sectsize))?;
-            let buf = self.src.read_vec(off, sb.sectsize as usize).ok()?;
+            let buf = self.src.read_vec(off, sb.sectsize as usize, NO_CONTEXT).ok()?;
             free += u64::from(Agf::parse(&buf, &self.geom, agno).ok()?.freeblks);
         }
         free.checked_mul(u64::from(sb.blocksize)).filter(|&b| b <= self.info.size)
@@ -644,8 +650,13 @@ impl Filesystem for XfsFs {
 
     /// The log replayed in memory (`XfsReplayed`), when it is dirty and readable.
     fn replay(&self) -> Option<Result<Arc<dyn fs_inspect_core::Replayed>>> {
-        if self.recovered || !matches!(self.log_state(), LogState::Dirty { .. }) {
+        if self.recovered {
             return None;
+        }
+        match self.log_state() {
+            Ok(LogState::Dirty { .. }) => {}
+            Ok(_) => return None,
+            Err(e) => return Some(Err(e)),
         }
         let area = match &self.log {
             Ok(a) => a,
@@ -663,8 +674,8 @@ impl Filesystem for XfsFs {
         crate::format::verify::verify(self, scope)
     }
 
-    fn consistency(&self) -> fs_inspect_core::Consistency {
-        match self.log_state() {
+    fn consistency(&self) -> Result<fs_inspect_core::Consistency> {
+        Ok(match self.log_state()? {
             LogState::Clean { .. } => fs_inspect_core::Consistency::Clean,
             LogState::Dirty { why, .. } => fs_inspect_core::Consistency::Inconsistent {
                 why: format!("the log holds changes to replay ({why})"),
@@ -674,7 +685,7 @@ impl Filesystem for XfsFs {
             LogState::Missing => {
                 fs_inspect_core::Consistency::Unknown("the log is on an external device that was not given".into())
             }
-        }
+        })
     }
 
     fn allocated(self: Arc<Self>) -> Result<Box<dyn RangeCursor>> {

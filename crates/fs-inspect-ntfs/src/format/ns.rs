@@ -21,12 +21,13 @@
 //!   (XPRESS, LZX) streams decode; EFS-encrypted ones are [`NodeFlags::ENCRYPTED`] and do not
 //!   open. Streams: 0 the unnamed `$DATA`, `n` the `n`th named `$DATA` in name order (WOF's
 //!   `WofCompressedData` is the file's content, not listed).
-//! - Reparse points ([`reparse`](crate::format::reparse)): symbolic links and junctions are
-//!   [`NodeKind::Symlink`] ([`read_link`]), WSL's special files their kinds, other tags but
-//!   WOF, Cloud Files and deduplication [`NodeKind::Reparse`].
+//! - Reparse points ([`reparse`]): symbolic links and junctions are [`NodeKind::Symlink`]
+//!   ([`read_link`]), WSL's special files their kinds, other tags but WOF, Cloud Files and
+//!   deduplication [`NodeKind::Reparse`].
 //! - Cloud Files placeholders ([`Stat::cloud`]): the ranges of the unnamed `$DATA` that are
-//!   sparse are [`SegmentKind::Absent`](fs_inspect_core::SegmentKind): the provider holds
-//!   them. Hydration is told by them: none sparse, all, some.
+//!   sparse are [`SegmentKind::Absent`](fs_inspect_core::SegmentKind::Absent): the provider
+//!   holds them. Hydration is told by them: none sparse, all, some. A compressed stream's sparse
+//!   ranges are also its all-zero units, so only its attributes tell (`sparse_held`).
 //! - Extended attributes are the `$EA` entries (namespace `other`); WSL's `$LX*` give the
 //!   [`Stat::unix`]. Security is the `$Secure:$SDS` descriptor of the file's security id, or
 //!   its own `$SECURITY_DESCRIPTOR`.
@@ -34,7 +35,7 @@
 //! [`names`]: NodeInfo::names
 //! [`read_link`]: NodeInfo::link
 
-use crate::format::attr::{AttrType, Frn, attr_flags};
+use crate::format::attr::{AttrType, FileName, Frn, attr_flags};
 use crate::format::content::{Wof, stream_reader};
 use crate::format::ea;
 use crate::format::entry::{FileEntry, Stream};
@@ -47,19 +48,20 @@ use crate::format::record::RecordParse;
 use crate::format::security::{SdsIndex, own_descriptor};
 use crate::format::volume::system_records;
 use fs_inspect_core::RootId;
-use fs_inspect_core::ns::kit;
-use fs_inspect_core::read::{ChunkedReader, FileReader, MemReader};
+use fs_inspect_core::ahead_infos::{InfosAhead, node_infos_ahead};
+use fs_inspect_core::ns::{OpenReaders, kit, node_info_opened};
+use fs_inspect_core::read::{FileReader, MemReader};
 use fs_inspect_core::windows::reparse::{self, Reparse, kind_of_tag};
 use fs_inspect_core::{
-    ByteRange, CloudInfo, CloudProvider, DirEntry, Error, Hydration, LinkTarget, Name, Namespace, NodeFlags, NodeId,
-    NodeInfo, NodeKind, PinState, RecallFlags, Result, RootInfo, Security, Stat, StreamId, StreamInfo, Times,
-    Timestamp, Want, WinAttrs, Xattr, XattrNs,
+    ByteRange, CloudInfo, CloudProvider, DirEntry, EntryStat, Error, Found, Hydration, InfoSink, LinkTarget, Name,
+    Namespace, NodeFlags, NodeId, NodeInfo, NodeKind, PinState, RecallFlags, Result, RootInfo, Security, Stat,
+    StreamId, StreamInfo, Times, Timestamp, Want, WinAttrs, Xattr, XattrNs,
 };
 use fs_inspect_core::{
     CloudInfoExt, DirEntryExt, NodeInfoExt, RootInfoExt, StatExt, StreamInfoExt, TimestampExt, WantExt, XattrExt,
 };
 use fs_inspect_core::{TimesExt, WinAttrsExt};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, PoisonError};
 
@@ -71,14 +73,20 @@ const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
 const FILE_ATTRIBUTE_PINNED: u32 = 0x8_0000;
 const FILE_ATTRIBUTE_UNPINNED: u32 = 0x10_0000;
 const RECALL: u32 = RecallFlags::OFFLINE.bits() | RecallFlags::ON_OPEN.bits() | RecallFlags::ON_DATA_ACCESS.bits();
+/// Whether the sparse runs of `s`, a Cloud Files placeholder's unnamed `$DATA` with
+/// `attributes`, are data its provider holds. A compressed stream's are also its all-zero
+/// units: held only while `attributes` ask for a recall (its hydration
+/// [`Unknown`](Hydration::Unknown)), zeros otherwise.
+fn sparse_held(s: &Stream, attributes: u32) -> bool {
+    s.flags & attr_flags::COMPRESSED == 0
+        || attributes & (RecallFlags::OFFLINE.bits() | RecallFlags::ON_DATA_ACCESS.bits()) != 0
+}
+
 /// NTFS's own mark of a file with extended attributes, in the bit Windows reports as
 /// `FILE_ATTRIBUTE_RECALL_ON_OPEN` (and does not report for this).
 const FILE_ATTRIBUTE_HAS_EA: u32 = 0x4_0000;
 /// WOF's stream of a compressed file's data.
 const WOF_STREAM: &str = "WofCompressedData";
-/// Most nodes whose records [`Namespace::node_infos`] reads together: 4 MiB of records, so
-/// their runs (up to `BATCH_BYTES` each) go out together at the source's queue depth.
-const INFO_BATCH: usize = 4096;
 
 impl NtfsFs {
     /// The entry of `node`, in use with a matching sequence number; a record that does not
@@ -189,9 +197,8 @@ impl NtfsFs {
             _ if e.is_dir() => Hydration::Full,
             None => Hydration::Full,
             Some(s) if s.is_resident() => Hydration::Full,
-            // A compressed stream has sparse runs by design: only the attributes tell.
             Some(s) if s.flags & attr_flags::COMPRESSED != 0 => {
-                if attributes & (RecallFlags::OFFLINE.bits() | RecallFlags::ON_DATA_ACCESS.bits()) != 0 {
+                if sparse_held(s, attributes) {
                     Hydration::Unknown
                 } else {
                     Hydration::Full
@@ -226,8 +233,9 @@ impl NtfsFs {
         Some(cloud)
     }
 
-    /// A directory entry of an index entry with a `$FILE_NAME` key.
-    fn dir_entry(e: &IndexEntry) -> Option<DirEntry> {
+    /// A directory entry of an index entry with a `$FILE_NAME` key, with the stat its copy of
+    /// the name gives.
+    fn dir_entry(e: &IndexEntry) -> Option<Found> {
         let n = e.file_name()?;
         let dir = n.attributes & NAME_OF_DIRECTORY != 0;
         let reparse = n.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
@@ -239,10 +247,53 @@ impl NtfsFs {
         } else {
             NodeKind::File
         };
-        Some(
-            DirEntry::new(Name::Utf16(n.name.0), NodeId::new(0, e.frn.to_raw()), Some(kind))
-                .with_cloud(reparse && reparse::is_cloud(n.reparse_or_ea)),
-        )
+        let node = NodeId::new(0, e.frn.to_raw());
+        let entry = DirEntry::new(Name::Utf16(n.name.0.clone()), node, Some(kind))
+            .with_cloud(reparse && reparse::is_cloud(n.reparse_or_ea));
+        // The index copies of the reserved records ($MFT, $Volume, ...) are left as format
+        // wrote them (no times, no attributes): their stat is their record's.
+        let reserved = e.frn.record != system_records::ROOT && e.frn.record < system_records::FIRST_USER;
+        Some((entry, (!reserved).then(|| EntryStat::from(&Self::index_stat(node, kind, &n)))))
+    }
+
+    /// The stat the index's copy of a `$FILE_NAME` (`n`, of a node of `kind`) gives: its
+    /// times, the main stream's size and allocation, the attributes as `stat_of` shows them,
+    /// as of the last time NTFS refreshed the copy (closing the file). Without the record:
+    /// no security id, link count, other streams or WSL mode.
+    fn index_stat(node: NodeId, kind: NodeKind, n: &FileName) -> Stat {
+        let reparse = n.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        let wof = reparse && n.reparse_or_ea == reparse::WOF;
+        let has_ea = !reparse && n.reparse_or_ea != 0;
+        let mut attributes = n.attributes & !NAME_OF_DIRECTORY;
+        if has_ea {
+            attributes &= !FILE_ATTRIBUTE_HAS_EA;
+        }
+        let mut shown = attributes;
+        if wof {
+            shown &= !(FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_REPARSE_POINT);
+        }
+        let mut st = Stat::new(node, kind, n.size);
+        st.allocated = Some(n.allocated);
+        st.times = Times::new(
+            Timestamp::from_filetime(n.created),
+            Timestamp::from_filetime(n.modified),
+            Timestamp::from_filetime(n.mft_changed),
+            Timestamp::from_filetime(n.accessed),
+        );
+        st.windows = Some(WinAttrs::new(shown, None, reparse.then_some(n.reparse_or_ea)));
+        for (attr, f) in [
+            (FILE_ATTRIBUTE_COMPRESSED, NodeFlags::COMPRESSED),
+            (FILE_ATTRIBUTE_ENCRYPTED, NodeFlags::ENCRYPTED),
+            (FILE_ATTRIBUTE_SPARSE_FILE, NodeFlags::SPARSE),
+        ] {
+            if attributes & attr != 0 && !(wof && attr == FILE_ATTRIBUTE_SPARSE_FILE) {
+                st.flags |= f;
+            }
+        }
+        if wof {
+            st.flags |= NodeFlags::COMPRESSED;
+        }
+        st
     }
 
     /// The SDS index, read once (until a trim).
@@ -365,11 +416,12 @@ impl NtfsFs {
                 .map(|(_, s)| s.clone())
                 .ok_or_else(|| Error::corrupt(format!("ntfs: WOF file {node} without its {WOF_STREAM} stream")))?;
             let size = e.unnamed_data_size();
-            return Ok(Box::new(ChunkedReader::new(Wof::open(self.clone(), wof, alg, size)?)));
+            return Ok(Box::new(Wof::open(self.clone(), wof, alg, size)?));
         }
         let Some(s) = e.unnamed_data() else { return Ok(Box::new(MemReader::new(Vec::new()))) };
-        let cloud = r.is_some_and(|r| reparse::is_cloud(r.tag));
-        stream_reader(self, s, cloud)
+        let attributes = e.std_info.as_ref().map_or(0, |si| si.attributes);
+        let held = r.is_some_and(|r| reparse::is_cloud(r.tag)) && sparse_held(s, attributes);
+        stream_reader(self, s, held)
     }
 }
 
@@ -442,6 +494,77 @@ fn stream_flags(s: &Stream) -> NodeFlags {
 
 impl fs_inspect_core::sealed::Ns for NtfsFs {}
 
+/// The read-ahead of [`Namespace::node_infos`]: each node's MFT record (its extension records
+/// read with it), by record number.
+struct Ahead<'n>(&'n Arc<NtfsFs>);
+
+impl fs_inspect_core::sealed::Ahead for Ahead<'_> {}
+
+impl InfosAhead for Ahead<'_> {
+    type Ns = NtfsFs;
+    type Root<'a>
+        = ()
+    where
+        Self: 'a;
+    type Block = u64;
+    type Batch<'a>
+        = HashMap<u64, Result<Option<FileEntry>>>
+    where
+        Self: 'a;
+
+    fn ns(&self) -> &Arc<NtfsFs> {
+        self.0
+    }
+
+    /// The record number.
+    fn order(&self, id: u64) -> u64 {
+        Frn::from_raw(id).record
+    }
+
+    /// The volume's one root.
+    fn root(&self, root: RootId) -> Result<()> {
+        if root == RootId(0) { Ok(()) } else { Err(Error::not_found(format!("ntfs root {root}"))) }
+    }
+
+    /// Each node's record; none for one past `$MFT`.
+    fn blocks(&self, _: &(), ids: &[u64], _: Want) -> Result<Vec<Vec<(u64, u64)>>> {
+        let vol = self.0.volume();
+        let size = u64::from(vol.record_size());
+        Ok(ids
+            .iter()
+            .map(|&id| {
+                let record = Frn::from_raw(id).record;
+                if record < vol.record_count() { vec![(record, size)] } else { Vec::new() }
+            })
+            .collect())
+    }
+
+    fn read(&self, _: &(), blocks: &[u64]) -> Result<HashMap<u64, Result<Option<FileEntry>>>> {
+        Ok(blocks.iter().copied().zip(self.0.volume().entries(blocks)?).collect())
+    }
+
+    fn info(
+        &self,
+        _: &(),
+        batch: &HashMap<u64, Result<Option<FileEntry>>>,
+        node: NodeId,
+        want: Want,
+    ) -> Result<NodeInfo> {
+        let fs = self.0;
+        let frn = Frn::from_raw(node.id);
+        match batch.get(&frn.record) {
+            Some(Ok(Some(e))) if e.frn.seq == frn.seq => {
+                let r = fs.reparse(e)?;
+                let mut info = fs.info_of(node, e, r.as_ref(), want)?;
+                info.open_readers(want, |s| fs.open_entry(node, e, r.as_ref(), s));
+                Ok(info)
+            }
+            // Missing, damaged, or a source failure: as `node_info` tells it.
+            _ => node_info_opened(fs, node, want),
+        }
+    }
+}
+
 impl Namespace for NtfsFs {
     fn roots(&self) -> Result<Vec<RootInfo>> {
         let root =
@@ -455,60 +578,13 @@ impl Namespace for NtfsFs {
         self.info_of(node, &e, r.as_ref(), want)
     }
 
-    fn node_infos(
-        self: Arc<Self>,
-        nodes: &[NodeId],
-        want: Want,
-        f: &mut dyn FnMut(usize, Result<NodeInfo>) -> ControlFlow<()>,
-    ) -> Result<()> {
-        for (at, chunk) in nodes.chunks(INFO_BATCH).enumerate() {
-            // The records of nodes that name one; the others are told apart by `node_info`.
-            let records: Vec<u64> = chunk
-                .iter()
-                .map(|n| Frn::from_raw(n.id))
-                .filter(|frn| frn.record < self.volume().record_count())
-                .map(|frn| frn.record)
-                .collect();
-            let mut entries = self.volume().entries(&records)?.into_iter();
-            for (i, &node) in chunk.iter().enumerate() {
-                let frn = Frn::from_raw(node.id);
-                let entry = if frn.record < self.volume().record_count() { entries.next() } else { None };
-                let info = match entry {
-                    Some(Ok(Some(e))) if node.root == RootId(0) && e.frn.seq == frn.seq => {
-                        self.reparse(&e).and_then(|r| {
-                            let mut info = self.info_of(node, &e, r.as_ref(), want)?;
-                            if want.contains(Want::OPEN) {
-                                info.readers = info
-                                    .streams_to_open()
-                                    .into_iter()
-                                    .map(|s| (s, self.open_entry(node, &e, r.as_ref(), s)))
-                                    .collect();
-                            }
-                            Ok(info)
-                        })
-                    }
-                    // Missing, damaged, or a source failure: as `node_info` tells it.
-                    _ => self.node_info(node, want).map(|mut info| {
-                        if want.contains(Want::OPEN) {
-                            info.readers =
-                                info.streams_to_open().into_iter().map(|s| (s, self.clone().open(node, s))).collect();
-                        }
-                        info
-                    }),
-                };
-                let info = match info {
-                    Err(e) if e.is_cancelled() => return Err(e),
-                    info => info,
-                };
-                if f(at * INFO_BATCH + i, info).is_break() {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
+    /// In MFT record order, a batch's records read together ([`InfosAhead`]), readers built
+    /// from the entries read.
+    fn node_infos(self: Arc<Self>, nodes: &[NodeId], want: Want, sink: &mut InfoSink<'_>) -> Result<()> {
+        node_infos_ahead(&Ahead(&self), nodes, want, sink)
     }
 
-    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()> {
         let d = self.dir(dir)?.ok_or_else(|| Error::invalid_argument(format!("ntfs node {dir} is not a directory")))?;
         // Names listed: a damaged index that holds a name twice lists it once. It grows with
         // the directory (one name per entry), the one state of a listing that does.
@@ -517,7 +593,7 @@ impl Namespace for NtfsFs {
             if e.file_name().is_none_or(|n| n.namespace == NameSpace::Dos) {
                 return ControlFlow::Continue(());
             }
-            let Some(entry) = Self::dir_entry(&e) else { return ControlFlow::Continue(()) };
+            let Some((entry, copy)) = Self::dir_entry(&e) else { return ControlFlow::Continue(()) };
             // The root directory indexes its own name, `.`.
             if entry.node == dir {
                 return ControlFlow::Continue(());
@@ -526,11 +602,11 @@ impl Namespace for NtfsFs {
             if !seen.insert(units.clone()) {
                 return ControlFlow::Continue(());
             }
-            f(entry)
+            f(entry, copy)
         })
     }
 
-    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
         let Some(d) = self.dir(dir)? else { return Ok(None) };
         let Some(units) = kit::name_utf16(name) else { return Ok(None) };
         let Some(hit) = self.volume().lookup(&d, &units)? else { return Ok(None) };
@@ -585,6 +661,7 @@ mod tests {
     use crate::synth::{EXTEND, Placement, ROOT, SyntheticVolume, VolumeSpec};
     use fs_inspect_core::read::SegmentKind;
     use fs_inspect_core::{DriverContext, ErrorKind, VolumePath, ns};
+    use fs_inspect_io::NO_CONTEXT;
 
     fn names(fs: &NtfsFs, dir: NodeId) -> Vec<String> {
         ns::list(fs, dir).unwrap().iter().map(|e| e.name.to_string_lossy()).collect()
@@ -598,7 +675,7 @@ mod tests {
     fn read_all(fs: &Arc<NtfsFs>, node: NodeId) -> Vec<u8> {
         let r = fs.clone().open(node, StreamId::MAIN).unwrap();
         let mut out = vec![0u8; r.len() as usize];
-        r.read_exact_at(0, &mut out).unwrap();
+        r.read_exact_at(0, &mut out, NO_CONTEXT).unwrap();
         out
     }
 
@@ -608,25 +685,55 @@ mod tests {
     fn batch_infos(fs: &Arc<NtfsFs>, nodes: &[NodeId], want: Want) -> Vec<(String, Vec<(StreamId, Result<Vec<u8>>)>)> {
         let mut got: Vec<Option<_>> = nodes.iter().map(|_| None).collect();
         fs.clone()
-            .node_infos(nodes, want | Want::OPEN, &mut |i, info| {
-                let mut info = info.unwrap();
-                let readers = std::mem::take(&mut info.readers)
-                    .into_iter()
-                    .map(|(s, r)| {
-                        (
-                            s,
-                            r.and_then(|r| {
-                                let mut b = vec![0u8; r.len() as usize];
-                                r.read_exact_at(0, &mut b).map(|()| b)
-                            }),
-                        )
-                    })
-                    .collect();
-                assert!(got[i].replace((format!("{info:?}"), readers)).is_none(), "node {i} twice");
-                ControlFlow::Continue(())
-            })
+            .node_infos(
+                nodes,
+                want | Want::OPEN,
+                &mut InfoSink::new(&mut |i, info| {
+                    let mut info = info.unwrap();
+                    let readers = std::mem::take(&mut info.readers)
+                        .into_iter()
+                        .map(|(s, r)| {
+                            (
+                                s,
+                                r.and_then(|r| {
+                                    let mut b = vec![0u8; r.len() as usize];
+                                    r.read_exact_at(0, &mut b, NO_CONTEXT).map(|()| b)
+                                }),
+                            )
+                        })
+                        .collect();
+                    assert!(got[i].replace((format!("{info:?}"), readers)).is_none(), "node {i} twice");
+                    ControlFlow::Continue(())
+                }),
+            )
             .unwrap();
         got.into_iter().map(Option::unwrap).collect()
+    }
+
+    /// A cancel while the records are read ends the call.
+    #[test]
+    fn a_cancel_ends_node_infos() {
+        use fs_inspect_io::cancel::{CancelSource, CancelToken};
+        let mut v = SyntheticVolume::format(VolumeSpec { clusters: 4096, ..Default::default() });
+        let d = v.create_dir(ROOT, "many");
+        for i in 0..50u64 {
+            v.create_file(d, &format!("f{i}"), 10, i, Placement::FirstFit);
+        }
+        let token = CancelToken::new();
+        let src = Arc::new(CancelSource::new(Arc::new(v.source()), token.clone()));
+        let fs = Arc::new(NtfsFs::open(src, &DriverContext::default()).unwrap());
+        let dir = at(&fs, "/many").unwrap().node;
+        let nodes: Vec<NodeId> = ns::list(&*fs, dir).unwrap().iter().map(|e| e.node).collect();
+        token.cancel();
+        let got = fs.node_infos(
+            &nodes,
+            Want::ALL | Want::OPEN,
+            &mut InfoSink::new(&mut |_, info| {
+                assert!(!info.is_err_and(|e| e.is_cancelled()), "a cancel handed as a node's error");
+                ControlFlow::Continue(())
+            }),
+        );
+        assert!(got.unwrap_err().is_cancelled());
     }
 
     /// `node_infos` gives what `node_info` and `open` give node by node (records with extension
@@ -664,17 +771,21 @@ mod tests {
             for (s, r) in readers {
                 let want = fs.clone().open(*n, s).and_then(|r| {
                     let mut b = vec![0u8; r.len() as usize];
-                    r.read_exact_at(0, &mut b).map(|()| b)
+                    r.read_exact_at(0, &mut b, NO_CONTEXT).map(|()| b)
                 });
                 assert_eq!(format!("{r:?}"), format!("{want:?}"));
             }
         }
         let mut errs = Vec::new();
         fs.clone()
-            .node_infos(&odd, Want::ALL, &mut |i, r| {
-                errs.push((i, r.unwrap_err().kind()));
-                ControlFlow::Continue(())
-            })
+            .node_infos(
+                &odd,
+                Want::ALL,
+                &mut InfoSink::new(&mut |i, r| {
+                    errs.push((i, r.unwrap_err().kind()));
+                    ControlFlow::Continue(())
+                }),
+            )
             .unwrap();
         assert_eq!(errs, [(0, ErrorKind::NotFound), (1, ErrorKind::NotFound)]);
 
@@ -690,10 +801,14 @@ mod tests {
         let one = src.stats().since(&before).reads;
         let before = src.stats();
         fs.clone()
-            .node_infos(&nodes, want | Want::OPEN, &mut |_, info| {
-                info.unwrap();
-                ControlFlow::Continue(())
-            })
+            .node_infos(
+                &nodes,
+                want | Want::OPEN,
+                &mut InfoSink::new(&mut |_, info| {
+                    info.unwrap();
+                    ControlFlow::Continue(())
+                }),
+            )
             .unwrap();
         let many = src.stats().since(&before).reads;
         assert!(one >= nodes.len() as u64 && many * 4 <= one, "{many} reads together, {one} node by node");
@@ -755,14 +870,14 @@ mod tests {
         let mut want = bytes(3, 64 << 10);
         want[16 << 10..48 << 10].fill(0);
         assert_eq!(read_all(&fs, fsparse), want);
-        let segs = fs.clone().open(fsparse, StreamId::MAIN).unwrap().segments().unwrap();
+        let segs = fs.clone().open(fsparse, StreamId::MAIN).unwrap().segments(NO_CONTEXT).unwrap();
         assert!(segs.iter().any(|s| s.kind == SegmentKind::Hole), "{segs:?}");
 
         let fgrown = at(&fs, "/grown.bin").unwrap().node;
         let mut want = bytes(4, 10_000);
         want.resize(40_000, 0);
         assert_eq!(read_all(&fs, fgrown), want);
-        let segs = fs.clone().open(fgrown, StreamId::MAIN).unwrap().segments().unwrap();
+        let segs = fs.clone().open(fgrown, StreamId::MAIN).unwrap().segments(NO_CONTEXT).unwrap();
         assert!(matches!(segs.last().unwrap().kind, SegmentKind::Zero { physical: Some(_) }), "{segs:?}");
 
         // Metafiles and the `$Extend` tree (its directories too): statable, never excluded;
@@ -860,13 +975,13 @@ mod tests {
         let all = ns::list(&*fs, dir).unwrap();
         let full = src.stats().since(&before).reads;
         let before = src.stats();
-        fs.read_dir(dir, &mut |_| ControlFlow::Break(())).unwrap();
+        fs.read_dir(dir, &mut |_, _| ControlFlow::Break(())).unwrap();
         let first = src.stats().since(&before).reads;
         assert_eq!(all.len(), 3002);
         assert_eq!(ns::list(&*fs, dir).unwrap(), all);
         let before = src.stats();
         for e in &all {
-            assert_eq!(fs.lookup(dir, &e.name).unwrap().as_ref(), Some(e));
+            assert_eq!(fs.lookup(dir, &e.name).unwrap().map(|f| f.0).as_ref(), Some(e));
         }
         let per = src.stats().since(&before).reads as f64 / all.len() as f64;
         eprintln!("{} entries: {full} reads to list, {first} to the first, {per:.2} per lookup", all.len());
@@ -875,7 +990,7 @@ mod tests {
         assert!(per <= 4.0 && first <= full && full <= 4, "{per} {first} {full}");
 
         // The entry left behind by a record freed and reused: in the index, not found.
-        let gone_seq = Frn::from_raw(fs.lookup(dir, &Name::new("gone.txt")).unwrap().unwrap().node.id).seq;
+        let gone_seq = Frn::from_raw(fs.lookup(dir, &Name::new("gone.txt")).unwrap().unwrap().0.node.id).seq;
         let mut img = v.image.clone();
         let rs = u64::from(v.spec.record_size);
         let at_rec = crate::format::volume::map_stream_bytes(&v.mft_runs, v.spec.cluster_size, gone * rs, rs).unwrap()
@@ -884,6 +999,6 @@ mod tests {
         img[at_rec + 0x10..at_rec + 0x12].copy_from_slice(&gone_seq.wrapping_add(1).to_le_bytes());
         let reused = NtfsFs::open(Arc::new(fs_inspect_io::MemSource::new(img)), &DriverContext::default()).unwrap();
         assert!(reused.lookup(dir, &Name::new("gone.txt")).unwrap().is_none());
-        assert!(reused.lookup(dir, &Name::new("SUB")).unwrap().is_some_and(|e| e.kind == Some(NodeKind::Dir)));
+        assert!(reused.lookup(dir, &Name::new("SUB")).unwrap().is_some_and(|(e, _)| e.kind == Some(NodeKind::Dir)));
     }
 }

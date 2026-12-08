@@ -7,14 +7,18 @@ use crate::fs::FsHandle;
 use fs_inspect_core::files::FileExtent;
 use fs_inspect_core::ns::kit::main_stream;
 use fs_inspect_core::ns::{
-    DirEntry, Namespace, NodeId, NodeInfo, NodeKind, RootInfo, Stat, StreamId, Want, Xattr, XattrNs,
+    DirEntry, EntryStat, Found, InfoSink, Namespace, NodeId, NodeInfo, NodeKind, RootInfo, Stat, StreamId, Want, Xattr,
+    XattrNs, node_info_opened,
 };
-use fs_inspect_core::read::{ExtentReader, FileReader, MemReader, Segment, SegmentKind};
+use fs_inspect_core::read::{
+    ExtentReader, Fetch, FileReader, Layout, MemReader, Piece, PieceReader, Plain, SegmentKind, Store, Stored, Unit,
+};
 use fs_inspect_core::{DirEntryExt, NodeInfoExt, RootInfoExt, StatExt, WantExt, XattrExt};
 use fs_inspect_core::{Error, Name, Result};
+use fs_inspect_io::ReadContext;
 use fs_inspect_io::{DynSource, MemSource};
 use std::collections::BTreeMap;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 /// One node of a [`MemNs`].
@@ -41,6 +45,10 @@ pub struct MemNode {
     pub bad_listing: bool,
     /// Listing it waits until the call is cancelled (a read that does not answer).
     pub hangs: bool,
+    /// Its directory keeps a copy of its stat, with this size (one that lags shows apart).
+    pub dir_size: Option<u64>,
+    /// Its directory records it as a cloud file.
+    pub cloud: bool,
 }
 
 /// Calls counted as they run: all told, at once now, and at once at most.
@@ -146,6 +154,10 @@ pub struct MemNs {
     pub listed: Arc<std::sync::atomic::AtomicUsize>,
     /// Its batches of infos ([`Namespace::node_infos`]): how many ran, at once at most.
     pub batches: Arc<Gauge>,
+    /// The nodes its batches of infos read, in order.
+    pub infos_read: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// Readers it opened ([`Namespace::open`]), all told.
+    pub opens: Arc<std::sync::atomic::AtomicUsize>,
     /// Where its batches of infos meet before reading.
     pub batch_meet: Option<Arc<Meet>>,
     /// What its batches of infos pass before reading.
@@ -233,7 +245,12 @@ impl fs_inspect_core::sealed::Ns for MemNs {}
 
 impl MemNs {
     /// Directory `dir`'s entries from the `from`th on, as a listing reading its source would.
-    fn list_from(&self, dir: NodeId, from: usize, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn list_from(
+        &self,
+        dir: NodeId,
+        from: usize,
+        f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>,
+    ) -> Result<()> {
         fs_inspect_io::cancel::check_call()?;
         let d = self.get(dir)?;
         if d.hangs {
@@ -251,13 +268,26 @@ impl MemNs {
             if d.bad_listing && i == 1 {
                 return Err(Error::corrupt(format!("listing node {dir}")));
             }
-            let kind = self.nodes.get(id).and_then(|n| n.kind);
             self.listed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if f(DirEntry::new(Name::new(name), NodeId::new(0, *id), kind)).is_break() {
+            let (e, copy) = self.found(name, *id);
+            if f(e, copy).is_break() {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// The entry `name` of node `id`, with the copy of its stat its directory keeps
+    /// ([`MemNode::dir_size`]).
+    fn found(&self, name: &str, id: u64) -> Found {
+        let n = self.nodes.get(&id);
+        let kind = n.and_then(|n| n.kind);
+        let node = NodeId::new(0, id);
+        let e = DirEntry::new(Name::new(name), node, kind).with_cloud(n.is_some_and(|n| n.cloud));
+        let copy = n
+            .and_then(|n| n.dir_size)
+            .map(|size| EntryStat::from(&Stat::new(node, kind.unwrap_or(NodeKind::File), size)));
+        (e, copy)
     }
 }
 
@@ -296,12 +326,7 @@ impl Namespace for MemNs {
         Ok(info)
     }
 
-    fn node_infos(
-        self: Arc<Self>,
-        nodes: &[NodeId],
-        want: Want,
-        f: &mut dyn FnMut(usize, Result<NodeInfo>) -> ControlFlow<()>,
-    ) -> Result<()> {
+    fn node_infos(self: Arc<Self>, nodes: &[NodeId], want: Want, sink: &mut InfoSink<'_>) -> Result<()> {
         let gauge = self.batches.clone();
         gauge.run(|| {
             fs_inspect_io::cancel::check_call()?;
@@ -312,14 +337,8 @@ impl Namespace for MemNs {
                 gate.pass();
             }
             for (i, &node) in nodes.iter().enumerate() {
-                let info = self.node_info(node, want).map(|mut info| {
-                    if want.contains(Want::OPEN) {
-                        info.readers =
-                            info.streams_to_open().into_iter().map(|s| (s, self.clone().open(node, s))).collect();
-                    }
-                    info
-                });
-                if f(i, info).is_break() {
+                self.infos_read.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(node.id);
+                if sink.give(i, node_info_opened(&self, node, want))?.is_break() {
                     break;
                 }
             }
@@ -327,7 +346,7 @@ impl Namespace for MemNs {
         })
     }
 
-    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()> {
         self.list_from(dir, 0, f)
     }
 
@@ -335,7 +354,12 @@ impl Namespace for MemNs {
         self.resumes
     }
 
-    fn read_dir_after(&self, dir: NodeId, after: &Name, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir_after(
+        &self,
+        dir: NodeId,
+        after: &Name,
+        f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>,
+    ) -> Result<()> {
         if !self.resumes {
             return Err(Error::unsupported("not from an entry"));
         }
@@ -348,12 +372,9 @@ impl Namespace for MemNs {
         self.in_order
     }
 
-    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
         let d = self.get(dir)?;
-        Ok(d.entries
-            .iter()
-            .find(|e| name.eq_str(&e.0))
-            .map(|(n, id)| DirEntry::new(Name::new(n), NodeId::new(0, *id), self.nodes.get(id).and_then(|n| n.kind))))
+        Ok(d.entries.iter().find(|e| name.eq_str(&e.0)).map(|(n, id)| self.found(n, *id)))
     }
 
     fn read_xattr(&self, node: NodeId, name: &Name) -> Result<Option<Vec<u8>>> {
@@ -361,17 +382,18 @@ impl Namespace for MemNs {
     }
 
     fn open(self: Arc<Self>, node: NodeId, stream: StreamId) -> Result<Box<dyn FileReader>> {
+        self.opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let n = self.get(node)?;
         if stream != StreamId::MAIN {
             return Err(Error::not_found(format!("stream {} of {node}", stream.get())));
         }
         let len = n.data.len() as u64;
         Ok(match (n.fail_at, n.at, &self.source) {
-            (Some(at), ..) => Box::new(Failing { data: n.data.clone(), fail_at: at }),
+            (Some(at), ..) => Box::new(Failing::new(n.data.clone(), at)),
             (None, Some(at), Some(src)) => {
                 Box::new(ExtentReader::new(src.clone(), len, &[FileExtent::mapped(0, at, len)], 0)?)
             }
-            _ if n.encoded => Box::new(Encoded(MemReader::new(n.data.clone()))),
+            _ if n.encoded => encoded(n.data.clone()),
             _ => Box::new(MemReader::new(n.data.clone())),
         })
     }
@@ -381,31 +403,42 @@ impl Namespace for MemNs {
     }
 }
 
-/// Data in memory, said to be stored encoded.
-#[derive(Debug)]
-struct Encoded(MemReader);
+/// What gives `bytes` for every key, or fails (`None`): data said to be stored encoded,
+/// a damaged block.
+struct Given(Option<Arc<Vec<u8>>>);
 
-impl fs_inspect_core::sealed::Reader for Encoded {}
-
-impl FileReader for Encoded {
-    fn len(&self) -> u64 {
-        self.0.len()
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        self.0.read_at(offset, buf)
-    }
-
-    fn segments(&self) -> Result<Vec<Segment>> {
-        Ok(vec![Segment { logical: 0, length: self.len(), kind: SegmentKind::Encoded { physical: Vec::new() } }])
+impl Fetch for Given {
+    fn fetch(
+        &self,
+        keys: &[u64],
+        _: &ReadContext,
+        f: &mut dyn FnMut(usize, Result<Arc<Vec<u8>>>) -> Result<()>,
+    ) -> Result<()> {
+        for i in 0..keys.len() {
+            f(i, self.0.clone().ok_or_else(|| Error::corrupt("a damaged block")))?;
+        }
+        Ok(())
     }
 }
 
-/// `data`, its reads failing from byte `fail_at` on.
+/// A unit of `len` bytes that `by` gives, reported as `shown`.
+fn given(len: u64, by: Given, shown: SegmentKind) -> Store {
+    let stored = Stored::Fetched { by: Arc::new(by), key: 0, shown };
+    Store::Unit { unit: Arc::new(Unit { key: 0, len: len as usize, stored, codec: Arc::new(Plain) }), at: 0 }
+}
+
+/// `data`, its reads failing from byte `fail_at` on (as a damaged compressed file's do);
+/// reported inline.
 #[derive(Debug)]
 pub struct Failing {
-    pub data: Vec<u8>,
-    pub fail_at: u64,
+    data: Arc<[u8]>,
+    fail_at: u64,
+}
+
+impl Failing {
+    pub fn new(data: Vec<u8>, fail_at: u64) -> Failing {
+        Failing { data: data.into(), fail_at }
+    }
 }
 
 impl fs_inspect_core::sealed::Reader for Failing {}
@@ -415,16 +448,24 @@ impl FileReader for Failing {
         self.data.len() as u64
     }
 
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        if offset + buf.len() as u64 > self.fail_at {
-            return Err(Error::corrupt("a damaged block"));
+    fn layout(&self, _: Range<u64>, _: &ReadContext) -> Result<Layout> {
+        let (len, good) = (self.len(), self.fail_at.min(self.len()));
+        let mut pieces =
+            vec![Piece { logical: 0, length: good, store: Store::Held { bytes: self.data.clone(), at: 0 } }];
+        if len > good {
+            pieces.push(Piece {
+                logical: good,
+                length: len - good,
+                store: given(len - good, Given(None), SegmentKind::Inline),
+            });
         }
-        let n = buf.len().min(self.data.len().saturating_sub(offset as usize));
-        buf[..n].copy_from_slice(&self.data[offset as usize..offset as usize + n]);
-        Ok(n)
+        Ok(Layout { source: None, pieces })
     }
+}
 
-    fn segments(&self) -> Result<Vec<Segment>> {
-        Ok(vec![Segment { logical: 0, length: self.len(), kind: SegmentKind::Inline }])
-    }
+/// Data in memory, said to be stored encoded.
+fn encoded(data: Vec<u8>) -> Box<dyn FileReader> {
+    let len = data.len() as u64;
+    let store = given(len, Given(Some(Arc::new(data))), SegmentKind::Encoded { physical: Vec::new() });
+    Box::new(PieceReader::new(None, len, vec![Piece { logical: 0, length: len, store }]))
 }

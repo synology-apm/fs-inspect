@@ -7,6 +7,7 @@ use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::{slice, u16_at, u32_at};
 use fs_inspect_core::checksum::crc32c_raw;
 use fs_inspect_core::{Error, ExtentBuilder, ExtentOrder, Piece, Result, Role, Site};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
 
 pub const S_IFMT: u16 = 0xF000;
@@ -312,7 +313,7 @@ impl Mapper<'_> {
                 items.push((self.vol.block_offset(blk)?, bs, i));
             }
             let mut data: Vec<Option<Vec<u8>>> = vec![None; group.len()];
-            read_runs::<_, Error>(&*self.vol.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
+            read_runs::<_, Error>(&*self.vol.src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
                 data[i] = b.map(<[u8]>::to_vec);
                 Ok(())
             })?;

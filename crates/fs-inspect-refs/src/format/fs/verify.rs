@@ -14,6 +14,7 @@ use fs_inspect_core::FindingExt;
 use fs_inspect_core::Scope;
 use fs_inspect_core::StructureKind;
 use fs_inspect_core::{Error, Finding, FindingKind, Integrity, Outcome, Result, Role, Site, VerifyScope};
+use fs_inspect_io::NO_CONTEXT;
 use std::cell::Cell;
 
 /// The checks; damage is a finding, anything else stops them.
@@ -45,7 +46,7 @@ fn boot_copy(fs: &RefsFs) -> Result<()> {
     let at = fs.info.size - bps;
     let site = Site::new(StructureKind::RefsBootSector).at(at);
     let mark = integrity.damage_mark();
-    let copy = fs.reader.source().read_vec(at, bps as usize).and_then(|b| BootSector::parse(&b));
+    let copy = fs.reader.source().read_vec(at, bps as usize, NO_CONTEXT).and_then(|b| BootSector::parse(&b));
     match copy {
         Ok(b) => {
             integrity.check(Role::Select, site, || b.checksum_ok.into());

@@ -21,6 +21,7 @@ use fs_inspect_core::{
 };
 #[cfg(test)]
 use fs_inspect_core::{DirEntryExt, NodeInfoExt, RootInfoExt, StatExt};
+use fs_inspect_io::NO_CONTEXT;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -172,7 +173,7 @@ fn find(ns: &Arc<dyn Namespace>, roots: &[RootInfo], p: &VolumePath, head_len: u
         } else {
             let r = ns.clone().open(st.node, StreamId::MAIN)?;
             let mut head = vec![0u8; r.len().min(head_len as u64) as usize];
-            r.read_exact_at(0, &mut head)?;
+            r.read_exact_at(0, &mut head, NO_CONTEXT)?;
             head
         };
         let ranges = ns.exclusion_ranges(st.node)?;
@@ -256,15 +257,16 @@ fn exclude_file(
             None
         }
         Verdict::ExcludeFrom(keep) => {
-            let extents = match f.single.map(|n| ns.clone().open(n, StreamId::MAIN).and_then(|r| r.segments())) {
-                Some(Ok(s)) => extents_of(&s),
-                None => Vec::new(),
-                Some(Err(e)) if e.is_cancelled() => return Err(e),
-                Some(Err(e)) => {
-                    cannot(e);
-                    return Ok(None);
-                }
-            };
+            let extents =
+                match f.single.map(|n| ns.clone().open(n, StreamId::MAIN).and_then(|r| r.segments(NO_CONTEXT))) {
+                    Some(Ok(s)) => extents_of(&s),
+                    None => Vec::new(),
+                    Some(Err(e)) if e.is_cancelled() => return Err(e),
+                    Some(Err(e)) => {
+                        cannot(e);
+                        return Ok(None);
+                    }
+                };
             if !extents.iter().any(|e| e.physical.is_some()) {
                 diag.info(
                     DiagCode::ExclusionSkipped,
@@ -321,7 +323,7 @@ fn expand(
             {
                 continue;
             }
-            ns.read_dir(d.node, &mut |e| {
+            ns.read_dir(d.node, &mut |e, _| {
                 let n = e.name.to_string_lossy();
                 if n.is_empty() || e.name.is_dot() || n.contains(['/', '\\']) || !glob_match(c, &n, fold) {
                     return ControlFlow::Continue(());
@@ -358,7 +360,8 @@ fn past_head(ranges: &[ByteRange], extents: &[FileExtent], keep: u64) -> Vec<Byt
 mod tests {
     use super::*;
     use fs_inspect_core::read::FileReader;
-    use fs_inspect_core::{DirEntry, Name, NodeId, Stat};
+    use fs_inspect_core::{DirEntry, EntryStat, Found, Name, NodeId, Stat};
+    use fs_inspect_io::ReadContext;
 
     /// A swap file in three pieces, its header page at the start of the second: only that page
     /// stays.
@@ -413,19 +416,23 @@ mod tests {
             let dir = DIRS.iter().any(|d| d.1 == node.id) || node.id == 5;
             Ok(fs_inspect_core::NodeInfo::new(Stat::new(node, if dir { NodeKind::Dir } else { NodeKind::File }, 0)))
         }
-        fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+        fn read_dir(
+            &self,
+            dir: NodeId,
+            f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>,
+        ) -> Result<()> {
             for (n, id, k) in Tree::entries(dir.id) {
-                if f(DirEntry::new(Name::new(&n), NodeId::new(0, id), Some(k))).is_break() {
+                if f(DirEntry::new(Name::new(&n), NodeId::new(0, id), Some(k)), None).is_break() {
                     break;
                 }
             }
             Ok(())
         }
-        fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+        fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
             Ok(Tree::entries(dir.id)
                 .into_iter()
                 .find(|e| name.eq_str(&e.0))
-                .map(|(n, id, k)| DirEntry::new(Name::new(&n), NodeId::new(0, id), Some(k))))
+                .map(|(n, id, k)| (DirEntry::new(Name::new(&n), NodeId::new(0, id), Some(k)), None)))
         }
         fn open(self: Arc<Self>, node: NodeId, _: StreamId) -> Result<Box<dyn FileReader>> {
             Err(Error::unsupported(format!("reading {node}")))
@@ -500,20 +507,24 @@ mod tests {
         fn node_info(&self, node: NodeId, want: fs_inspect_core::Want) -> Result<fs_inspect_core::NodeInfo> {
             Tree.node_info(node, want)
         }
-        fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+        fn read_dir(
+            &self,
+            dir: NodeId,
+            f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>,
+        ) -> Result<()> {
             match self.fail {
                 Some(kind) if dir.id == 2 => Err(Error::new(kind, "listing /a")),
                 _ => Tree.read_dir(dir, f),
             }
         }
-        fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+        fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
             // `/many` by its names' numbers: a lookup per match stays cheap.
             if dir.id == 4 {
                 let n = name.to_string_lossy();
                 let i = n.strip_suffix(".sig").and_then(|i| i.parse::<u64>().ok()).filter(|&i| i < 5000);
-                return Ok(
-                    i.map(|i| DirEntry::new(Name::new(&n), NodeId::new(dir.root.0, 1000 + i), Some(NodeKind::File)))
-                );
+                return Ok(i.map(|i| {
+                    (DirEntry::new(Name::new(&n), NodeId::new(dir.root.0, 1000 + i), Some(NodeKind::File)), None)
+                }));
             }
             Tree.lookup(dir, name)
         }
@@ -600,14 +611,28 @@ mod tests {
         fn len(&self) -> u64 {
             self.data.len() as u64
         }
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-            let o = (offset as usize).min(self.data.len());
-            let n = buf.len().min(self.data.len() - o);
-            buf[..n].copy_from_slice(&self.data[o..o + n]);
-            Ok(n)
-        }
-        fn segments(&self) -> Result<Vec<fs_inspect_core::read::Segment>> {
-            self.segments.clone().ok_or_else(|| Error::corrupt("the mapping of /f"))
+        /// Its mapping, the data where it maps it (on a volume of its own); an error when it
+        /// has none.
+        fn layout(&self, _: std::ops::Range<u64>, _: &ReadContext) -> Result<fs_inspect_core::read::Layout> {
+            use fs_inspect_core::read::{Layout, Piece, SegmentKind, Store};
+            let segments = self.segments.as_ref().ok_or_else(|| Error::corrupt("the mapping of /f"))?;
+            let mut volume = Vec::new();
+            let pieces = (segments.iter())
+                .map(|s| {
+                    let store = match s.kind {
+                        SegmentKind::Data { physical } => {
+                            let at = physical as usize;
+                            volume.resize(volume.len().max(at + self.data.len()), 0);
+                            volume[at..at + self.data.len()].copy_from_slice(&self.data);
+                            Store::Data { physical }
+                        }
+                        _ => Store::Held { bytes: self.data.clone().into(), at: 0 },
+                    };
+                    Piece { logical: s.logical, length: s.length, store }
+                })
+                .collect();
+            let source: fs_inspect_io::DynSource = Arc::new(fs_inspect_io::MemSource::new(volume));
+            Ok(Layout { source: Some(source), pieces })
         }
     }
 
@@ -622,15 +647,19 @@ mod tests {
             let len = self.data.get(node.root.0 as usize).map_or(0, |d| d.len() as u64);
             Ok(fs_inspect_core::NodeInfo::new(Stat::new(node, kind, len)))
         }
-        fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+        fn read_dir(
+            &self,
+            dir: NodeId,
+            f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>,
+        ) -> Result<()> {
             if dir.id == 1 {
-                let _ = f(DirEntry::new(Name::new("f"), NodeId::new(dir.root.0, 7), Some(NodeKind::File)));
+                let _ = f(DirEntry::new(Name::new("f"), NodeId::new(dir.root.0, 7), Some(NodeKind::File)), None);
             }
             Ok(())
         }
-        fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+        fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
             Ok((dir.id == 1 && name.eq_str("f"))
-                .then(|| DirEntry::new(Name::new("f"), NodeId::new(dir.root.0, 7), Some(NodeKind::File))))
+                .then(|| (DirEntry::new(Name::new("f"), NodeId::new(dir.root.0, 7), Some(NodeKind::File)), None)))
         }
         fn open(self: Arc<Self>, node: NodeId, _: StreamId) -> Result<Box<dyn FileReader>> {
             Ok(Box::new(HeadReader { data: self.data[node.root.0 as usize].clone(), segments: self.segments.clone() }))

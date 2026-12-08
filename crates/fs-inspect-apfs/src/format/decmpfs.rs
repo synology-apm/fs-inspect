@@ -32,8 +32,10 @@
 
 use fs_inspect_codec::{lz4, lzbitmap, lzfse, lzvn, zlib};
 use fs_inspect_core::bytes::{slice, u32_at, u64_at};
-use fs_inspect_core::read::{Chunks, FileReader, Segment, SegmentKind};
-use fs_inspect_core::{Error, Result};
+use fs_inspect_core::read::{Fetch, FileReader, Piece, PieceReader, SegmentKind, Store, Stored, Unit};
+use fs_inspect_core::{ByteRange, Error, Result};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
+use std::sync::Arc;
 
 /// The extended attribute holding the header.
 pub const XATTR: &[u8] = b"com.apple.decmpfs";
@@ -176,94 +178,146 @@ fn decode(codec: Codec, src: &[u8], out: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// A compressed file whose chunks are in its resource fork.
-pub struct Fork {
-    fork: Box<dyn FileReader>,
-    codec: Codec,
-    size: u64,
-    /// Where each chunk is in the fork: (offset, length).
+impl fs_inspect_core::read::Codec for Codec {
+    fn decode(&self, _: u64, stored: &[u8], out: &mut [u8]) -> Result<()> {
+        decode(*self, stored, out)
+    }
+}
+
+/// The compressed file of `size` bytes whose chunks of `codec` are in resource fork `fork`: a
+/// unit per chunk, stored where its part of the fork is. Fails with a corruption when the
+/// fork's chunk table does not describe `size` bytes inside the fork.
+pub fn fork_reader(fork: Box<dyn FileReader>, codec: Codec, size: u64) -> Result<PieceReader> {
+    let n = size.div_ceil(CHUNK);
+    let len = fork.len();
+    let read = |off: u64, n: u64| -> Result<Vec<u8>> {
+        if off.checked_add(n).is_none_or(|e| e > len) {
+            return Err(Error::corrupt(format!("apfs: resource fork of {len} bytes read at {off}+{n}")));
+        }
+        let mut b = vec![0u8; n as usize];
+        fork.read_exact_at(off, &mut b, NO_CONTEXT)?;
+        Ok(b)
+    };
+    let mut chunks = Vec::with_capacity(n as usize);
+    if codec == Codec::Zlib {
+        let base = u64::from(u32::from_be_bytes(read(0, 4)?.try_into().unwrap_or_default())) + 4;
+        let count = u64::from(u32_at(&read(base, 4)?, 0)?);
+        if count != n {
+            return Err(Error::corrupt(format!("apfs: {count} resource fork chunks for {size} bytes")));
+        }
+        let table = read(base + 4, 8 * n)?;
+        for e in table.as_chunks::<8>().0 {
+            chunks.push((base + u64::from(u32_at(e, 0)?), u64::from(u32_at(e, 4)?)));
+        }
+    } else {
+        let table = read(0, 4 * (n + 1))?;
+        let offs: Vec<u64> = table.as_chunks::<4>().0.iter().map(|e| u64::from(u32::from_le_bytes(*e))).collect();
+        if offs.first() != Some(&(4 * (n + 1))) {
+            return Err(Error::corrupt(format!("apfs: a resource fork chunk table for {n} chunks starts {offs:?}")));
+        }
+        for w in offs.windows(2) {
+            chunks.push((w[0], w[1].checked_sub(w[0]).ok_or_else(|| Error::corrupt("apfs: chunks out of order"))?));
+        }
+    }
+    if let Some(&(o, l)) = chunks.iter().find(|(o, l)| o.checked_add(*l).is_none_or(|e| e > len)) {
+        return Err(Error::corrupt(format!("apfs: a chunk at {o}+{l} past a {len}-byte resource fork")));
+    }
+    let laid = if len == 0 { None } else { Some(fork.layout(0..len, NO_CONTEXT)?) };
+    let (source, fork_pieces) = laid.map_or((None, Vec::new()), |l| (l.source, l.pieces));
+    let fork: Arc<dyn FileReader> = Arc::from(fork);
+    let codec: Arc<dyn fs_inspect_core::read::Codec> = Arc::new(codec);
+    let mut fetch: Option<Arc<dyn Fetch>> = None;
+    let mut pieces = Vec::with_capacity(chunks.len());
+    for (i, &(off, l)) in chunks.iter().enumerate() {
+        let logical = i as u64 * CHUNK;
+        let length = CHUNK.min(size - logical);
+        let stored = match stored_in(&fork_pieces, off, l) {
+            Some(s) => s,
+            None => Stored::Fetched {
+                by: fetch
+                    .get_or_insert_with(|| Arc::new(ForkChunks { fork: fork.clone(), chunks: chunks.clone() }))
+                    .clone(),
+                key: i as u64,
+                shown: SegmentKind::Encoded { physical: data_in(&fork_pieces, off, l) },
+            },
+        };
+        let unit = Arc::new(Unit { key: i as u64, len: length as usize, stored, codec: codec.clone() });
+        pieces.push(Piece { logical, length, store: Store::Unit { unit, at: 0 } });
+    }
+    Ok(PieceReader::new(source, size, pieces))
+}
+
+/// Where bytes `off..off + len` of a fork laid out as `pieces` are, when they are all volume
+/// bytes as they are or held in one piece; `None` otherwise.
+fn stored_in(pieces: &[Piece], off: u64, len: u64) -> Option<Stored> {
+    let end = off + len;
+    let over: Vec<&Piece> = pieces.iter().filter(|p| p.logical < end && off < p.end()).collect();
+    match over.as_slice() {
+        [] if len == 0 => Some(Stored::Ranges(Vec::new())),
+        [p] if let Store::Held { bytes, at } = &p.store => {
+            let s = at + (off - p.logical) as usize;
+            Some(Stored::Held(Arc::from(bytes.get(s..s + len as usize)?)))
+        }
+        _ if over.iter().all(|p| matches!(p.store, Store::Data { .. })) => {
+            Some(Stored::Ranges(data_in(pieces, off, len)))
+        }
+        _ => None,
+    }
+}
+
+/// The volume ranges of the [`Data`](Store::Data) pieces among `pieces` within `off..off + len`.
+fn data_in(pieces: &[Piece], off: u64, len: u64) -> Vec<ByteRange> {
+    let end = off + len;
+    (pieces.iter())
+        .filter_map(|p| match p.store {
+            Store::Data { physical } if p.logical < end && off < p.end() => {
+                let (lo, hi) = (off.max(p.logical), end.min(p.end()));
+                Some(ByteRange::new(physical + (lo - p.logical), hi - lo))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The stored bytes of the chunks [`stored_in`] cannot place (over a hole, encoded data or more
+/// than one held piece), key `k` chunk `k`: the chunks a call asks for read through the fork
+/// as one [`read_ranges`](FileReader#method.read_ranges), so their bytes on the volume reach
+/// the source as one batch. When that fails, or the chunks overlap, each is read alone and its
+/// error is its own.
+struct ForkChunks {
+    fork: Arc<dyn FileReader>,
     chunks: Vec<(u64, u64)>,
 }
 
-impl Fork {
-    /// The file of `size` bytes whose chunks of `codec` are in `fork`.
-    pub fn open(fork: Box<dyn FileReader>, codec: Codec, size: u64) -> Result<Fork> {
-        let n = size.div_ceil(CHUNK);
-        let len = fork.len();
-        let read = |off: u64, n: u64| -> Result<Vec<u8>> {
-            if off.checked_add(n).is_none_or(|e| e > len) {
-                return Err(Error::corrupt(format!("apfs: resource fork of {len} bytes read at {off}+{n}")));
+impl Fetch for ForkChunks {
+    fn fetch(
+        &self,
+        keys: &[u64],
+        ctx: &ReadContext,
+        f: &mut dyn FnMut(usize, Result<Arc<Vec<u8>>>) -> Result<()>,
+    ) -> Result<()> {
+        let mut want: Vec<(usize, u64, Vec<u8>)> = Vec::with_capacity(keys.len());
+        for (i, &k) in keys.iter().enumerate() {
+            match self.chunks.get(k as usize) {
+                Some(&(off, len)) => want.push((i, off, vec![0u8; len as usize])),
+                None => f(i, Err(Error::corrupt("apfs: no such chunk")))?,
             }
-            let mut b = vec![0u8; n as usize];
-            fork.read_exact_at(off, &mut b)?;
-            Ok(b)
+        }
+        want.sort_by_key(|w| w.1);
+        let apart = want.windows(2).all(|w| w[0].1 + w[0].2.len() as u64 <= w[1].1);
+        let together = apart && {
+            let mut reads: Vec<(u64, &mut [u8])> = want.iter_mut().map(|(_, off, b)| (*off, &mut b[..])).collect();
+            match self.fork.read_ranges(&mut reads, fs_inspect_io::DEFAULT_QUEUE_DEPTH.get(), ctx) {
+                Ok(()) => true,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => false,
+            }
         };
-        let mut chunks = Vec::with_capacity(n as usize);
-        if codec == Codec::Zlib {
-            let base = u64::from(u32::from_be_bytes(read(0, 4)?.try_into().unwrap_or_default())) + 4;
-            let count = u64::from(u32_at(&read(base, 4)?, 0)?);
-            if count != n {
-                return Err(Error::corrupt(format!("apfs: {count} resource fork chunks for {size} bytes")));
-            }
-            let table = read(base + 4, 8 * n)?;
-            for e in table.as_chunks::<8>().0 {
-                chunks.push((base + u64::from(u32_at(e, 0)?), u64::from(u32_at(e, 4)?)));
-            }
-        } else {
-            let table = read(0, 4 * (n + 1))?;
-            let offs: Vec<u64> = table.as_chunks::<4>().0.iter().map(|e| u64::from(u32::from_le_bytes(*e))).collect();
-            if offs.first() != Some(&(4 * (n + 1))) {
-                return Err(Error::corrupt(format!(
-                    "apfs: a resource fork chunk table for {n} chunks starts {offs:?}"
-                )));
-            }
-            for w in offs.windows(2) {
-                chunks.push((w[0], w[1].checked_sub(w[0]).ok_or_else(|| Error::corrupt("apfs: chunks out of order"))?));
-            }
+        for (i, off, mut b) in want {
+            let got = if together { Ok(()) } else { self.fork.read_exact_at(off, &mut b, ctx) };
+            f(i, got.map(|()| Arc::new(b)))?;
         }
-        if let Some(&(o, l)) = chunks.iter().find(|(o, l)| o.checked_add(*l).is_none_or(|e| e > len)) {
-            return Err(Error::corrupt(format!("apfs: a chunk at {o}+{l} past a {len}-byte resource fork")));
-        }
-        Ok(Fork { fork, codec, size, chunks })
-    }
-}
-
-impl Chunks for Fork {
-    fn len(&self) -> u64 {
-        self.size
-    }
-
-    fn chunk_size(&self) -> u64 {
-        CHUNK
-    }
-
-    fn decode(&self, index: u64, out: &mut [u8]) -> Result<()> {
-        let (off, len) = self.chunks[index as usize];
-        let mut src = vec![0u8; len as usize];
-        self.fork.read_exact_at(off, &mut src)?;
-        decode(self.codec, &src, out)
-    }
-
-    fn segments(&self) -> Result<Vec<Segment>> {
-        let fork = self.fork.segments()?;
-        Ok((0..self.chunks.len() as u64)
-            .map(|i| {
-                let (off, len) = self.chunks[i as usize];
-                let physical = fork
-                    .iter()
-                    .filter_map(|s| match s.kind {
-                        SegmentKind::Data { physical } if s.logical < off + len && off < s.end() => {
-                            let lo = off.max(s.logical);
-                            let hi = (off + len).min(s.end());
-                            Some(fs_inspect_core::ByteRange::new(physical + (lo - s.logical), hi - lo))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let logical = i * CHUNK;
-                Segment { logical, length: CHUNK.min(self.size - logical), kind: SegmentKind::Encoded { physical } }
-            })
-            .collect())
+        Ok(())
     }
 }
 
@@ -271,7 +325,7 @@ impl Chunks for Fork {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use fs_inspect_core::read::{ChunkedReader, MemReader};
+    use fs_inspect_core::read::{MemReader, Segment};
     use std::io::Write;
 
     fn header(kind: u32, size: u64) -> Vec<u8> {
@@ -299,8 +353,76 @@ mod tests {
 
     fn read_all(r: &dyn FileReader) -> Vec<u8> {
         let mut b = vec![0u8; r.len() as usize];
-        r.read_exact_at(0, &mut b).unwrap();
+        r.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         b
+    }
+
+    /// A volume that logs the runs of each batch handed to it and whether each read carried a
+    /// context.
+    #[derive(Debug)]
+    struct Logged {
+        inner: fs_inspect_io::MemSource,
+        batches: std::sync::Mutex<Vec<(usize, bool)>>,
+    }
+
+    impl fs_inspect_io::BlockSource for Logged {
+        fn read_exact_at(
+            &self,
+            offset: u64,
+            buf: &mut [u8],
+            ctx: &ReadContext,
+        ) -> std::result::Result<(), fs_inspect_io::SourceError> {
+            self.inner.read_exact_at(offset, buf, ctx)
+        }
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+        fn read_batch(
+            &self,
+            runs: &mut [fs_inspect_io::RunBuf<'_>],
+            ctx: &ReadContext,
+        ) -> std::result::Result<(), fs_inspect_io::SourceError> {
+            self.batches.lock().unwrap().push((runs.len(), !ctx.is_none()));
+            fs_inspect_io::batch::read_each(self, runs, ctx)
+        }
+    }
+
+    /// Chunks the fork's layout cannot place on the volume as they are (each over a hole of
+    /// the fork) are read together: one batch for a read of them all, carrying its context.
+    #[test]
+    fn chunks_over_holes_of_the_fork_are_read_as_one_batch() {
+        let mut d = content(3 * CHUNK as usize);
+        let blocks: Vec<Vec<u8>> = d.chunks(CHUNK as usize).map(|c| [&[0xCC][..], c].concat()).collect();
+        let mut offs = vec![4 * (blocks.len() as u32 + 1)];
+        for b in &blocks {
+            offs.push(offs.last().unwrap() + b.len() as u32);
+        }
+        // A hole of 4096 bytes in the middle of each chunk's bytes, zeros in the file.
+        let holes: Vec<u64> = offs.windows(2).map(|w| u64::from(w[0]) + 8192).collect();
+        for (i, h) in holes.iter().enumerate() {
+            let at = *h as usize - offs[i] as usize - 1 + i * CHUNK as usize;
+            d[at..at + 4096].fill(0);
+        }
+        let blocks: Vec<Vec<u8>> = d.chunks(CHUNK as usize).map(|c| [&[0xCC][..], c].concat()).collect();
+        let fork: Vec<u8> = offs.iter().flat_map(|o| o.to_le_bytes()).chain(blocks.concat()).collect();
+        let len = fork.len() as u64;
+        let vol = Arc::new(Logged { inner: fs_inspect_io::MemSource::new(fork), batches: Default::default() });
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        for &h in &holes {
+            pieces.push(Piece { logical: at, length: h - at, store: Store::Data { physical: at } });
+            at = h + 4096;
+        }
+        pieces.push(Piece { logical: at, length: len - at, store: Store::Data { physical: at } });
+        let source: fs_inspect_io::DynSource = vol.clone();
+        let fork = PieceReader::new(Some(source), len, pieces);
+        let r = fork_reader(Box::new(fork), Codec::Stored, d.len() as u64).unwrap();
+        let r: &dyn FileReader = &r;
+        vol.batches.lock().unwrap().clear();
+        let mut b = vec![0u8; d.len()];
+        r.read_exact_at(0, &mut b, &ReadContext::new(())).unwrap();
+        assert_eq!(b, d);
+        assert_eq!(*vol.batches.lock().unwrap(), [(1, true)]);
     }
 
     #[test]
@@ -352,7 +474,7 @@ mod tests {
         for b in &blocks {
             fork.extend_from_slice(b);
         }
-        let r = ChunkedReader::new(Fork::open(Box::new(MemReader::new(fork)), Codec::Zlib, d.len() as u64).unwrap());
+        let r = fork_reader(Box::new(MemReader::new(fork)), Codec::Zlib, d.len() as u64).unwrap();
         assert_eq!(read_all(&r), d);
         // LZFSE: an offset table, the last chunk stored raw.
         let mut blocks: Vec<Vec<u8>> = d.chunks(CHUNK as usize).map(lzfse).collect();
@@ -363,12 +485,10 @@ mod tests {
             offs.push(offs.last().unwrap() + b.len() as u32);
         }
         let fork: Vec<u8> = offs.iter().flat_map(|o| o.to_le_bytes()).chain(blocks.concat()).collect();
-        let r = ChunkedReader::new(
-            Fork::open(Box::new(MemReader::new(fork.clone())), Codec::Lzfse, d.len() as u64).unwrap(),
-        );
+        let r = fork_reader(Box::new(MemReader::new(fork.clone())), Codec::Lzfse, d.len() as u64).unwrap();
         assert_eq!(read_all(&r), d);
         // A table that does not fit the size is damage.
-        assert!(Fork::open(Box::new(MemReader::new(fork)), Codec::Lzfse, 3 * CHUNK + 1).is_err());
+        assert!(fork_reader(Box::new(MemReader::new(fork)), Codec::Lzfse, 3 * CHUNK + 1).is_err());
         // LZVN, as macOS writes it: each chunk's stream ends (`06` and 7 zero bytes) before
         // the chunk does, the encoder's leftover bytes after it.
         let blocks: Vec<Vec<u8>> = d
@@ -386,7 +506,7 @@ mod tests {
             offs.push(offs.last().unwrap() + b.len() as u32);
         }
         let fork: Vec<u8> = offs.iter().flat_map(|o| o.to_le_bytes()).chain(blocks.concat()).collect();
-        let r = ChunkedReader::new(Fork::open(Box::new(MemReader::new(fork)), Codec::Lzvn, d.len() as u64).unwrap());
+        let r = fork_reader(Box::new(MemReader::new(fork)), Codec::Lzvn, d.len() as u64).unwrap();
         assert_eq!(read_all(&r), d);
     }
 
@@ -400,7 +520,7 @@ mod tests {
     }
 
     fn fork_err(fork: Vec<u8>, codec: Codec, size: u64) -> String {
-        Fork::open(Box::new(MemReader::new(fork)), codec, size).err().unwrap().to_string()
+        fork_reader(Box::new(MemReader::new(fork)), codec, size).err().unwrap().to_string()
     }
 
     /// Resource forks whose tables do not match the file or the fork are damage, named.
@@ -455,12 +575,13 @@ mod tests {
         let extents =
             [fs_inspect_core::FileExtent::mapped(0, a, 4096), fs_inspect_core::FileExtent::mapped(4096, b, len - 4096)];
         let reader = fs_inspect_core::read::ExtentReader::new(src, len, &extents, 0).unwrap();
-        let r = ChunkedReader::new(Fork::open(Box::new(reader), Codec::Stored, d.len() as u64).unwrap());
-        assert_eq!(read_all(&r), d);
+        let r = fork_reader(Box::new(reader), Codec::Stored, d.len() as u64).unwrap();
+        let r: &dyn FileReader = &r;
+        assert_eq!(read_all(r), d);
         let range = fs_inspect_core::ByteRange::new;
         let first = 12 + CHUNK + 1;
         assert_eq!(
-            r.segments().unwrap(),
+            r.segments(NO_CONTEXT).unwrap(),
             vec![
                 Segment {
                     logical: 0,
@@ -475,7 +596,9 @@ mod tests {
             ],
         );
         // A fork kept inline has no volume bytes.
-        let r = Fork::open(Box::new(MemReader::new(fork)), Codec::Stored, d.len() as u64).unwrap();
-        assert!(r.segments().unwrap().iter().all(|s| s.kind == SegmentKind::Encoded { physical: vec![] }));
+        let r = fork_reader(Box::new(MemReader::new(fork)), Codec::Stored, d.len() as u64).unwrap();
+        let r: &dyn FileReader = &r;
+        assert_eq!(read_all(r), d);
+        assert!(r.segments(NO_CONTEXT).unwrap().iter().all(|s| s.kind == SegmentKind::Inline));
     }
 }

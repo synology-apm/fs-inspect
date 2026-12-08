@@ -14,6 +14,7 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::{slice, u16_at};
 use fs_inspect_core::{Error, Finding, FindingKind, Outcome, Result, Role, Site, VerifyScope};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::ItemWindow;
 
 const S_IFMT: u16 = 0xF000;
@@ -54,7 +55,7 @@ fn superblock_copies(vol: &Volume) -> Result<()> {
             continue;
         }
         let site = Site::new(StructureKind::ExtSuperblock).at(at).id(group.into());
-        let read = vol.src.read_vec(at, SUPERBLOCK_SIZE);
+        let read = vol.src.read_vec(at, SUPERBLOCK_SIZE, NO_CONTEXT);
         let Some(raw) = found(vol, vol.integrity.damage_mark(), &site, Outcome::Recovered, read)? else { continue };
         let copy = Superblock::parse(&raw)
             .map_err(Error::from)

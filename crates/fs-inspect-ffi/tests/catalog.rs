@@ -1,11 +1,11 @@
 //! The guest systems and the catalog through the C ABI, on Linux on LVM over two disks
-//! (`fixtures/guest/linux`) read through callbacks with `read_parts`, a file's presence, and
+//! (`fixtures/guest/linux`) read through callbacks with `read_batch`, a file's presence, and
 //! what a caller's source handle owns and how many of its reads run at once.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 #![allow(unsafe_code)]
 
 use fs_inspect::BlockSource;
-use fs_inspect::ByteRange;
+use fs_inspect::NO_CONTEXT;
 use fs_inspect_ffi::*;
 use fs_inspect_testkit::sparse::SparseSource;
 use std::ffi::{CStr, c_void};
@@ -29,46 +29,49 @@ struct Ctx {
     whole: AtomicUsize,
     parts: AtomicUsize,
     fails: AtomicI32,
+    /// The read context of each read (0: none).
+    contexts: std::sync::Mutex<Vec<usize>>,
 }
 
-extern "C" fn read_at(ctx: *mut c_void, offset: u64, buf: *mut u8, len: usize) -> i32 {
+extern "C" fn read_at(ctx: *mut c_void, offset: u64, buf: *mut u8, len: usize, read_context: *mut c_void) -> i32 {
     // SAFETY: ctx is the test's Ctx; buf has room for len bytes.
     let c = unsafe { &*(ctx as *const Ctx) };
     c.whole.fetch_add(1, Ordering::Relaxed);
+    c.contexts.lock().unwrap().push(read_context as usize);
     let fails = c.fails.load(Ordering::SeqCst);
     if fails != 0 {
         return fails;
     }
     let buf = unsafe { std::slice::from_raw_parts_mut(buf, len) };
-    if c.src.read_exact_at(offset, buf).is_ok() { 0 } else { -1 }
+    if c.src.read_exact_at(offset, buf, NO_CONTEXT).is_ok() { 0 } else { -1 }
 }
 
-/// Fills only the parts; the bytes between them get a pattern no one may see.
-extern "C" fn read_parts(
-    ctx: *mut c_void,
-    offset: u64,
-    buf: *mut u8,
-    len: usize,
-    parts: *const ByteRange,
-    count: usize,
-) -> i32 {
-    // SAFETY: ctx is the test's Ctx; buf has room for len bytes, parts for count ranges.
+/// Fills only each run's parts; the bytes between them get a pattern no one may see.
+extern "C" fn read_batch(ctx: *mut c_void, runs: *const FsInspectRun, count: usize, read_context: *mut c_void) -> i32 {
+    // SAFETY: ctx is the test's Ctx; runs holds count runs, each buffer room for its len
+    // bytes, its parts part_count ranges.
     let c = unsafe { &*(ctx as *const Ctx) };
     c.parts.fetch_add(1, Ordering::Relaxed);
+    c.contexts.lock().unwrap().push(read_context as usize);
     let fails = c.fails.load(Ordering::SeqCst);
     if fails != 0 {
         return fails;
     }
-    let buf = unsafe { std::slice::from_raw_parts_mut(buf, len) };
-    let parts = unsafe { std::slice::from_raw_parts(parts, count) };
-    buf.fill(0xEE);
-    let mut end = 0;
-    for p in parts {
-        let (s, e) = (p.offset as usize, (p.offset + p.length) as usize);
-        assert!(s >= end && e <= len, "parts sorted, apart, inside the buffer");
-        end = e;
-        if c.src.read_exact_at(offset + p.offset, &mut buf[s..e]).is_err() {
-            return -1;
+    let mut last = 0;
+    for r in unsafe { std::slice::from_raw_parts(runs, count) } {
+        assert!(r.offset >= last, "runs sorted and apart");
+        last = r.offset + r.len as u64;
+        let buf = unsafe { std::slice::from_raw_parts_mut(r.buf, r.len) };
+        let parts = unsafe { std::slice::from_raw_parts(r.parts, r.part_count) };
+        buf.fill(0xEE);
+        let mut end = 0;
+        for p in parts {
+            let (s, e) = (p.offset as usize, (p.offset + p.length) as usize);
+            assert!(s >= end && e <= r.len, "parts sorted, apart, inside the buffer");
+            end = e;
+            if c.src.read_exact_at(r.offset + p.offset, &mut buf[s..e], NO_CONTEXT).is_err() {
+                return -1;
+            }
         }
     }
     0
@@ -98,6 +101,12 @@ impl Disks {
             // SAFETY: the set holds the contexts until it is freed.
             unsafe { &*c }.fails.store(status, Ordering::SeqCst);
         }
+    }
+
+    /// The read contexts of the reads since the last call.
+    fn contexts(&self) -> Vec<usize> {
+        // SAFETY: the set holds the contexts until it is freed.
+        self.ctxs.iter().flat_map(|&c| std::mem::take(&mut *unsafe { &*c }.contexts.lock().unwrap())).collect()
     }
 
     fn calls(&self) -> (usize, usize) {
@@ -132,6 +141,7 @@ fn open_failing(fixtures: &[&str], fails: &[i32]) -> Disks {
                 whole: AtomicUsize::new(0),
                 parts: AtomicUsize::new(0),
                 fails: AtomicI32::new(fails),
+                contexts: Default::default(),
             }));
             ctxs.push(ctx as *const Ctx);
             let ops = FsInspectSourceOps {
@@ -139,7 +149,7 @@ fn open_failing(fixtures: &[&str], fails: &[i32]) -> Disks {
                 read_at: Some(read_at),
                 size: len,
                 release: Some(release),
-                read_parts: Some(read_parts),
+                read_batch: Some(read_batch),
                 ..sized()
             };
             let mut source = ptr::null_mut();
@@ -193,12 +203,13 @@ fn volume(c: &Catalog, v: usize) -> FsInspectCatalogVolume {
 }
 
 /// `fs_inspect_disks_browse` of the catalog volume `id` names: its status, its file system
-/// (NULL when it fails) and the root the catalog shows.
-fn browse(d: &Disks, id: *const std::ffi::c_char) -> (i32, *mut FsInspectFs, FsInspectNode) {
+/// (NULL when it fails), the root the catalog shows and its `FS_INSPECT_FS_*`.
+fn browse(d: &Disks, id: *const std::ffi::c_char) -> (i32, *mut FsInspectFs, FsInspectNode, u32) {
     let mut fs = ptr::null_mut();
     let mut root = FsInspectNode::default();
-    let status = fs_inspect_disks_browse(d.disks, id, ptr::null(), &mut fs, &mut root, ptr::null());
-    (status, fs, root)
+    let mut kind = 0;
+    let status = fs_inspect_disks_browse(d.disks, id, ptr::null(), &mut fs, &mut root, &mut kind, ptr::null());
+    (status, fs, root, kind)
 }
 
 /// What a `fs_inspect_catalog_*_disks_read`/`_volumes_read` call copies out.
@@ -215,7 +226,7 @@ fn a_catalog_lists_names_and_opens_the_volumes() {
     let mut n = 0;
     assert_eq!(fs_inspect_catalog_volume_count(c.0, &mut n), FS_INSPECT_OK);
     let names: Vec<String> = (0..n).map(|v| text(volume(&c, v).name).unwrap()).collect();
-    assert_eq!(names, ["root (/)", "boot (/boot)", "home (/home)", "EFI (/boot/efi)", "data (/srv/my data)"]);
+    assert_eq!(names, ["EFI", "boot", "root", "home", "data"]);
 
     assert_eq!(fs_inspect_catalog_group_count(c.0, &mut n), FS_INSPECT_OK);
     assert_eq!(n, 2);
@@ -228,21 +239,16 @@ fn a_catalog_lists_names_and_opens_the_volumes() {
     assert!(vg_key.starts_with("lvm-") && vg_key.len() > "lvm-".len(), "{vg_key:?}");
     assert_eq!(vg_key, vg_key.to_lowercase());
     assert_eq!(listed(|f, b, cap, got| fs_inspect_catalog_group_disks_read(c.0, 1, f, b, cap, got)), [0, 1]);
-    assert_eq!(listed(|f, b, cap, got| fs_inspect_catalog_group_volumes_read(c.0, 1, f, b, cap, got)), [0, 2, 4]);
+    assert_eq!(listed(|f, b, cap, got| fs_inspect_catalog_group_volumes_read(c.0, 1, f, b, cap, got)), [2, 3, 4]);
     assert_eq!(vg.volume_count, 3);
 
-    let root = volume(&c, 0);
+    let root = volume(&c, 2);
     assert_eq!((root.group, root.fs_kind, root.unreadable), (1, FS_INSPECT_FS_EXT4, 0));
     assert_eq!((root.readable, root.state), (FS_INSPECT_READABLE_FULL, FS_INSPECT_CATALOG_STATE_READABLE));
-    let mut problems = usize::MAX;
-    assert_eq!(fs_inspect_catalog_problem_count(c.0, &mut problems), FS_INSPECT_OK);
-    assert_eq!(problems, 0);
-    assert_eq!((root.mount_by, root.mount_os), (FS_INSPECT_MOUNT_BY_SYSTEM, FS_INSPECT_GUEST_OS_LINUX));
-    assert_eq!(text(root.mount_at).as_deref(), Some("/"));
-    assert_eq!(text(root.name).as_deref(), Some("root (/)"));
+    assert_eq!(text(root.name).as_deref(), Some("root"));
     assert!(text(root.id).unwrap().starts_with("lv-"), "{:?}", text(root.id));
     // Each volume lives on its own disks, not its whole group's.
-    let root_disks = listed(|f, b, cap, got| fs_inspect_catalog_volume_disks_read(c.0, 0, f, b, cap, got));
+    let root_disks = listed(|f, b, cap, got| fs_inspect_catalog_volume_disks_read(c.0, 2, f, b, cap, got));
     assert_eq!((root.disk_count, root_disks.len()), (1, 1));
     let boot = listed(|f, b, cap, got| fs_inspect_catalog_volume_disks_read(c.0, 1, f, b, cap, got));
     assert_eq!(boot, [0]);
@@ -264,8 +270,8 @@ fn a_catalog_lists_names_and_opens_the_volumes() {
     assert_eq!(fs_inspect_catalog_disk_get(c.0, 2, &mut disk1), FS_INSPECT_E_NOT_FOUND);
 
     // Its file system opens by its id, its root a plain directory.
-    let (status, fs, node) = browse(&d, root.id);
-    assert_eq!(status, FS_INSPECT_OK, "{}", last_error());
+    let (status, fs, node, kind) = browse(&d, root.id);
+    assert_eq!((status, kind), (FS_INSPECT_OK, FS_INSPECT_FS_EXT4), "{}", last_error());
     let mut st: FsInspectStat = sized();
     assert_eq!(fs_inspect_fs_stat(fs, node, &mut st, ptr::null()), FS_INSPECT_OK, "{}", last_error());
     assert_eq!((st.kind, st.presence), (FS_INSPECT_NODE_DIR, FS_INSPECT_PRESENCE_NORMAL));
@@ -274,11 +280,38 @@ fn a_catalog_lists_names_and_opens_the_volumes() {
     assert_eq!(fs_inspect_fs_stat(fs, node, &mut st, ptr::null()), FS_INSPECT_OK, "{}", last_error());
     fs_inspect_fs_free(fs);
     // An id no volume of the set has.
-    let (status, fs, _) = browse(&d, c"no-such-volume".as_ptr());
+    let (status, fs, _, _) = browse(&d, c"no-such-volume".as_ptr());
     assert_eq!((status, fs.is_null()), (FS_INSPECT_E_NOT_FOUND, true));
 
     let (whole, parts) = d.calls();
-    assert!(whole > 0 && parts > 0, "read_at {whole} times, read_parts {parts} times");
+    assert!(whole > 0 && parts > 0, "read_at {whole} times, read_batch {parts} times");
+}
+
+/// The mounts: one per volume a guest system mounts, by its catalog id, who mounts it and
+/// where; no problem when every system's files read; past the last, `FS_INSPECT_E_NOT_FOUND`.
+#[test]
+fn mounts_say_where_the_guest_systems_mount_the_catalog_volumes() {
+    let d = open(&["guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs"]);
+    let c = catalog(&d);
+    let mut m = ptr::null_mut();
+    assert_eq!(fs_inspect_disks_mounts(d.disks, &mut m, ptr::null()), FS_INSPECT_OK, "{}", last_error());
+    let mut n = 0;
+    assert_eq!(fs_inspect_mounts_count(m, &mut n), FS_INSPECT_OK);
+    let mut got = Vec::new();
+    for i in 0..n {
+        let mut mount: FsInspectCatalogMount = sized();
+        assert_eq!(fs_inspect_mounts_get(m, i, &mut mount), FS_INSPECT_OK, "{}", last_error());
+        assert_eq!((mount.by, mount.os), (FS_INSPECT_MOUNT_BY_SYSTEM, FS_INSPECT_GUEST_OS_LINUX));
+        got.push((text(mount.volume).unwrap(), text(mount.at).unwrap()));
+    }
+    let root = volume(&c, 2);
+    assert!(got.contains(&(text(root.id).unwrap(), "/".to_owned())), "{got:?}");
+    assert_eq!(got.len(), 5, "{got:?}");
+    let mut mount: FsInspectCatalogMount = sized();
+    assert_eq!(fs_inspect_mounts_get(m, n, &mut mount), FS_INSPECT_E_NOT_FOUND);
+    assert_eq!(fs_inspect_mounts_problem_count(m, &mut n), FS_INSPECT_OK);
+    assert_eq!(n, 0);
+    fs_inspect_mounts_free(m);
 }
 
 #[test]
@@ -357,7 +390,7 @@ fn a_volume_that_cannot_be_read_says_why() {
     );
     assert_eq!((v.state, v.size), (FS_INSPECT_CATALOG_STATE_UNREADABLE, 0));
     assert!(!text(v.name).unwrap().contains("unavailable"));
-    let (status, fs, _) = browse(&d, v.id);
+    let (status, fs, _, _) = browse(&d, v.id);
     assert_eq!((status, fs.is_null()), (FS_INSPECT_E_UNAVAILABLE, true));
 }
 
@@ -378,13 +411,7 @@ fn bytes_a_reader_does_not_have_leave_out_only_what_they_belong_to() {
         .collect();
     let unreadable = FS_INSPECT_DISK_PROBLEM_MEMBERS_MISSING;
     let none = 0;
-    let want = [
-        ("root (/)", none),
-        ("boot (/boot)", none),
-        ("EFI (/boot/efi)", none),
-        ("home", unreadable),
-        ("data", unreadable),
-    ];
+    let want = [("EFI", none), ("boot", none), ("root", none), ("home", unreadable), ("data", unreadable)];
     assert_eq!(got, want.map(|(n, u)| (n.to_string(), u)));
     let mut disk: FsInspectCatalogDisk = sized();
     assert_eq!(fs_inspect_catalog_disk_get(c.0, 1, &mut disk), FS_INSPECT_OK);
@@ -404,20 +431,31 @@ fn bytes_a_reader_does_not_read_leave_out_only_what_they_belong_to() {
     assert_eq!(disk.problem, 0);
 }
 
-/// A code `read_at` may not return is a failed read, its message saying so.
+/// Each status a source function may return fails the read with that status; any other code
+/// is a failed read (`FS_INSPECT_E_IO`), its message saying the reader broke its contract.
 #[test]
-fn a_code_outside_the_contract_is_a_failed_read() {
-    let d = open_failing(&["guest/linux/lvm-disk1.fsbs"], &[7]);
+fn a_failed_read_is_the_error_its_status_names() {
     let mut b = [0u8; 512];
     let dev = FsInspectDeviceRef { kind: FS_INSPECT_DEVICE_DISK, disk: 0, container: 0, lv: 0 };
-    assert_eq!(fs_inspect_disks_read_at(d.disks, dev, 0, b.as_mut_ptr(), b.len(), ptr::null()), FS_INSPECT_E_IO);
-    assert!(last_error().contains("broke its contract"), "{}", last_error());
+    for rc in [
+        FS_INSPECT_E_IO,
+        FS_INSPECT_E_DATA_MISSING,
+        FS_INSPECT_E_CORRUPT,
+        FS_INSPECT_E_UNSUPPORTED,
+        FS_INSPECT_E_PERMISSION_DENIED,
+        FS_INSPECT_E_CANCELLED,
+    ] {
+        let d = open_failing(&["guest/linux/lvm-disk1.fsbs"], &[rc]);
+        assert_eq!(fs_inspect_disks_read_at(d.disks, dev, 0, b.as_mut_ptr(), b.len(), ptr::null()), rc);
+        assert!(!last_error().contains("broke its contract"), "{rc}: {}", last_error());
+    }
+    for rc in [7, -1234] {
+        let d = open_failing(&["guest/linux/lvm-disk1.fsbs"], &[rc]);
+        assert_eq!(fs_inspect_disks_read_at(d.disks, dev, 0, b.as_mut_ptr(), b.len(), ptr::null()), FS_INSPECT_E_IO);
+        let want = format!("broke its contract: it returned {rc}, not one of FS_INSPECT_E_IO");
+        assert!(last_error().contains(&want), "{}", last_error());
+    }
     assert_eq!(fs_inspect_status_scope(FS_INSPECT_E_IO), FS_INSPECT_SCOPE_SOURCE);
-    let d = open_failing(&["guest/linux/lvm-disk1.fsbs"], &[FS_INSPECT_E_PERMISSION_DENIED]);
-    assert_eq!(
-        fs_inspect_disks_read_at(d.disks, dev, 0, b.as_mut_ptr(), b.len(), ptr::null()),
-        FS_INSPECT_E_PERMISSION_DENIED
-    );
 }
 
 /// A context that counts its releases and the reads in flight.
@@ -434,7 +472,7 @@ extern "C" fn counted_release(ctx: *mut c_void) {
 }
 
 /// Zeros, slowly enough that reads from several threads overlap.
-extern "C" fn counted_read(ctx: *mut c_void, _offset: u64, buf: *mut u8, len: usize) -> i32 {
+extern "C" fn counted_read(ctx: *mut c_void, _offset: u64, buf: *mut u8, len: usize, _: *mut c_void) -> i32 {
     // SAFETY: ctx is the test's Counted; buf has room for len bytes.
     let c = unsafe { &*(ctx as *const Counted) };
     let now = c.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -548,7 +586,8 @@ fn queue_depth_bounds_the_reads_in_flight() {
 fn an_error_s_location() {
     let d = open(&["guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs"]);
     let c = catalog(&d);
-    let (status, fs, root) = browse(&d, volume(&c, 0).id);
+    // The root file system, after the first disk's two.
+    let (status, fs, root, _) = browse(&d, volume(&c, 2).id);
     assert_eq!(status, FS_INSPECT_OK, "{}", last_error());
     let resolve = |path: &str, n: &mut FsInspectNode| {
         let path = std::ffi::CString::new(path).unwrap();
@@ -572,6 +611,45 @@ fn an_error_s_location() {
     let mut sd: FsInspectSetDisk = sized();
     assert_eq!(fs_inspect_disks_disk_get(d.disks, 0, &mut sd), FS_INSPECT_OK);
     assert!(!fs_inspect_last_error_location(&mut loc));
+    fs_inspect_fs_free(fs);
+}
+
+/// A file opened carries no read context; a handle made of it with one hands that pointer to
+/// every read of the file's bytes, and outlives the file it was made of.
+#[test]
+fn a_file_handle_hands_its_read_context_to_the_source() {
+    let d = open(&["guest/linux/lvm-disk1.fsbs", "guest/linux/lvm-disk2.fsbs"]);
+    let c = catalog(&d);
+    let (status, fs, root, _) = browse(&d, volume(&c, 2).id);
+    assert_eq!(status, FS_INSPECT_OK, "{}", last_error());
+    let mut tool = FsInspectNode::default();
+    let path = std::ffi::CString::new("/usr/bin/tool").unwrap();
+    assert_eq!(fs_inspect_fs_resolve(fs, root.root, path.as_ptr(), &mut tool, ptr::null()), FS_INSPECT_OK);
+    let mut f = ptr::null_mut();
+    assert_eq!(fs_inspect_fs_open(fs, tool, 0, ptr::null_mut(), &mut f, ptr::null()), FS_INSPECT_OK);
+    let read = |f: *const FsInspectFile| {
+        let (mut buf, mut got) = (vec![0u8; 4096], 0usize);
+        assert_eq!(fs_inspect_file_read_at(f, 0, buf.as_mut_ptr(), buf.len(), &mut got, ptr::null()), FS_INSPECT_OK);
+        buf.truncate(got);
+        buf
+    };
+    d.contexts();
+    let plain = read(f);
+    let seen = d.contexts();
+    assert!(!plain.is_empty() && !seen.is_empty() && seen.iter().all(|&p| p == 0), "{seen:?}");
+    let mut mine = 0u8;
+    let mut g = ptr::null_mut();
+    let mine_ptr = (&raw mut mine).cast::<c_void>();
+    assert_eq!(fs_inspect_file_with_read_context(f, mine_ptr, &mut g), FS_INSPECT_OK, "{}", last_error());
+    assert!(d.contexts().is_empty(), "making a handle read");
+    fs_inspect_file_free(f);
+    assert_eq!(read(g), plain);
+    let seen = d.contexts();
+    assert!(!seen.is_empty() && seen.iter().all(|&p| p == mine_ptr as usize), "{seen:?}");
+    assert_eq!(fs_inspect_file_with_read_context(g, mine_ptr, ptr::null_mut()), FS_INSPECT_E_INVALID_ARGUMENT);
+    let mut out = ptr::null_mut();
+    assert_eq!(fs_inspect_file_with_read_context(ptr::null(), mine_ptr, &mut out), FS_INSPECT_E_INVALID_ARGUMENT);
+    fs_inspect_file_free(g);
     fs_inspect_fs_free(fs);
 }
 

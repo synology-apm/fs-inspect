@@ -14,12 +14,16 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub(super) fn open(fs: Arc<dyn Filesystem>) -> Result<Box<dyn FsScanner>> {
-    Ok(Box::new(LogScanner { fs: Opened::<XfsLogFs>::new(fs)? }))
+    let fs = Opened::<XfsLogFs>::new(fs)?;
+    let head_lsn = fs.log_state()?.and_then(|s| s.head_lsn());
+    Ok(Box::new(LogScanner { fs, head_lsn }))
 }
 
 #[derive(Debug)]
 struct LogScanner {
     fs: Opened<XfsLogFs>,
+    /// LSN of the last log record, read at open (`None`: not known).
+    head_lsn: Option<u64>,
 }
 
 /// The `FS_STATE` blob.
@@ -33,7 +37,7 @@ pub(super) struct State {
 
 impl LogScanner {
     fn state_value(&self) -> State {
-        State { bytes: self.fs.info().size, head_lsn: self.fs.log_state().and_then(|s| s.head_lsn()) }
+        State { bytes: self.fs.info().size, head_lsn: self.head_lsn }
     }
 }
 

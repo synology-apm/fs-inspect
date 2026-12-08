@@ -1,15 +1,22 @@
-//! Reading a file's content: [`FileReader`], its [`Segment`]s, and the readers drivers share
-//! ([`ExtentReader`] for data mapped to volume ranges, [`MemReader`] for data held in
-//! metadata, [`ChunkedReader`] for data stored in separately encoded chunks); the blocks of
-//! a mapped file handed on as they are read ([`mapped_blocks`], for directories).
+//! Reading a file's content. A reader ([`FileReader`]) says how its bytes are stored, as a
+//! [`Layout`] of pieces: holes, data on the volume, bytes in memory, encoded [`Unit`]s.
+//! Reading is the same for every reader (`impl dyn FileReader`, [`read_files`]): each read is
+//! planned from the layout, all its volume bytes go to the source as one batch, and each unit
+//! is read and decoded once. Also the readers drivers share ([`ExtentReader`] for data mapped
+//! to volume ranges, [`MemReader`] for data held in metadata, [`PieceReader`] for pieces found
+//! when the stream is opened), and the blocks of a mapped file handed on as they are read
+//! ([`mapped_blocks`], for directories).
 
 use crate::error::{Error, Result};
 use crate::files::FileExtent;
 use crate::range::ByteRange;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, MAX_QUEUE_DEPTH, plan, read_runs};
-use fs_inspect_io::{BlockSource, DynSource};
-use std::ops::ControlFlow;
+use fs_inspect_io::{BlockSource, DynSource, ReadContext};
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
+
+mod exec;
 
 /// What [`mapped_blocks`] hands each block: its logical offset and bytes; go on or stop.
 pub type OnBlock<'a> = dyn FnMut(u64, &[u8]) -> Result<ControlFlow<()>> + 'a;
@@ -58,7 +65,7 @@ pub fn mapped_blocks(
             }
         }
         let mut alone = Vec::new();
-        read_runs::<_, Error>(src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |piece, b| {
+        read_runs::<_, Error>(src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |piece, b| {
             let (o, _, len) = piece;
             match b {
                 Some(b) => buf[o..o + len].copy_from_slice(b),
@@ -71,7 +78,7 @@ pub fn mapped_blocks(
         for (i, &at) in group.iter().enumerate() {
             let block = i * bs..(i + 1) * bs;
             while let Some((o, off, len)) = alone.next_if(|p| p.0 < block.end) {
-                src.read_exact_at(off, &mut buf[o..o + len])?;
+                src.read_exact_at(off, &mut buf[o..o + len], NO_CONTEXT)?;
             }
             if f(at, &buf[block])?.is_break() {
                 return Ok(ControlFlow::Break(()));
@@ -105,7 +112,7 @@ pub enum SegmentKind {
     Absent,
 }
 
-/// One logical range of a stream ([`FileReader::segments`]).
+/// One logical range of a stream ([`segments`](FileReader#method.segments)).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Segment {
     pub logical: u64,
@@ -140,7 +147,166 @@ pub fn extents_of(segments: &[Segment]) -> Vec<FileExtent> {
         .collect()
 }
 
-/// A stream's content, read at any offset. Thread-safe: reads take `&self`.
+/// Bytes a file is copied and read ahead in, one piece at a time: pieces end on multiples of
+/// it in the stream.
+pub const PIECE: u64 = 1 << 20;
+
+/// How a range of a stream is stored ([`FileReader::layout`]): what a read of it reads, and
+/// what [`segments`](FileReader#method.segments) reports.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    /// The volume the pieces' physical offsets and ranges lie on; `None` when every piece is
+    /// held in memory.
+    pub source: Option<DynSource>,
+    /// By logical offset, ascending and without gaps, covering the range asked (the first and
+    /// last may reach past it).
+    pub pieces: Vec<Piece>,
+}
+
+/// `length` bytes of a stream from `logical`, and where they are.
+#[derive(Clone, Debug)]
+pub struct Piece {
+    pub logical: u64,
+    pub length: u64,
+    pub store: Store,
+}
+
+impl Piece {
+    pub fn end(&self) -> u64 {
+        self.logical.saturating_add(self.length)
+    }
+}
+
+/// Where a [`Piece`]'s bytes are.
+#[derive(Clone, Debug)]
+pub enum Store {
+    /// Not allocated (sparse): zeros.
+    Hole,
+    /// Zeros although the file system may hold space for them (`physical`): an unwritten or
+    /// preallocated extent, data past the valid data length.
+    Zero { physical: Option<u64> },
+    /// Not on the volume: held elsewhere (a cloud file's dehydrated range). Reading it fails
+    /// with [`ErrorKind::ContentUnavailable`](crate::ErrorKind).
+    Absent,
+    /// The bytes as they are, on the layout's source at `physical`.
+    Data { physical: u64 },
+    /// The bytes as they are at each of `physical` (a btrfs DUP profile): the first read, the
+    /// next when it fails.
+    Copies { physical: Vec<u64> },
+    /// In memory (resident or inline data), from `at`.
+    Held { bytes: Arc<[u8]>, at: usize },
+    /// Bytes `at..` of `unit`, decoded.
+    Unit { unit: Arc<Unit>, at: u64 },
+}
+
+/// Bytes stored encoded (a compression unit, a WOF chunk, a btrfs compressed extent, a ZFS
+/// block): decoded whole, once per read however many pieces use it.
+pub struct Unit {
+    /// Which unit of its stream: the same key is the same unit, between reads too
+    /// ([`UnitMemo`]).
+    pub key: u64,
+    /// Bytes it decodes to.
+    pub len: usize,
+    /// Where its stored bytes are.
+    pub stored: Stored,
+    /// How they decode.
+    pub codec: Arc<dyn Codec>,
+}
+
+impl std::fmt::Debug for Unit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unit").field("key", &self.key).field("len", &self.len).field("stored", &self.stored).finish()
+    }
+}
+
+/// Where a [`Unit`]'s stored bytes are.
+pub enum Stored {
+    /// On the layout's source, these ranges one after another.
+    Ranges(Vec<ByteRange>),
+    /// In memory.
+    Held(Arc<[u8]>),
+    /// What `by` gives for `key` (storage that is not volume byte ranges: a ZFS block, read
+    /// from its vdevs and verified). `shown` is how [`segments`](FileReader#method.segments)
+    /// reports it.
+    Fetched { by: Arc<dyn Fetch>, key: u64, shown: SegmentKind },
+}
+
+impl std::fmt::Debug for Stored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stored::Ranges(r) => f.debug_tuple("Ranges").field(r).finish(),
+            Stored::Held(b) => f.debug_tuple("Held").field(&b.len()).finish(),
+            Stored::Fetched { key, shown, .. } => {
+                f.debug_struct("Fetched").field("key", key).field("shown", shown).finish_non_exhaustive()
+            }
+        }
+    }
+}
+
+/// How a [`Unit`]'s stored bytes decode.
+pub trait Codec: Send + Sync {
+    /// Unit `key` from its stored bytes into `out`, its decoded length, whole.
+    fn decode(&self, key: u64, stored: &[u8], out: &mut [u8]) -> Result<()>;
+}
+
+/// The [`Codec`] of bytes stored as they are: copied, zeros past them.
+#[derive(Debug, Clone, Copy)]
+pub struct Plain;
+
+impl Codec for Plain {
+    fn decode(&self, _: u64, stored: &[u8], out: &mut [u8]) -> Result<()> {
+        let n = stored.len().min(out.len());
+        out[..n].copy_from_slice(&stored[..n]);
+        out[n..].fill(0);
+        Ok(())
+    }
+}
+
+/// What gives the stored bytes of [`Stored::Fetched`] units.
+pub trait Fetch: Send + Sync {
+    /// The stored bytes of each of `keys`, read together, handed to `f` with the key's index
+    /// (in any order). An error of one key is handed to `f`; an error of `f` ends the call.
+    fn fetch(
+        &self,
+        keys: &[u64],
+        ctx: &ReadContext,
+        f: &mut dyn FnMut(usize, Result<Arc<Vec<u8>>>) -> Result<()>,
+    ) -> Result<()>;
+}
+
+/// Decoded units an open stream keeps between its reads ([`Job::memo`]): those read only in
+/// part, for the reads after (1 MiB in all). Whoever reads a stream more than once holds one.
+pub struct UnitMemo(std::sync::Mutex<crate::memo::Lru<u64, Arc<Vec<u8>>>>);
+
+impl UnitMemo {
+    pub fn new() -> UnitMemo {
+        UnitMemo(std::sync::Mutex::new(crate::memo::Lru::new(1 << 20)))
+    }
+
+    fn get(&self, key: u64) -> Option<Arc<Vec<u8>>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key)
+    }
+
+    fn insert(&self, key: u64, bytes: Arc<Vec<u8>>) {
+        let n = bytes.len();
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, bytes, n);
+    }
+}
+
+impl Default for UnitMemo {
+    fn default() -> UnitMemo {
+        UnitMemo::new()
+    }
+}
+
+impl std::fmt::Debug for UnitMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnitMemo").finish_non_exhaustive()
+    }
+}
+
+/// A stream's content: its length and how it is stored. Reading it is the same for every
+/// reader (`impl dyn FileReader`): a reader says where its bytes are, not how to read them.
 pub trait FileReader: crate::sealed::Reader + Send + Sync {
     /// Bytes in the stream.
     fn len(&self) -> u64;
@@ -149,52 +315,231 @@ pub trait FileReader: crate::sealed::Reader + Send + Sync {
         self.len() == 0
     }
 
+    /// How `range` (within the stream, not empty) is stored. Every source read it makes,
+    /// the structures read only to find the bytes included, carries `ctx`.
+    fn layout(&self, range: Range<u64>, ctx: &ReadContext) -> Result<Layout>;
+}
+
+/// Reading a stream, the same for every [`FileReader`]: every read planned from its
+/// [`layout`](FileReader::layout), its volume bytes handed to the source as one
+/// [`read_batch`](BlockSource::read_batch), each unit read and decoded once ([`read_files`]).
+/// These reads keep nothing between them: a reader of the stream's reads after builds its
+/// [`Job`]s with a [`UnitMemo`].
+impl dyn FileReader + '_ {
     /// Up to `buf.len()` bytes from `offset` into `buf`; how many (0 at or past the end).
     /// Holes and zero ranges read as zeros; an [`Absent`](SegmentKind::Absent) range fails
-    /// with [`ErrorKind::ContentUnavailable`](crate::ErrorKind).
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize>;
-
-    /// How the stream is stored, by logical offset, covering `0..len()` without gaps.
-    fn segments(&self) -> Result<Vec<Segment>>;
-
-    /// Whether `data`, the whole stream read straight from where its
-    /// [`Data`](SegmentKind::Data) segments map it (zeros elsewhere), is what reading it gives:
-    /// checked as [`read_at`](Self::read_at) checks what it reads (ZFS block checksums). An
-    /// error: read it through `read_at` instead. Nothing to check by default.
-    fn check(&self, data: &[u8]) -> Result<()> {
-        let _ = data;
-        Ok(())
+    /// with [`ErrorKind::ContentUnavailable`](crate::ErrorKind). Every source read carries
+    /// `ctx`.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<usize> {
+        let n = self.len().saturating_sub(offset).min(buf.len() as u64) as usize;
+        if n > 0 {
+            read_files(&mut [Job::of(self, &mut [(offset, &mut buf[..n])])], 1, ctx)?;
+        }
+        Ok(n)
     }
 
-    /// Exactly `buf.len()` bytes from `offset`; an error past the end.
-    fn read_exact_at(&self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
-        while !buf.is_empty() {
-            let n = self.read_at(offset, buf)?;
-            if n == 0 {
-                return Err(Error::invalid_argument(format!("read past the end of a {}-byte stream", self.len())));
+    /// Exactly `buf.len()` bytes from `offset`;
+    /// [`ErrorKind::InvalidArgument`](crate::ErrorKind) past the end.
+    pub fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<()> {
+        read_files(&mut [Job::of(self, &mut [(offset, buf)])], 1, ctx)
+    }
+
+    /// Each of `reads` filled from the stream at its offset, as
+    /// [`read_exact_at`](FileReader#method.read_exact_at) fills it, in any order, as
+    /// [`read_files`] reads them: a read past the end is
+    /// [`ErrorKind::InvalidArgument`](crate::ErrorKind); the reads do not overlap (the caller
+    /// checks). Units decode `depth` at once.
+    pub fn read_ranges(&self, reads: &mut [(u64, &mut [u8])], depth: usize, ctx: &ReadContext) -> Result<()> {
+        read_files(&mut [Job::of(self, reads)], depth, ctx)
+    }
+
+    /// How the stream is stored, by logical offset, covering `0..len()` without gaps.
+    pub fn segments(&self, ctx: &ReadContext) -> Result<Vec<Segment>> {
+        let len = self.len();
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for p in self.layout(0..len, ctx)?.pieces {
+            let (logical, end) = (p.logical, p.end().min(len));
+            if end <= logical {
+                continue;
             }
-            offset += n as u64;
-            buf = &mut buf[n..];
+            push(&mut out, Segment { logical, length: end - logical, kind: p.store.shown(end - logical) });
+        }
+        Ok(out)
+    }
+}
+
+impl Store {
+    /// How a piece of `length` bytes stored so is reported ([`Segment`]).
+    fn shown(&self, length: u64) -> SegmentKind {
+        match self {
+            Store::Hole => SegmentKind::Hole,
+            Store::Zero { physical } => SegmentKind::Zero { physical: *physical },
+            Store::Absent => SegmentKind::Absent,
+            Store::Data { physical } => SegmentKind::Data { physical: *physical },
+            Store::Copies { physical } => {
+                SegmentKind::Copies { physical: physical.iter().map(|&p| ByteRange::new(p, length)).collect() }
+            }
+            Store::Held { .. } => SegmentKind::Inline,
+            Store::Unit { unit, at } => match &unit.stored {
+                Stored::Ranges(r) => SegmentKind::Encoded { physical: r.clone() },
+                Stored::Held(_) => SegmentKind::Inline,
+                Stored::Fetched { shown: SegmentKind::Data { physical }, .. } => {
+                    SegmentKind::Data { physical: physical + at }
+                }
+                Stored::Fetched { shown, .. } => shown.clone(),
+            },
+        }
+    }
+}
+
+/// One stream's part of a [`read_files`] call: how to find its layout, its reads, and the
+/// memo of its open stream, if any.
+pub struct Job<'a, 'b> {
+    of: Of<'a>,
+    reads: &'a mut [(u64, &'b mut [u8])],
+    memo: Option<&'a UnitMemo>,
+}
+
+/// Where a [`Job`]'s layout comes from.
+#[derive(Clone, Copy)]
+enum Of<'a> {
+    Reader(&'a (dyn FileReader + 'a)),
+    /// Found already, holding every read.
+    Laid(&'a Layout),
+}
+
+impl Of<'_> {
+    fn layout(&self, range: Range<u64>, ctx: &ReadContext) -> Result<std::borrow::Cow<'_, Layout>> {
+        match self {
+            Of::Reader(r) => r.layout(range, ctx).map(std::borrow::Cow::Owned),
+            Of::Laid(l) => Ok(std::borrow::Cow::Borrowed(l)),
+        }
+    }
+}
+
+impl std::fmt::Debug for Job<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job").field("reads", &self.reads.len()).finish_non_exhaustive()
+    }
+}
+
+impl<'a, 'b> Job<'a, 'b> {
+    /// The reads `reads` of `reader`.
+    pub fn of(reader: &'a (dyn FileReader + 'a), reads: &'a mut [(u64, &'b mut [u8])]) -> Job<'a, 'b> {
+        Job { of: Of::Reader(reader), reads, memo: None }
+    }
+
+    /// The reads `reads` of a stream laid out as `layout`, found already (a
+    /// [`layout`](FileReader::layout) of a range holding every read).
+    pub fn laid_out(layout: &'a Layout, reads: &'a mut [(u64, &'b mut [u8])]) -> Job<'a, 'b> {
+        Job { of: Of::Laid(layout), reads, memo: None }
+    }
+
+    /// Units these reads use in part taken from `memo` and kept there for the stream's reads
+    /// after.
+    pub fn memo(self, memo: &'a UnitMemo) -> Job<'a, 'b> {
+        Job { memo: Some(memo), ..self }
+    }
+}
+
+impl Job<'_, '_> {
+    /// Each read within the job's stream: [`ErrorKind::InvalidArgument`](crate::ErrorKind)
+    /// otherwise. A job [laid out](Job::laid_out) already only has its reads' ends checked.
+    fn check(&self) -> Result<()> {
+        let len = match self.of {
+            Of::Reader(r) => r.len(),
+            Of::Laid(_) => u64::MAX,
+        };
+        for (at, buf) in self.reads.iter() {
+            if at.checked_add(buf.len() as u64).is_none_or(|end| end > len) {
+                return Err(Error::invalid_argument(format!(
+                    "a {}-byte read at {at} of a {len}-byte stream",
+                    buf.len()
+                )));
+            }
         }
         Ok(())
     }
 }
 
-/// The part of `buf` a read at `offset` of a `len`-byte stream fills.
-fn clamp(len: u64, offset: u64, buf: &mut [u8]) -> &mut [u8] {
-    let n = len.saturating_sub(offset).min(buf.len() as u64) as usize;
-    &mut buf[..n]
+/// The reads of several streams planned together, as
+/// [`read_ranges`](FileReader#method.read_ranges) plans one stream's: their volume bytes
+/// handed to each source as one [`read_batch`](BlockSource::read_batch), each [`Fetch`] asked
+/// once, each unit decoded once (`depth` at once). A read past the end of its stream is
+/// [`ErrorKind::InvalidArgument`](crate::ErrorKind), before anything is read; the reads of one
+/// job do not overlap (the caller checks).
+///
+/// A call reading more than [`BATCH_BYTES`] times `depth` (at most [`MAX_QUEUE_DEPTH`]) is
+/// planned and read in parts of about that many bytes, one after another, cut on the
+/// [`PIECE`] grid where they can be: a large call does not become one unbounded batch.
+pub fn read_files(jobs: &mut [Job<'_, '_>], depth: usize, ctx: &ReadContext) -> Result<()> {
+    type Reads<'b> = Vec<(u64, &'b mut [u8])>;
+    for job in jobs.iter() {
+        job.check()?;
+    }
+    let cap = BATCH_BYTES * depth.clamp(1, MAX_QUEUE_DEPTH) as u64;
+    let total: u64 = jobs.iter().flat_map(|j| j.reads.iter()).map(|(_, b)| b.len() as u64).sum();
+    if total <= cap {
+        return exec::read(jobs, depth, ctx);
+    }
+    let heads: Vec<(Of<'_>, Option<&UnitMemo>)> = jobs.iter().map(|j| (j.of, j.memo)).collect();
+    // (job, offset, bytes) in parts of at most `cap` bytes.
+    let mut parts: Vec<Vec<(usize, u64, &mut [u8])>> = vec![Vec::new()];
+    let mut bytes = 0u64;
+    for (j, job) in jobs.iter_mut().enumerate() {
+        for (offset, buf) in job.reads.iter_mut() {
+            let (mut at, mut rest): (u64, &mut [u8]) = (*offset, buf);
+            while !rest.is_empty() {
+                if bytes >= cap {
+                    parts.push(Vec::new());
+                    bytes = 0;
+                }
+                let mut n = (rest.len() as u64).min(cap - bytes);
+                if n < rest.len() as u64 {
+                    let grid = (at + n) / PIECE * PIECE;
+                    if grid > at {
+                        n = grid - at;
+                    } else if bytes > 0 {
+                        bytes = cap;
+                        continue;
+                    }
+                }
+                let (mine, tail) = std::mem::take(&mut rest).split_at_mut(n as usize);
+                if let Some(p) = parts.last_mut() {
+                    p.push((j, at, mine));
+                }
+                (rest, at, bytes) = (tail, at + n, bytes + n);
+            }
+        }
+    }
+    for part in parts {
+        // Each job's reads of the part, by job.
+        let mut reads: Vec<(usize, Reads<'_>)> = Vec::new();
+        for (j, at, buf) in part {
+            match reads.last_mut() {
+                Some((k, r)) if *k == j => r.push((at, buf)),
+                _ => reads.push((j, vec![(at, buf)])),
+            }
+        }
+        let mut jobs: Vec<Job<'_, '_>> =
+            reads.iter_mut().map(|(j, r)| Job { of: heads[*j].0, reads: r, memo: heads[*j].1 }).collect();
+        exec::read(&mut jobs, depth, ctx)?;
+    }
+    Ok(())
 }
 
 /// A stream held in memory (resident, inline data).
 #[derive(Debug, Clone)]
 pub struct MemReader {
-    data: Vec<u8>,
+    data: Arc<[u8]>,
 }
 
 impl MemReader {
     pub fn new(data: Vec<u8>) -> MemReader {
-        MemReader { data }
+        MemReader { data: data.into() }
     }
 }
 
@@ -205,24 +550,63 @@ impl FileReader for MemReader {
         self.data.len() as u64
     }
 
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let out = clamp(self.len(), offset, buf);
-        let o = offset as usize;
-        out.copy_from_slice(&self.data[o..o + out.len()]);
-        Ok(out.len())
+    fn layout(&self, _: Range<u64>, _: &ReadContext) -> Result<Layout> {
+        let piece = Piece { logical: 0, length: self.len(), store: Store::Held { bytes: self.data.clone(), at: 0 } };
+        Ok(Layout { source: None, pieces: vec![piece] })
+    }
+}
+
+/// A stream laid out as a list of [`Piece`]s, found once when it is opened.
+#[derive(Debug)]
+pub struct PieceReader {
+    source: Option<DynSource>,
+    len: u64,
+    /// By logical offset, covering `0..len` without gaps or overlap.
+    pieces: Vec<Piece>,
+}
+
+impl PieceReader {
+    /// `pieces` on `source` (by logical offset, without overlap) cut at `len`, the ranges they
+    /// leave out holes. A piece overlapping the one before is left out.
+    pub fn new(source: Option<DynSource>, len: u64, mut pieces: Vec<Piece>) -> PieceReader {
+        pieces.sort_by_key(|p| p.logical);
+        let mut out = Vec::with_capacity(pieces.len() + 1);
+        let mut at = 0u64;
+        for mut p in pieces {
+            if p.logical < at || p.logical >= len || p.length == 0 {
+                continue;
+            }
+            if p.logical > at {
+                out.push(Piece { logical: at, length: p.logical - at, store: Store::Hole });
+            }
+            p.length = p.length.min(len - p.logical);
+            at = p.end();
+            out.push(p);
+        }
+        if len > at {
+            out.push(Piece { logical: at, length: len - at, store: Store::Hole });
+        }
+        PieceReader { source, len, pieces: out }
+    }
+}
+
+impl crate::sealed::Reader for PieceReader {}
+
+impl FileReader for PieceReader {
+    fn len(&self) -> u64 {
+        self.len
     }
 
-    fn segments(&self) -> Result<Vec<Segment>> {
-        Ok(if self.data.is_empty() {
-            Vec::new()
-        } else {
-            vec![Segment { logical: 0, length: self.len(), kind: SegmentKind::Inline }]
-        })
+    fn layout(&self, range: Range<u64>, _: &ReadContext) -> Result<Layout> {
+        let first = self.pieces.partition_point(|p| p.end() <= range.start);
+        let pieces = self.pieces[first..].iter().take_while(|p| p.logical < range.end).cloned().collect();
+        Ok(Layout { source: self.source.clone(), pieces })
     }
 }
 
 /// A stream mapped to volume ranges: [`Data`](SegmentKind::Data) segments read from the
-/// volume, the rest as zeros.
+/// volume, the rest as zeros, or failing as absent
+/// ([`with_absent_holes`](Self::with_absent_holes)).
 #[derive(Debug)]
 pub struct ExtentReader {
     src: DynSource,
@@ -311,7 +695,7 @@ fn zeroed(kind: &SegmentKind, physical: Option<u64>) -> SegmentKind {
 }
 
 /// Append `s` to `out`, joined to the last segment when it continues it (holes, unmapped
-/// zeros and absent ranges; data and zeros mapped contiguously).
+/// zeros, inline and absent ranges; data and zeros mapped contiguously).
 pub fn push_segment(out: &mut Vec<Segment>, s: Segment) {
     push(out, s);
 }
@@ -322,6 +706,7 @@ fn push(out: &mut Vec<Segment>, s: Segment) {
     {
         let joined = match (&last.kind, &s.kind) {
             (SegmentKind::Hole, SegmentKind::Hole)
+            | (SegmentKind::Inline, SegmentKind::Inline)
             | (SegmentKind::Absent, SegmentKind::Absent)
             | (SegmentKind::Zero { physical: None }, SegmentKind::Zero { physical: None }) => true,
             (SegmentKind::Data { physical: p }, SegmentKind::Data { physical: q })
@@ -345,149 +730,27 @@ impl FileReader for ExtentReader {
         self.len
     }
 
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let out = clamp(self.len, offset, buf);
-        let end = offset + out.len() as u64;
-        let first = self.segments.partition_point(|s| s.end() <= offset);
-        for s in &self.segments[first..] {
-            if s.logical >= end {
-                break;
-            }
-            let lo = offset.max(s.logical);
-            let hi = end.min(s.end());
-            let dst = &mut out[(lo - offset) as usize..(hi - offset) as usize];
-            match s.kind {
-                SegmentKind::Data { physical } => self.src.read_exact_at(physical + (lo - s.logical), dst)?,
-                SegmentKind::Absent => return Err(absent(lo)),
-                _ => dst.fill(0),
-            }
-        }
-        Ok(out.len())
-    }
-
-    fn segments(&self) -> Result<Vec<Segment>> {
-        Ok(self.segments.clone())
+    fn layout(&self, range: Range<u64>, _: &ReadContext) -> Result<Layout> {
+        let first = self.segments.partition_point(|s| s.end() <= range.start);
+        let pieces = (self.segments[first..].iter())
+            .take_while(|s| s.logical < range.end)
+            .map(|s| {
+                let store = match s.kind {
+                    SegmentKind::Data { physical } => Store::Data { physical },
+                    SegmentKind::Zero { physical } => Store::Zero { physical },
+                    SegmentKind::Absent => Store::Absent,
+                    _ => Store::Hole,
+                };
+                Piece { logical: s.logical, length: s.length, store }
+            })
+            .collect();
+        Ok(Layout { source: Some(self.src.clone()), pieces })
     }
 }
 
 /// The error of a read of an absent range at `offset`.
 pub fn absent(offset: u64) -> Error {
     Error::content_unavailable(format!("the data at offset {offset} is not on the volume (a dehydrated cloud file)"))
-}
-
-/// The chunks of a stream stored in fixed-size, separately encoded pieces (NTFS compression
-/// units, WOF chunks, APFS `decmpfs` blocks): what [`ChunkedReader`] decodes.
-pub trait Chunks: Send + Sync {
-    /// Bytes in the stream.
-    fn len(&self) -> u64;
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    /// Bytes of each chunk but the last (which may be shorter); not 0.
-    fn chunk_size(&self) -> u64;
-    /// Decode chunk `index` into `out` (its length: the chunk size, or less for the last).
-    fn decode(&self, index: u64, out: &mut [u8]) -> Result<()>;
-    /// Decode the chunks from `first` into `out`, one after another (whole chunks: the last
-    /// may be the stream's shorter one), for a read that covers them all. One
-    /// [`decode`](Chunks::decode) each by default; a driver whose chunks lie together reads
-    /// them in one go.
-    fn decode_many(&self, first: u64, out: &mut [u8]) -> Result<()> {
-        let size = usize::try_from(self.chunk_size()).map_err(|_| Error::limit("a chunk size"))?;
-        for (i, piece) in out.chunks_mut(size).enumerate() {
-            self.decode(first + i as u64, piece)?;
-        }
-        Ok(())
-    }
-    /// How the stream is stored ([`FileReader::segments`]).
-    fn segments(&self) -> Result<Vec<Segment>>;
-    /// [`FileReader::check`]: nothing to check by default.
-    fn check(&self, data: &[u8]) -> Result<()> {
-        let _ = data;
-        Ok(())
-    }
-}
-
-/// Decoded chunks a [`ChunkedReader`] keeps (bytes): enough for sequential reads of a few
-/// streams at once.
-const CHUNK_MEMO: usize = 1 << 20;
-
-/// A stream of separately encoded chunks, read at any offset: the whole chunks a read covers
-/// are decoded into its buffer together ([`Chunks::decode_many`]); a chunk it covers in part is
-/// decoded whole, and the last few such are kept (1 MiB in all).
-pub struct ChunkedReader<C> {
-    chunks: C,
-    memo: std::sync::Mutex<crate::memo::Lru<u64, Arc<Vec<u8>>>>,
-}
-
-impl<C> std::fmt::Debug for ChunkedReader<C> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChunkedReader").finish_non_exhaustive()
-    }
-}
-
-impl<C: Chunks> ChunkedReader<C> {
-    pub fn new(chunks: C) -> ChunkedReader<C> {
-        ChunkedReader { chunks, memo: std::sync::Mutex::new(crate::memo::Lru::new(CHUNK_MEMO)) }
-    }
-
-    fn chunk(&self, index: u64) -> Result<Arc<Vec<u8>>> {
-        if let Some(c) = self.memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&index) {
-            return Ok(c);
-        }
-        let size = self.chunks.chunk_size();
-        let start = index * size;
-        let n = usize::try_from(size.min(self.chunks.len() - start))
-            .map_err(|_| Error::limit(format!("a {size}-byte chunk")))?;
-        let mut out = vec![0u8; n];
-        self.chunks.decode(index, &mut out)?;
-        let out = Arc::new(out);
-        self.memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(index, out.clone(), n);
-        Ok(out)
-    }
-}
-
-impl<C: Chunks> crate::sealed::Reader for ChunkedReader<C> {}
-
-impl<C: Chunks> FileReader for ChunkedReader<C> {
-    fn len(&self) -> u64 {
-        self.chunks.len()
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let out = clamp(self.chunks.len(), offset, buf);
-        let size = self.chunks.chunk_size();
-        if size == 0 {
-            return Err(Error::corrupt("a stream of 0-byte chunks"));
-        }
-        let len = self.chunks.len();
-        let mut done = 0usize;
-        while done < out.len() {
-            let at = offset + done as u64;
-            let (index, within) = (at / size, (at % size) as usize);
-            // The whole chunks from here: straight into `out`.
-            let rest = (out.len() - done) as u64;
-            let whole = if at + rest >= len { len - at } else { rest / size * size };
-            if within == 0 && whole > 0 {
-                let n = whole as usize;
-                self.chunks.decode_many(index, &mut out[done..done + n])?;
-                done += n;
-                continue;
-            }
-            let c = self.chunk(index)?;
-            let n = (c.len() - within).min(out.len() - done);
-            out[done..done + n].copy_from_slice(&c[within..within + n]);
-            done += n;
-        }
-        Ok(done)
-    }
-
-    fn segments(&self) -> Result<Vec<Segment>> {
-        self.chunks.segments()
-    }
-
-    fn check(&self, data: &[u8]) -> Result<()> {
-        self.chunks.check(data)
-    }
 }
 
 #[cfg(test)]
@@ -509,7 +772,9 @@ mod tests {
             FileExtent::mapped(30, 300, 10),
         ];
         let r = ExtentReader::new(src(), 45, &extents, 1).unwrap();
-        let kinds: Vec<_> = r.segments().unwrap().into_iter().map(|s| (s.logical, s.length, s.kind)).collect();
+        let r: &dyn FileReader = &r;
+        let kinds: Vec<_> =
+            r.segments(NO_CONTEXT).unwrap().into_iter().map(|s| (s.logical, s.length, s.kind)).collect();
         assert_eq!(
             kinds,
             [
@@ -521,18 +786,19 @@ mod tests {
             ]
         );
         let mut buf = [0xAAu8; 64];
-        assert_eq!(r.read_at(5, &mut buf).unwrap(), 40);
+        assert_eq!(r.read_at(5, &mut buf, NO_CONTEXT).unwrap(), 40);
         assert_eq!(&buf[..5], &[105, 106, 107, 108, 109]);
         assert!(buf[5..25].iter().all(|&b| b == 0));
         assert_eq!(buf[25], 44);
-        assert_eq!(r.read_at(45, &mut buf).unwrap(), 0);
+        assert_eq!(r.read_at(45, &mut buf, NO_CONTEXT).unwrap(), 0);
 
         let v = ExtentReader::new(src(), 45, &extents, 1).unwrap().with_valid_length(35);
-        let segs = v.segments().unwrap();
+        let v: &dyn FileReader = &v;
+        let segs = v.segments(NO_CONTEXT).unwrap();
         assert_eq!(segs[3], Segment { logical: 30, length: 5, kind: SegmentKind::Data { physical: 300 } });
         assert_eq!(segs[4], Segment { logical: 35, length: 5, kind: SegmentKind::Zero { physical: Some(305) } });
         let mut b = [0xAAu8; 10];
-        v.read_exact_at(30, &mut b).unwrap();
+        v.read_exact_at(30, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b, [44, 45, 46, 47, 48, 0, 0, 0, 0, 0]);
         assert_eq!(extents_of(&segs)[1], FileExtent::mapped(10, 200, 10));
     }
@@ -541,48 +807,12 @@ mod tests {
     fn absent_ranges_fail_reads() {
         let extents = [FileExtent::mapped(0, 100, 10), FileExtent::mapped(20, 300, 10)];
         let r = ExtentReader::new(src(), 30, &extents, 0).unwrap().with_absent_holes();
-        assert_eq!(r.segments().unwrap()[1].kind, SegmentKind::Absent);
+        let r: &dyn FileReader = &r;
+        assert_eq!(r.segments(NO_CONTEXT).unwrap()[1].kind, SegmentKind::Absent);
         let mut b = [0u8; 10];
-        r.read_exact_at(0, &mut b).unwrap();
-        r.read_exact_at(20, &mut b).unwrap();
-        assert_eq!(r.read_exact_at(5, &mut b).unwrap_err().kind(), crate::ErrorKind::ContentUnavailable);
-    }
-
-    /// Chunks of 4 bytes, each its index repeated; counts its decodes.
-    struct Counted(std::sync::atomic::AtomicUsize);
-
-    impl Chunks for Counted {
-        fn len(&self) -> u64 {
-            10
-        }
-        fn chunk_size(&self) -> u64 {
-            4
-        }
-        fn decode(&self, index: u64, out: &mut [u8]) -> Result<()> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            out.fill(index as u8);
-            Ok(())
-        }
-        fn segments(&self) -> Result<Vec<Segment>> {
-            Ok(vec![Segment { logical: 0, length: 10, kind: SegmentKind::Encoded { physical: Vec::new() } }])
-        }
-    }
-
-    #[test]
-    fn chunks_decode_once_and_read_across() {
-        let r = ChunkedReader::new(Counted(0.into()));
-        let decodes = || r.chunks.0.load(std::sync::atomic::Ordering::Relaxed);
-        let mut b = [0xAAu8; 16];
-        // Chunk 0 in part (kept), 1 and the short last one whole (straight into the buffer).
-        assert_eq!(r.read_at(2, &mut b).unwrap(), 8);
-        assert_eq!(&b[..8], &[0, 0, 1, 1, 1, 1, 2, 2]);
-        assert_eq!(decodes(), 3);
-        r.read_exact_at(1, &mut b[..2]).unwrap();
-        assert_eq!(decodes(), 3);
-        // A part of chunk 1: decoded once more, then kept.
-        r.read_exact_at(5, &mut b[..2]).unwrap();
-        r.read_exact_at(6, &mut b[..2]).unwrap();
-        assert_eq!((&b[..2], decodes()), (&[1u8, 1][..], 4));
+        r.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
+        r.read_exact_at(20, &mut b, NO_CONTEXT).unwrap();
+        assert_eq!(r.read_exact_at(5, &mut b, NO_CONTEXT).unwrap_err().kind(), crate::ErrorKind::ContentUnavailable);
     }
 
     /// The blocks `mapped_blocks` hands over (offset, first byte, last byte), up to `stop`.
@@ -654,10 +884,11 @@ mod tests {
     #[test]
     fn memory_streams_read() {
         let r = MemReader::new(b"hello".to_vec());
+        let r: &dyn FileReader = &r;
         let mut b = [0u8; 8];
-        assert_eq!(r.read_at(1, &mut b).unwrap(), 4);
+        assert_eq!(r.read_at(1, &mut b, NO_CONTEXT).unwrap(), 4);
         assert_eq!(&b[..4], b"ello");
-        assert!(r.read_exact_at(3, &mut b).is_err());
-        assert_eq!(r.segments().unwrap()[0].kind, SegmentKind::Inline);
+        assert!(r.read_exact_at(3, &mut b, NO_CONTEXT).is_err());
+        assert_eq!(r.segments(NO_CONTEXT).unwrap()[0].kind, SegmentKind::Inline);
     }
 }

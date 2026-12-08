@@ -21,6 +21,7 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::u16_at;
 use fs_inspect_core::{Error, Finding, FindingKind, Integrity, Outcome, Result, Site, VerifyScope};
+use fs_inspect_io::NO_CONTEXT;
 
 /// The checks; damage is a finding, anything else stops them.
 pub(crate) fn verify(fs: &NtfsFs, _scope: &VerifyScope) -> Result<()> {
@@ -202,7 +203,7 @@ fn boot_copy(fs: &NtfsFs, integrity: &Integrity) -> Result<()> {
         return Ok(());
     }
     let site = Site::new(StructureKind::NtfsBootSector).at(at);
-    match src.read_vec(0, bps as usize).and_then(|a| Ok((a, src.read_vec(at, bps as usize)?))) {
+    match src.read_vec(0, bps as usize, NO_CONTEXT).and_then(|a| Ok((a, src.read_vec(at, bps as usize, NO_CONTEXT)?))) {
         Ok((a, b)) if a == b => integrity.checked(StructureKind::NtfsBootSector, bps),
         Ok((a, b)) => {
             let d = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(0);
@@ -369,7 +370,9 @@ mod tests {
             verified(faulty(backup..backup + 1)),
             vec![(StructureKind::NtfsBootSector, None, FindingKind::Unreadable, Outcome::Recovered)]
         );
-        let cut: DynSource = Arc::new(fs_inspect_io::MemSource::new(volume(P).read_vec(0, backup as usize).unwrap()));
+        let cut: DynSource = Arc::new(fs_inspect_io::MemSource::new(
+            volume(P).read_vec(0, backup as usize, fs_inspect_io::NO_CONTEXT).unwrap(),
+        ));
         let (ctx, found) = verifying();
         NtfsFs::open(cut, &ctx).unwrap().verify(&VerifyScope::default()).unwrap();
         assert_eq!(found.all(), vec![]);

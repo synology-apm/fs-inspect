@@ -4,9 +4,11 @@
 
 use fs_inspect_core::{ByteRange, ErrorKind, Result, StructureKind};
 use fs_inspect_disk::{ContainerFormat, Disk, DiskId, PartitionScheme, Scheme, Table, disk_id, open_container, scan};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::test_util::{Gate, GateSource};
-use fs_inspect_io::{BlockSource, DynSource, MemSource};
+use fs_inspect_io::{BlockSource, DynSource, MemSource, ReadContext, RunBuf, SourceError};
 use fs_inspect_testkit::disk::{self, DiskPart, TableKind, VhdxOptions};
+use std::ops::Range;
 use std::sync::Arc;
 
 const MIB: usize = 1 << 20;
@@ -28,7 +30,7 @@ fn sample_disk(len: usize) -> Vec<u8> {
 
 fn all_bytes(s: &dyn BlockSource) -> Vec<u8> {
     let mut b = vec![0u8; s.size() as usize];
-    s.read_exact_at(0, &mut b).unwrap();
+    s.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
     b
 }
 
@@ -75,10 +77,60 @@ fn a_cut_short_dynamic_image_is_missing_its_last_blocks() {
         bytes.truncate(cut);
         let disk = container(bytes).unwrap();
         let mut b = vec![0u8; 4096];
-        disk.source.read_exact_at(0, &mut b).unwrap();
+        disk.source.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b, d[..4096], "{name}");
-        let e = disk.source.read_exact_at(d.len() as u64 - 4096, &mut b).unwrap_err();
+        let e = disk.source.read_exact_at(d.len() as u64 - 4096, &mut b, NO_CONTEXT).unwrap_err();
         assert_eq!(e.kind(), fs_inspect_io::SourceErrorKind::DataMissing, "{name}: {e}");
+    }
+}
+
+struct Marker;
+
+/// The file of a container: logs each batch handed to it, and whether it carried a [`Marker`].
+#[derive(Debug)]
+struct Logged {
+    inner: MemSource,
+    batches: std::sync::Mutex<Vec<(usize, bool)>>,
+}
+
+impl BlockSource for Logged {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+        self.inner.read_exact_at(offset, buf, ctx)
+    }
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn read_batch(&self, runs: &mut [RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+        self.batches.lock().unwrap().push((runs.len(), ctx.get::<Marker>().is_some()));
+        fs_inspect_io::batch::read_each(self, runs, ctx)
+    }
+}
+
+/// A dynamic VHD and a VHDX hand a batch to their file as one, translated, its context kept:
+/// runs within a block, across an allocated and an unallocated block, and with two parts.
+#[test]
+fn a_dynamic_container_hands_a_batch_to_its_file_as_one() {
+    let d = sample_disk(4 * MIB);
+    let o = VhdxOptions { block_size: 1 << 20, ..Default::default() };
+    for (name, bytes) in [("vhd", disk::vhd_dynamic(&d, 512 << 10)), ("vhdx", disk::vhdx(&d, o))] {
+        let file = Arc::new(Logged { inner: MemSource::new(bytes), batches: Default::default() });
+        let disk = open_container(file.clone()).unwrap();
+        file.batches.lock().unwrap().clear();
+        let starts = [0u64, (MIB - 2048) as u64, (4 * MIB - 8192) as u64];
+        let mut bufs = [vec![0u8; 4096], vec![0u8; 4096], vec![0u8; 8192]];
+        let parts =
+            [vec![Range { start: 0, end: 4096 }], vec![Range { start: 0, end: 4096 }], vec![0..1024, 4096..8192]];
+        let mut runs: Vec<RunBuf<'_>> = (bufs.iter_mut().zip(&parts).zip(starts))
+            .map(|((buf, parts), offset)| RunBuf { offset, buf, parts })
+            .collect();
+        disk.source.read_batch(&mut runs, &ReadContext::new(Marker)).unwrap();
+        let batches = std::mem::take(&mut *file.batches.lock().unwrap());
+        assert!(matches!(batches.as_slice(), [(_, true)]), "{name}: {batches:?}");
+        for ((b, ps), at) in bufs.iter().zip(&parts).zip(starts) {
+            for p in ps {
+                assert_eq!(b[p.clone()], d[at as usize + p.start..at as usize + p.end], "{name} at {at}");
+            }
+        }
     }
 }
 

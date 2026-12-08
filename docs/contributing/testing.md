@@ -122,7 +122,7 @@ file aside, so a second one can rebuild it.
 | `coverage [--no-gate] [--clean] [--html] [--lcov PATH]` | to find what no test reaches (`test` runs it) | every test under branch coverage, the golden-file check, the files not fully covered and the gate ([Code coverage](#code-coverage)); `--no-gate` only reports, `--clean` also removes the dependencies' instrumented builds (each run rebuilds the workspace's own crates, so no earlier build's binary joins the report), `--html` writes the HTML report (`target/ci/llvm-cov/html/index.html`) even when the gate passes, `--lcov PATH` an lcov file too |
 | `gen [WHAT...]` | a change of what a generated file comes from | regenerates (default: all of them) `header` (`crates/fs-inspect-ffi/include/fs_inspect.h`), `bindings` (the Python binding's `__init__.py`, `_kinds.py`, `_errors.py`, `_aio.py`), `api` (`api/*.txt`), `parity` (`api/parity.toml`'s pending marks and leftovers), `notices` (`THIRD-PARTY-NOTICES.txt` and the Python package's copies of it and `LICENSE`; the release commit runs it, [api-stability.md](../api-stability.md#license-files)), `golden` (the tests with `UPDATE_GOLDEN=1`) ([api-stability.md](../api-stability.md#public-api-snapshots)). `lint` names the `gen` of a stale file |
 | `record-fixture <CAPTURE-DIR\|IMAGE> --fs FS --name NAME [--dir DIR] [--issue URL] [--what TEXT] [--checks LIST] [--force]` | a reported volume | the image into `fixtures/<fs>/<dir>/` with its README and manifest entries and its golden file ([Recording](#recording-and-re-recording-fixtures)) |
-| `act [--job NAME]... [--rebuild]` | a change to `ci.yml` | the workflow's Linux jobs (`lint`, `deps`, `tests`, `python`), or those `--job` (or `-j`) names, under [act](https://github.com/nektos/act) in Docker, actions from act's cache; `--rebuild` remakes the runner image |
+| `act [--job NAME]... [--rebuild]` | a change to `ci.yml` or `release.yml` | ci.yml's Linux jobs (`lint`, `deps`, `tests`, `python`), or those `--job` (or `-j`) names, under [act](https://github.com/nektos/act) in Docker, actions from act's cache; `-j build` release.yml's Linux build of the host's architecture, after the jobs it needs; `--rebuild` remakes the images |
 | `update [--check]` | refreshing the action pins | every action `uses:` to its repository's highest version tag, then `cargo update`; `--check` only reports ([.github/CLAUDE.md](../../.github/CLAUDE.md#pinning)) |
 | `dist [--target TRIPLE]` | a change to the release archives | the CLI and the C library with the header, `LICENSE`, `THIRD-PARTY-NOTICES.txt` and `README.md` as `<target>/dist/fs-inspect-<version>-<triple>.tar.gz` (`.zip` on Windows) and its `.sha256` |
 | `python-binding [--python EXE]` | a change to `crates/fs-inspect-py` (`test` runs it) | the Python binding built (testkit) into a venv per interpreter, `target/py/<tag>`, with the tools of its `requirements-dev.txt`; pytest, mypy --strict, stubtest, ruff (CI's `python` job: 3.12, 3.14, 3.14t on each OS) |
@@ -213,7 +213,10 @@ files not fully covered, least covered first (missed lines, missed branches, per
 figure against the gate. The figure counts lines and branches together: covered lines plus
 covered branches over all lines plus all branches. `test`'s `tests` job runs it with the gate
 on each OS; each measures the code it compiles (the OS-specific parts of `fs-inspect-host` and
-`fs-inspect-io` only where they build). A run that measures nothing fails the gate.
+`fs-inspect-io` only where they build). A run that measures nothing fails the gate. Two
+instrumented builds of one `#[unsafe(no_mangle)]` function would have the same name under
+different hashes, and the report keeps whichever binary it reads first; so `fs-inspect-ffi` has
+no unit-test build (`test = false`, why in its crate docs) and is tested through its C ABI.
 
 `[workspace.metadata.xtask]` of `Cargo.toml` holds the two settings:
 
@@ -273,9 +276,10 @@ The profiles of each test binary go to a pool of four files
   `export.rs`, `node_ids.rs`, `cache_cap.rs`, `cache_budget.rs`, `cancel.rs`, `catalog.rs`,
   `guest.rs`, `usage.rs`.
 - **CLI and C API**: `crates/fs-inspect-cli/tests/{map,disks,pool,browse,capture,options}.rs`;
-  `crates/fs-inspect-ffi/tests/{map,browse,catalog}.rs` (the C ABI called from Rust). The C
-  programs in `crates/fs-inspect-ffi/tests/c/` are built and run by `cargo xtask test` (its
-  `tests` job) ([ffi.md](../ffi.md#examples-and-tests)).
+  `crates/fs-inspect-ffi/tests/{map,browse,catalog,conventions,registry,reference_tables}.rs`
+  (the C ABI called from Rust; the crate has no unit tests). The C programs in
+  `crates/fs-inspect-ffi/tests/c/` are built and run by `cargo xtask test` (its `tests` job)
+  ([ffi.md](../ffi.md#examples-and-tests)).
 
 ## Hostile images
 

@@ -102,11 +102,12 @@ header = """/*
  *
  * Every call that may read takes an fs_inspect_cancel as its last parameter (NULL: none). A
  * call that reads nothing takes none: the _get_x functions, what is worked out from what a
- * handle holds (a map's _blocks, a layout's _ranges), and a read-ahead's _try_open, _is_kept,
- * _forget and _clear.
+ * handle holds (a map's _blocks, a layout's _ranges), fs_inspect_file_with_read_context, and
+ * a read-ahead's _is_kept, _forget and _clear.
  *   - A handle opened with a token (fs_inspect_disks_open, fs_inspect_volume_browse,
- *     fs_inspect_fs_open, fs_inspect_dir_open, fs_inspect_fs_walk, fs_inspect_fs_read_ahead_new)
- *     keeps it. Each later call on the handle stops when either the handle's token or the
+ *     fs_inspect_fs_open, fs_inspect_dir_open, fs_inspect_fs_walk, fs_inspect_fs_read_ahead_new,
+ *     fs_inspect_read_ahead_open) keeps it; fs_inspect_file_with_read_context's keeps its
+ *     file's. Each later call on the handle stops when either the handle's token or the
  *     call's own is triggered. The set's token covers everything read from its disks.
  *   - To stop a call from another thread: trigger its token, wait for the call to return, then
  *     free its handles.
@@ -115,7 +116,7 @@ header = """/*
  *
  * Each callback has a _fn typedef and returns fs_inspect_status, except release
  * (fs_inspect_release_fn), which returns nothing.
- *   - A source's callbacks (read_at, data_ranges, read_parts) run on any thread, up to its
+ *   - A source's callbacks (read_at, data_ranges, read_batch) run on any thread, up to its
  *     queue_depth at once. Their status says what happened.
  *   - A consuming callback (write, progress) runs on the calling thread. Any status
  *     but FS_INSPECT_OK stops the call with FS_INSPECT_E_CALLBACK.
@@ -167,7 +168,7 @@ exclude = ["FfiError", "FfiResult", "MetaFacets"]
 "FsInspectCatalog" = "fs_inspect_catalog"
 "FsInspectCatalogDisk" = "fs_inspect_catalog_disk"
 "FsInspectCatalogGroup" = "fs_inspect_catalog_group"
-"FsInspectCatalogProblem" = "fs_inspect_catalog_problem"
+"FsInspectCatalogMount" = "fs_inspect_catalog_mount"
 "FsInspectCatalogVolume" = "fs_inspect_catalog_volume"
 "FsInspectCloudFile" = "fs_inspect_cloud_file"
 "FsInspectCloudInfo" = "fs_inspect_cloud_info"
@@ -187,6 +188,7 @@ exclude = ["FfiError", "FfiResult", "MetaFacets"]
 "FsInspectDisks" = "fs_inspect_disks"
 "FsInspectDataRangesFn" = "fs_inspect_data_ranges_fn"
 "FsInspectEmitRangeFn" = "fs_inspect_emit_range_fn"
+"FsInspectEntryStat" = "fs_inspect_entry_stat"
 "FsInspectErrorLocation" = "fs_inspect_error_location"
 "FsInspectExportOptions" = "fs_inspect_export_options"
 "FsInspectExportProgressFn" = "fs_inspect_export_progress_fn"
@@ -195,6 +197,7 @@ exclude = ["FfiError", "FfiResult", "MetaFacets"]
 "FsInspectMemberArea" = "fs_inspect_member_area"
 "FsInspectFile" = "fs_inspect_file"
 "FsInspectFileExtent" = "fs_inspect_file_extent"
+"FsInspectFileRead" = "fs_inspect_file_read"
 "FsInspectFileExtents" = "fs_inspect_file_extents"
 "FsInspectFinding" = "fs_inspect_finding"
 "FsInspectFs" = "fs_inspect_fs"
@@ -219,6 +222,8 @@ exclude = ["FfiError", "FfiResult", "MetaFacets"]
 "FsInspectMember" = "fs_inspect_member"
 "FsInspectMembers" = "fs_inspect_members"
 "FsInspectMetadataReport" = "fs_inspect_metadata_report"
+"FsInspectMounts" = "fs_inspect_mounts"
+"FsInspectMountsProblem" = "fs_inspect_mounts_problem"
 "FsInspectNames" = "fs_inspect_names"
 "FsInspectNode" = "fs_inspect_node"
 "FsInspectNodeName" = "fs_inspect_node_name"
@@ -237,7 +242,8 @@ exclude = ["FfiError", "FfiResult", "MetaFacets"]
 "FsInspectReadEvent" = "fs_inspect_read_event"
 "FsInspectReadAtFn" = "fs_inspect_read_at_fn"
 "FsInspectReadEvents" = "fs_inspect_read_events"
-"FsInspectReadPartsFn" = "fs_inspect_read_parts_fn"
+"FsInspectReadBatchFn" = "fs_inspect_read_batch_fn"
+"FsInspectRun" = "fs_inspect_run"
 "FsInspectReleaseFn" = "fs_inspect_release_fn"
 "FsInspectRootInfo" = "fs_inspect_root_info"
 "FsInspectRoots" = "fs_inspect_roots"

@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 use fs_inspect_core::DiagnosticExt;
+use fs_inspect_io::NO_CONTEXT;
 pub mod codes;
 pub(crate) mod space;
 #[cfg(test)]
@@ -233,7 +234,7 @@ trait FatLike: std::fmt::Debug + Send + Sync {
     /// The files and directories, entries not understood reported to `warn`.
     fn tree(&self, warn: &mut dyn FnMut(String)) -> Result<Tree>;
     fn geometry(&self) -> space::Geometry;
-    fn consistency(&self) -> fs_inspect_core::Consistency;
+    fn consistency(&self) -> Result<fs_inspect_core::Consistency>;
 }
 
 impl FatLike for Opened<FatFs> {
@@ -252,7 +253,7 @@ impl FatLike for Opened<FatFs> {
     fn geometry(&self) -> space::Geometry {
         space::Geometry::fat(self)
     }
-    fn consistency(&self) -> fs_inspect_core::Consistency {
+    fn consistency(&self) -> Result<fs_inspect_core::Consistency> {
         Filesystem::consistency(&**self)
     }
 }
@@ -273,7 +274,7 @@ impl FatLike for Opened<ExFatFs> {
     fn geometry(&self) -> space::Geometry {
         space::Geometry::exfat(self)
     }
-    fn consistency(&self) -> fs_inspect_core::Consistency {
+    fn consistency(&self) -> Result<fs_inspect_core::Consistency> {
         Filesystem::consistency(&**self)
     }
 }
@@ -339,7 +340,7 @@ impl TypedScanner for FatScanner {
         ];
         // A volume left dirty may hold a write past ValidDataLength whose new length never
         // reached the entry set (the format side reports no zero then).
-        let dirty = !self.vol.consistency().is_clean();
+        let dirty = !self.vol.consistency()?.is_clean();
         if dirty {
             known_misses.push(Diagnostic::not_seen(KNOWN_MISS_DIRTY));
         }
@@ -376,7 +377,7 @@ fn upcase_stamp(cx: &ScanContext<'_>, tree: &crate::format::files::Tree) -> Resu
     let mut at = 0usize;
     for &(o, l) in &tree.upcase {
         let n = (l as usize).min(raw.len() - at);
-        cx.source.read_exact_at(o, &mut raw[at..at + n])?;
+        cx.source.read_exact_at(o, &mut raw[at..at + n], NO_CONTEXT)?;
         at += n;
     }
     let got = raw.iter().fold(0u32, |c, &b| c.rotate_right(1).wrapping_add(u32::from(b)));

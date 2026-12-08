@@ -5,6 +5,7 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::bytes::{u32_at, u64_at};
 use fs_inspect_core::checksum::crc32_raw;
 use fs_inspect_core::{Error, Result, StructureKind};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::BATCH_BYTES;
 
 const LABEL_ID: &[u8; 8] = b"LABELONE";
@@ -34,7 +35,7 @@ pub fn read_label(slot: &dyn fs_inspect_io::BlockSource) -> Result<Option<PvLabe
     if slot.size() < 4 * SECTOR {
         return Ok(None);
     }
-    let head = slot.read_vec(0, (4 * SECTOR) as usize)?;
+    let head = slot.read_vec(0, (4 * SECTOR) as usize, NO_CONTEXT)?;
     for s in 0..4u64 {
         let l = &head[(s * SECTOR) as usize..((s + 1) * SECTOR) as usize];
         if &l[..8] != LABEL_ID || &l[24..32] != LABEL_TYPE {
@@ -77,7 +78,7 @@ pub(super) fn read_mda(slot: &dyn fs_inspect_io::BlockSource, offset: u64, size:
     // An area up to a batch is read whole, its header and text in one request (when that
     // fails, piece by piece).
     let whole = if size <= BATCH_BYTES && offset.checked_add(size).is_some_and(|e| e <= slot.size()) {
-        match slot.read_vec(offset, size as usize) {
+        match slot.read_vec(offset, size as usize, NO_CONTEXT) {
             Err(e) if e.is_cancelled() => return Err(Error::cancelled()),
             r => r.ok(),
         }
@@ -87,7 +88,7 @@ pub(super) fn read_mda(slot: &dyn fs_inspect_io::BlockSource, offset: u64, size:
     let at = |o: u64, n: u64| -> Result<Vec<u8>> {
         match &whole {
             Some(a) => Ok(a[o as usize..(o + n) as usize].to_vec()),
-            None => Ok(slot.read_vec(offset + o, n as usize)?),
+            None => Ok(slot.read_vec(offset + o, n as usize, NO_CONTEXT)?),
         }
     };
     let h = at(0, MDA_HEADER)?;
@@ -124,7 +125,7 @@ pub(crate) fn damaged(slot: &dyn fs_inspect_io::BlockSource) -> Result<Vec<(Stru
     if slot.size() < 4 * SECTOR {
         return Ok(out);
     }
-    let head = slot.read_vec(0, (4 * SECTOR) as usize)?;
+    let head = slot.read_vec(0, (4 * SECTOR) as usize, NO_CONTEXT)?;
     for s in 0..4u64 {
         let l = &head[(s * SECTOR) as usize..((s + 1) * SECTOR) as usize];
         if &l[..8] == LABEL_ID
@@ -139,7 +140,7 @@ pub(crate) fn damaged(slot: &dyn fs_inspect_io::BlockSource) -> Result<Vec<(Stru
         if offset.checked_add(MDA_HEADER).is_none_or(|e| e > slot.size()) {
             continue;
         }
-        let h = slot.read_vec(offset, MDA_HEADER as usize)?;
+        let h = slot.read_vec(offset, MDA_HEADER as usize, NO_CONTEXT)?;
         if &h[4..20] != MDA_MAGIC {
             continue;
         }

@@ -51,10 +51,12 @@ The contract is in [design/browse.md](../design/browse.md#browsing); the code is
   allocated, generation; `IMMUTABLE`, `APPEND` and `COMPRESS` flags. A device's `rdev` is the
   kernel's `dev_t` (12:20), given as `(major << 32) | minor`.
 - **Content**: inline extents, plain extents, holes and prealloc (read as zero). Compressed
-  extents (zlib, lzo, zstd, inline ones included) are decoded per disk extent, with a 1 MiB
-  memo of the decoded result. Encrypted or otherwise encoded extents return `Unsupported` when
-  opened. A compressed file's segments are `Encoded` (the whole disk extent); on DUP the first
-  copy is read.
+  extents (zlib, lzo, zstd, inline ones included) are decoded a whole disk extent at a time,
+  once per read, an extent read in part kept for the open file's next reads
+  ([readers](../design/browse.md#content)). Encrypted or otherwise encoded extents return
+  `Unsupported` when opened. A compressed file's segments are `Encoded` (the whole disk
+  extent); on DUP the first copy is read, the second where it fails, and the segments are
+  `Copies`.
 - **Symbolic links**: the target is in an inline extent.
 - **Extended attributes**: `XATTR_ITEM`s (several entries with the same name hash share one
   item).

@@ -27,6 +27,7 @@ options! {
         symlinks: K<rx::Symlinks>,
         system: bool,
         xattrs: bool,
+        read_context: crate::opts::Context,
     }
 }
 
@@ -189,7 +190,7 @@ pub fn restore_metadata(
         return Err(crate::errors::invalid(py, format!("unknown metadata facets {facets:#x}")));
     }
     let facets = rx::MetaFacets::from_bits_truncate(facets);
-    let r = cancellable(py, cancel, |c| fs.restore_metadata(node.into(), path, facets, c)).py_err(py)?;
+    let r = cancellable(py, cancel, |c| fs.restore_metadata(node.into(), path, facets, c))?.py_err(py)?;
     Ok(MetadataReport { skipped: list(py, &r.skipped)? })
 }
 
@@ -257,11 +258,11 @@ pub fn export(
     let report = match sink {
         Sink::Dir(d) => {
             let dest = d.0.take(py)?;
-            crate::values::detached(py, || run(&mut rx::DirSink::new(dest)?, &mut on_progress))
+            crate::values::detached_reading(py, || run(&mut rx::DirSink::new(dest)?, &mut on_progress))
         }
         Sink::Tar(t) => {
             let dest = t.0.take(py)?;
-            crate::values::detached(py, || {
+            crate::values::detached_reading(py, || {
                 let mut s = rx::TarSink::new(create(&dest)?);
                 let r = run(&mut s, &mut on_progress)?;
                 s.into_inner().flush().map_err(|e| fs_inspect::Error::file("the tar file", e))?;
@@ -270,7 +271,7 @@ pub fn export(
         }
         Sink::Zip(z) => {
             let (dest, compression) = z.0.take(py)?;
-            crate::values::detached(py, || {
+            crate::values::detached_reading(py, || {
                 let mut s = rx::ZipSink::new(create(&dest)?, compression);
                 let r = run(&mut s, &mut on_progress)?;
                 s.into_inner().flush().map_err(|e| fs_inspect::Error::file("the zip file", e))?;
@@ -281,7 +282,7 @@ pub fn export(
     if let Some(e) = raised {
         return Err(e);
     }
-    let r = report.py_err(py)?;
+    let r = report?.py_err(py)?;
     Ok(ExportReport {
         files: r.files,
         dirs: r.dirs,

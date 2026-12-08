@@ -14,6 +14,7 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::{be_u32_at, bytes_at};
 use fs_inspect_core::{Error, Finding, FindingKind, Integrity, Outcome, Result, Role, Site, VerifyScope};
+use fs_inspect_io::NO_CONTEXT;
 use std::cell::Cell;
 
 /// `XFS_SB_FEAT_RO_COMPAT_*`.
@@ -70,7 +71,7 @@ pub(crate) fn verify(fs: &XfsFs, scope: &VerifyScope) -> Result<()> {
         Some(log) if fs.superblock().is_v5() => log.verify(integrity),
         Some(_) => Ok(()),
         None => {
-            match fs.log_state() {
+            match fs.log_state()? {
                 LogState::Missing => integrity
                     .not_covered(StructureKind::XfsLogRecord, "all: the log is on an external device not given"),
                 s => integrity.not_covered(StructureKind::XfsLogRecord, &format!("all: {s:?}")),
@@ -102,7 +103,7 @@ fn secondary_superblocks(fs: &XfsFs) -> Result<()> {
     for agno in 1..sb.agcount {
         let Some(at) = g.ag_byte(agno, 0) else { continue };
         let site = Site::new(StructureKind::XfsSuperblock).at(at).id(agno.into());
-        let read = fs.source().read_vec(at, ss).and_then(|b| {
+        let read = fs.source().read_vec(at, ss, NO_CONTEXT).and_then(|b| {
             if &bytes_at::<4>(&b, 0)? == SB_MAGIC { Ok(b) } else { Err(Error::corrupt("no XFSB magic")) }
         });
         let mark = g.integrity.damage_mark();
@@ -135,7 +136,7 @@ fn ag(fs: &XfsFs, agno: u32) -> Result<()> {
     let integrity = &g.integrity;
     let ss = u64::from(sb.sectsize);
     let start = g.ag_byte(agno, 0).ok_or_else(|| Error::corrupt(format!("xfs: AG {agno} outside the file system")))?;
-    let header = |n: u64| fs.source().read_vec(start + n * ss, ss as usize);
+    let header = |n: u64| fs.source().read_vec(start + n * ss, ss as usize, NO_CONTEXT);
     let ro = sb.features_ro_compat;
 
     let site = Site::new(StructureKind::XfsAgf).at(start + ss).id(agno.into());
@@ -290,7 +291,7 @@ mod tests {
 
     fn image() -> Vec<u8> {
         let src = fs_inspect_testkit::SparseSource::open(fs_inspect_testkit::fixture("xfs/linux/xfs-rmap.fsbs"));
-        src.read_vec(0, src.size() as usize).unwrap()
+        src.read_vec(0, src.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
     }
 
     fn verified(img: Vec<u8>) -> Arc<Findings> {
@@ -443,7 +444,7 @@ mod tests {
     #[test]
     fn a_v4_volume_checks_what_it_has() {
         let src = fs_inspect_testkit::SparseSource::open(fs_inspect_testkit::fixture("xfs/linux/xfs-v4.fsbs"));
-        let img = src.read_vec(0, src.size() as usize).unwrap();
+        let img = src.read_vec(0, src.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap();
         let found = verified(img.clone());
         assert_eq!(found.all(), vec![]);
         let crc_kinds =

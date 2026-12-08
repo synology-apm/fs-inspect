@@ -23,19 +23,23 @@ use crate::format::inode::{EA_INODE_FL, INLINE_DATA_FL, Inode};
 use crate::format::sb::incompat;
 use crate::format::xattr::{self, Value};
 use fs_inspect_core::RootId;
+use fs_inspect_core::ahead_infos::{InfosAhead, node_infos_ahead};
 use fs_inspect_core::bytes::slice;
 use fs_inspect_core::files::all_physical;
 use fs_inspect_core::memo::Lru;
+use fs_inspect_core::ns::OpenReaders;
 use fs_inspect_core::ns::kit;
 use fs_inspect_core::range::sort_coalesce;
 use fs_inspect_core::read::{ExtentReader, FileReader, MemReader};
 use fs_inspect_core::{
-    ByteRange, DirEntry, Error, Hold, LinkTarget, Name, NameMatch, Namespace, NodeFlags, NodeId, NodeInfo, NodeKind,
-    Result, RootInfo, Stat, StreamId, Times, Timestamp, UnixMode, Want, Xattr,
+    ByteRange, DirEntry, EntryStat, Error, Found, Hold, InfoSink, LinkTarget, Name, NameMatch, Namespace, NodeFlags,
+    NodeId, NodeInfo, NodeKind, Result, RootInfo, Stat, StreamId, Times, Timestamp, UnixMode, Want, Xattr,
 };
 use fs_inspect_core::{DirEntryExt, NodeInfoExt, RootInfoExt, StatExt, WantExt, XattrExt};
 use fs_inspect_core::{TimesExt, UnixModeExt};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -48,8 +52,6 @@ const APPEND_FL: u32 = 0x20;
 const XATTR_SIZE_MAX: u64 = 1 << 16;
 /// `PATH_MAX`: the longest symlink target.
 const PATH_MAX: u64 = 4096;
-/// Nodes [`Namespace::node_infos`] reads the inodes of together.
-const BATCH_NODES: usize = 4096;
 
 /// Inode table blocks as read (unchecked: each inode taken from one is checked as a read
 /// does), by block, for a call of [`Namespace::node_infos`] or the calls of a walk
@@ -136,13 +138,7 @@ impl ExtFs {
         info.link = want.then(Want::LINK, || self.link(ino, kind, i, raw));
         info.streams = want.then(Want::STREAMS, || Ok(kit::main_stream(kind, i.size)));
         info.names = want.then(Want::NAMES, || Err(Error::unsupported(format!("the names of ext node {node}"))));
-        if want.contains(Want::OPEN) {
-            info.readers = info
-                .streams_to_open()
-                .into_iter()
-                .map(|s| (s, main_only(node, s).and_then(|()| self.reader(node, ino, i, raw))))
-                .collect();
-        }
+        info.open_readers(want, |s| main_only(node, s).and_then(|()| self.reader(node, ino, i, raw)));
         info
     }
 
@@ -347,6 +343,83 @@ fn time(t: u32, extra: Option<u32>) -> Timestamp {
 
 impl fs_inspect_core::sealed::Ns for ExtFs {}
 
+/// The read-ahead of [`Namespace::node_infos`]: the inode table blocks of a call, kept in the
+/// hold's cache while one lives (else in the call's own); the volume has one root.
+struct Ahead<'n>(&'n Arc<ExtFs>);
+
+impl fs_inspect_core::sealed::Ahead for Ahead<'_> {}
+
+impl InfosAhead for Ahead<'_> {
+    type Ns = ExtFs;
+    type Root<'a>
+        = Arc<BlockCache>
+    where
+        Self: 'a;
+    type Block = u64;
+    type Batch<'a>
+        = HashMap<u64, Arc<[u8]>>
+    where
+        Self: 'a;
+
+    fn ns(&self) -> &Arc<ExtFs> {
+        self.0
+    }
+
+    fn root(&self, _: RootId) -> Result<Arc<BlockCache>> {
+        Ok(self.0.held.get().unwrap_or_default())
+    }
+
+    /// Each inode's table block; none for one that cannot be placed.
+    fn blocks(&self, _: &Arc<BlockCache>, ids: &[u64], _: Want) -> Result<Vec<Vec<(u64, u64)>>> {
+        let bs = self.0.volume().geo.block_size;
+        Ok(ids
+            .iter()
+            .map(|&id| self.0.place(NodeId::new(0, id)).map(|(_, blk, _)| vec![(blk, bs)]).unwrap_or_default())
+            .collect())
+    }
+
+    /// The blocks the cache keeps taken, the others read whole, in disk order, and kept.
+    fn read(&self, cache: &Arc<BlockCache>, blocks: &[u64]) -> Result<HashMap<u64, Arc<[u8]>>> {
+        let vol = self.0.volume();
+        let mut got = HashMap::with_capacity(blocks.len());
+        let mut items = Vec::new();
+        {
+            let mut kept = cache.lock();
+            for &blk in blocks {
+                match kept.get(&blk) {
+                    Some(b) => {
+                        got.insert(blk, b);
+                    }
+                    None => items.extend(vol.block_offset(blk).ok().map(|at| (at, vol.geo.block_size, blk))),
+                }
+            }
+        }
+        read_runs::<_, Error>(&*vol.src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |blk, b| {
+            if let Some(b) = b {
+                let b: Arc<[u8]> = b.into();
+                cache.lock().insert(blk, b.clone(), b.len());
+                got.insert(blk, b);
+            }
+            Ok(())
+        })?;
+        Ok(got)
+    }
+
+    fn info(&self, _: &Arc<BlockCache>, batch: &HashMap<u64, Arc<[u8]>>, node: NodeId, want: Want) -> Result<NodeInfo> {
+        let fs = self.0;
+        let read = fs.place(node).ok().and_then(|(ino, blk, at)| Some((ino, blk, at, batch.get(&blk)?)));
+        let (ino, i, raw) = match read {
+            Some((ino, blk, at, b)) => {
+                let raw = slice(b, at, fs.volume().geo.inode_size as usize)?.to_vec();
+                fs.in_use(ino, blk, raw)?
+            }
+            // Not placed, or its block did not read with the others: alone, its error its own.
+            None => fs.node(node)?,
+        };
+        Ok(fs.info(node, ino, &i, &raw, want))
+    }
+}
+
 impl Namespace for ExtFs {
     fn roots(&self) -> Result<Vec<RootInfo>> {
         Ok(vec![RootInfo::main(NodeId::new(0, u64::from(ROOT_INO)))])
@@ -357,55 +430,11 @@ impl Namespace for ExtFs {
         Ok(self.info(node, ino, &i, &raw, want.without(Want::OPEN)))
     }
 
-    /// The inodes of `BATCH_NODES` nodes at a time read together, in disk order; one that
-    /// does not read with the others (or cannot be placed) is read alone.
-    fn node_infos(
-        self: Arc<Self>,
-        nodes: &[NodeId],
-        want: Want,
-        f: &mut dyn FnMut(usize, Result<NodeInfo>) -> ControlFlow<()>,
-    ) -> Result<()> {
-        let vol = self.volume();
-        let bs = vol.geo.block_size;
-        let held = self.held.get();
-        let cache = held.unwrap_or_default();
-        let alone = |node: NodeId| self.node(node).map(|(ino, i, raw)| self.info(node, ino, &i, &raw, want));
-        for (c, chunk) in nodes.chunks(BATCH_NODES).enumerate() {
-            let base = c * BATCH_NODES;
-            let placed: Vec<Option<(u32, u64, usize)>> = chunk.iter().map(|&n| self.place(n).ok()).collect();
-            // The inode table blocks of the batch not kept yet, read whole and together (those
-            // kept now the most recently used, so the ones read do not push them out).
-            let mut blocks: Vec<u64> = placed.iter().flatten().map(|p| p.1).collect();
-            blocks.sort_unstable();
-            blocks.dedup();
-            let need: Vec<u64> = {
-                let mut m = cache.lock();
-                blocks.into_iter().filter(|b| m.get(b).is_none()).collect()
-            };
-            let items = need.into_iter().filter_map(|b| Some((vol.block_offset(b).ok()?, bs, b))).collect();
-            read_runs::<_, Error>(&*vol.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |blk, b| {
-                if let Some(b) = b {
-                    cache.lock().insert(blk, b.into(), b.len());
-                }
-                Ok(())
-            })?;
-            for (k, (&node, p)) in chunk.iter().zip(placed).enumerate() {
-                let kept = p.and_then(|(ino, blk, at)| Some((ino, blk, at, cache.lock().get(&blk)?)));
-                let info = match kept {
-                    Some((ino, blk, at, b)) => slice(&b, at, vol.geo.inode_size as usize)
-                        .map_err(Error::from)
-                        .and_then(|raw| self.in_use(ino, blk, raw.to_vec()))
-                        .map(|(ino, i, raw)| self.info(node, ino, &i, &raw, want)),
-                    // Not placed, or its block did not read with the others: alone, its error
-                    // its own.
-                    None => alone(node),
-                };
-                if f(base + k, info).is_break() {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
+    /// In inode order, the inode table blocks holding a batch's inodes read together first
+    /// ([`InfosAhead`]); one that does not read with the others (or cannot be placed) is read
+    /// alone.
+    fn node_infos(self: Arc<Self>, nodes: &[NodeId], want: Want, sink: &mut InfoSink<'_>) -> Result<()> {
+        node_infos_ahead(&Ahead(&self), nodes, want, sink)
     }
 
     /// One inode table block cache for the calls of [`node_infos`](Self::node_infos) while the
@@ -420,10 +449,10 @@ impl Namespace for ExtFs {
     }
 
     /// Entries handed on as each directory block is parsed; after a break no block is read.
-    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()> {
         let (ino, i, raw) = self.node(dir)?;
         self.dir_entries(ino, &i, &raw, &mut |e| {
-            if e.name == b"." || e.name == b".." { ControlFlow::Continue(()) } else { f(self.entry(&e)) }
+            if e.name == b"." || e.name == b".." { ControlFlow::Continue(()) } else { f(self.entry(&e), None) }
         })?
         .map(|_| ())
         .ok_or_else(|| Error::invalid_argument(format!("ext node {dir} is not a directory")))
@@ -431,7 +460,7 @@ impl Namespace for ExtFs {
 
     /// Through the htree when the directory has one that can answer (a miss there is the
     /// answer); otherwise, or when it is damaged, every entry gone through.
-    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
         let (ino, i, raw) = self.node(dir)?;
         if !i.is_dir() {
             return Ok(None);
@@ -442,17 +471,17 @@ impl Namespace for ExtFs {
             }
             if let Some(c) = self.fc().dirs.get(&ino) {
                 if let Some(&e) = c.names.get(&*bytes) {
-                    return Ok(e.map(|(ino, file_type)| self.entry(&Entry { name: &bytes, ino, file_type })));
+                    return Ok(e.map(|(ino, file_type)| (self.entry(&Entry { name: &bytes, ino, file_type }), None)));
                 }
                 if c.fresh.is_some() {
                     return Ok(None);
                 }
             }
-            if let Some(found) = self.dx_lookup(ino, &i, &bytes, |e| self.entry(&e))? {
+            if let Some(found) = self.dx_lookup(ino, &i, &bytes, |e| (self.entry(&e), None))? {
                 return Ok(found);
             }
         }
-        self.linear_lookup(ino, &i, &raw, name)
+        Ok(self.linear_lookup(ino, &i, &raw, name)?.map(|e| (e, None)))
     }
 
     fn read_xattr(&self, node: NodeId, name: &Name) -> Result<Option<Vec<u8>>> {

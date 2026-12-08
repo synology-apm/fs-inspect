@@ -8,7 +8,7 @@
 //! to 4 bytes; four zero bytes end the list.
 //!
 //! POSIX ACLs are stored in ext4's own compact form (version 1, then entries of tag and
-//! permissions, with an id only for the named user and group ones); [`acl`] turns them into
+//! permissions, with an id only for the named user and group ones); [`acl()`] turns them into
 //! the extended attribute form.
 
 use fs_inspect_core::StructureKind;

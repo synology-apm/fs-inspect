@@ -14,6 +14,11 @@
 //! The rules of an async class: its iterators are async iterators under the token they were
 //! made with (cancelling an await of the iteration cancels it); what closes has `aclose()`
 //! and is an async context manager, never a `close()`; no call blocks the event loop.
+//!
+//! Whether a native call may wait for a read is the binding's to say (it detaches through
+//! `detached_reading` or not); a `Now` method claims it does not. The binding's tests call
+//! every member of each async class that is not a coroutine on the event loop's thread, so a
+//! wrong claim fails them.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -23,7 +28,7 @@ use std::fmt::Write as _;
 enum Mode {
     /// It blocks: awaited on the runner's threads.
     Run,
-    /// It returns at once: called on the caller's thread.
+    /// It returns at once, waiting for no read: called on the caller's thread.
     Now,
     /// Written by hand in [`special`] (or left out: an iterator's or context manager's own
     /// methods, which the async class has in their async form).
@@ -48,7 +53,7 @@ const AIO: &[(&str, &[(&str, Mode)])] = &[
     ("Fs", &[("dir", Hand), ("walker", Hand), ("read_ahead", Now), ("export", Hand)]),
     ("DirCursor", &[("seek", Run)]),
     ("Walker", &[("skip", Now)]),
-    ("ReadAhead", &[("try_open", Now), ("is_kept", Now), ("forget", Run), ("clear", Run)]),
+    ("ReadAhead", &[("is_kept", Now), ("forget", Now), ("clear", Now)]),
 ];
 
 /// Classes written whole in [`special`]: not in the stub (`File` is the package's own).
@@ -160,7 +165,7 @@ fn special(class: &str) -> Option<String> {
                 return
             try:
                 progress(p)
-            except BaseException as e:
+            except BaseException as e:  # noqa: BLE001 - raised again by hook(), on the export's thread
                 failed.append(e)
 
         def hook(p: Progress) -> None:
@@ -204,6 +209,10 @@ class AsyncFile:
         """The file's metadata."""
         return self.sync.stat
 
+    def with_read_context(self, context: object, /) -> AsyncFile:
+        """``File.with_read_context``, on the same runner: it reads nothing."""
+        return AsyncFile(self.sync.with_read_context(context), self.runner)
+
     async def read(self, size: int = -1, /) -> bytes:
         """Up to ``size`` bytes from the position (``-1``: the rest, read at once)."""
         left = max(self.sync.size - self.sync.tell(), 0)
@@ -234,6 +243,10 @@ class AsyncFile:
         """Reads into ``buf`` from byte ``offset`` and returns how many bytes it read (fewer
         only at the end). The position does not move."""
         return await self.runner.run_cancellable(self.sync.read_at, offset, buf)
+
+    async def read_ranges(self, reads: Sequence[tuple[int, Buffer]], /) -> None:
+        """``File.read_ranges`` on the runner."""
+        await self.runner.run_cancellable(self.sync.read_ranges, reads)
 
     async def extents(self) -> list[FileExtent]:
         """Where the stream's bytes are, in order, covering it."""

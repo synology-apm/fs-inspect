@@ -28,6 +28,7 @@ use crate::{Container, LogicalDef, Member, MemberRole, Readability, Slot, SlotHi
 use fs_inspect_core::DiagnosticExt;
 use fs_inspect_core::bytes::{be_u16_at, be_u32_at, be_u64_at};
 use fs_inspect_core::{ByteRange, DiagCode, Diagnostic, Error, Limits, Result};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{BlockSource, DynSource};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -211,7 +212,7 @@ pub fn parse_vblk(b: &[u8]) -> Option<Vblk> {
 /// Where the `VMDB` header is (bytes after the database's start), as a `TOCBLOCK` in the
 /// database's first sectors says (its `config` entry, in sectors).
 fn vmdb_offset(disk: &dyn BlockSource, base: u64, sector: u64) -> Result<u64> {
-    let head = disk.read_vec(base, (4 * sector) as usize)?;
+    let head = disk.read_vec(base, (4 * sector) as usize, NO_CONTEXT)?;
     for toc in head.as_chunks::<512>().0.iter().filter(|b| b.starts_with(b"TOCBLOCK")) {
         for e in [0x24, 0x46] {
             if toc.get(e..e + 8).is_some_and(|n| n.starts_with(b"config\0")) {
@@ -229,7 +230,7 @@ fn vmdb_offset(disk: &dyn BlockSource, base: u64, sector: u64) -> Result<u64> {
 pub fn read_database(disk: &dyn BlockSource, config_start: u64, sector: u64) -> Result<Vec<Vblk>> {
     let base = config_start.checked_mul(sector).ok_or_else(|| Error::corrupt("LDM database past 2^64"))?;
     let at = base + vmdb_offset(disk, base, sector)?;
-    let vmdb = disk.read_vec(at, 512)?;
+    let vmdb = disk.read_vec(at, 512, NO_CONTEXT)?;
     if &vmdb[..4] != b"VMDB" {
         return Err(Error::corrupt("LDM database without VMDB"));
     }
@@ -243,7 +244,7 @@ pub fn read_database(disk: &dyn BlockSource, config_start: u64, sector: u64) -> 
     if count > MAX_VBLKS {
         return Err(Error::limit(format!("LDM database with {count} records")));
     }
-    let bytes = disk.read_vec(at + offset, count * size)?;
+    let bytes = disk.read_vec(at + offset, count * size, NO_CONTEXT)?;
     let mut out = Vec::new();
     // Fragments: group -> (count, pieces by index).
     type Pieces = (u16, Vec<Option<Vec<u8>>>);
@@ -321,7 +322,7 @@ pub fn assemble(
             }
         }
         let mut err = None;
-        let ph = candidates.into_iter().find_map(|(at, ss)| match disk.read_vec(at, 512) {
+        let ph = candidates.into_iter().find_map(|(at, ss)| match disk.read_vec(at, 512, NO_CONTEXT) {
             Ok(b) => parse_privhead(&b, ss),
             Err(e) => {
                 err.get_or_insert(e);

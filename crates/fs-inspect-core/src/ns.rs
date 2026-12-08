@@ -314,6 +314,45 @@ impl DirEntry {
     }
 }
 
+/// An entry as a driver finds it ([`Namespace::read_dir`], [`Namespace::lookup`]): the entry,
+/// and the [`EntryStat`] its directory keeps of it where it keeps one.
+pub type Found = (DirEntry, Option<EntryStat>);
+
+/// What a listing shows of an entry (`DirOptions::entry_stat`, which says where it comes from):
+/// its size, times, attributes and presence. NTFS refreshes its directories' copies lazily, so
+/// there an entry stat can lag the node's [`Stat`]: what must be exact (an export's sizes) uses
+/// [`Want::STAT`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct EntryStat {
+    pub kind: NodeKind,
+    /// Bytes of the main data stream.
+    pub size: u64,
+    /// Bytes allocated to it on the volume, where the file system says. An NTFS copy counts
+    /// the main data stream alone (a resident one rounded up to 8 bytes), where `Stat` counts
+    /// every data stream.
+    pub allocated: Option<u64>,
+    pub times: Times,
+    pub unix: Option<UnixMode>,
+    pub windows: Option<WinAttrs>,
+    /// Exact: an entry whose directory knows it only as a cloud file has it from its record.
+    pub presence: Presence,
+}
+
+impl From<&Stat> for EntryStat {
+    fn from(s: &Stat) -> EntryStat {
+        EntryStat {
+            kind: s.kind,
+            size: s.size,
+            allocated: s.allocated,
+            times: s.times,
+            unix: s.unix,
+            windows: s.windows,
+            presence: s.presence(),
+        }
+    }
+}
+
 /// [`DirEntry`]'s constructor, for the drivers: an extension point without a stability
 /// promise (the facade's `unstable`).
 pub trait DirEntryExt: Sized {
@@ -960,6 +999,35 @@ impl NodeInfoExt for NodeInfo {
     }
 }
 
+/// How a driver fills [`NodeInfo::readers`]: not part of the API (the facade does not export
+/// it).
+#[doc(hidden)]
+pub trait OpenReaders: crate::sealed::Info {
+    /// With [`Want::OPEN`] in `want`, the readers of the streams
+    /// [`streams_to_open`](NodeInfo::streams_to_open) names, each from `open`; nothing otherwise.
+    fn open_readers(&mut self, want: Want, open: impl FnMut(StreamId) -> Result<Box<dyn FileReader>>);
+}
+
+#[doc(hidden)]
+impl crate::sealed::Info for NodeInfo {}
+
+#[doc(hidden)]
+impl OpenReaders for NodeInfo {
+    fn open_readers(&mut self, want: Want, mut open: impl FnMut(StreamId) -> Result<Box<dyn FileReader>>) {
+        if want.contains(Want::OPEN) {
+            self.readers = self.streams_to_open().into_iter().map(|s| (s, open(s))).collect();
+        }
+    }
+}
+
+/// Node `node`'s [`Namespace::node_info`], its readers ([`Want::OPEN`]) from
+/// [`Namespace::open`]: what a driver gives a node it has no record of its own for.
+pub fn node_info_opened<N: Namespace + ?Sized>(ns: &Arc<N>, node: NodeId, want: Want) -> Result<NodeInfo> {
+    let mut info = ns.node_info(node, want)?;
+    info.open_readers(want, |s| ns.clone().open(node, s));
+    Ok(info)
+}
+
 impl NodeInfo {
     /// The streams [`Want::OPEN`] opens of this node: none unless it is a regular file; its
     /// main one, or every stream listed when [`streams`](Self::streams) were read.
@@ -1038,6 +1106,41 @@ impl<T: Default + Send + Sync + 'static> Held<T> {
     }
 }
 
+/// Where [`Namespace::node_infos`] hands each node's info: the caller's `f(index, info)`, which
+/// a cancel never reaches.
+pub struct InfoSink<'a> {
+    f: &'a mut dyn FnMut(usize, Result<NodeInfo>) -> ControlFlow<()>,
+}
+
+impl<'a> InfoSink<'a> {
+    /// A sink handing each info to `f` until it breaks.
+    pub fn new(f: &'a mut dyn FnMut(usize, Result<NodeInfo>) -> ControlFlow<()>) -> InfoSink<'a> {
+        InfoSink { f }
+    }
+
+    /// Hands node `i`'s `info` to the caller, and what the caller says next. A cancel, as the
+    /// info's error or as one of its readers' ([`Want::OPEN`]), is not handed: it is the `Err`
+    /// that ends the call.
+    #[must_use = "a break or a cancel ends the call"]
+    pub fn give(&mut self, i: usize, info: Result<NodeInfo>) -> Result<ControlFlow<()>> {
+        let cancel = match &info {
+            Err(e) if e.is_cancelled() => Some(e.clone()),
+            Ok(info) => info.readers.iter().find_map(|(_, r)| r.as_ref().err().filter(|e| e.is_cancelled()).cloned()),
+            Err(_) => None,
+        };
+        match cancel {
+            Some(e) => Err(e),
+            None => Ok((self.f)(i, info)),
+        }
+    }
+}
+
+impl fmt::Debug for InfoSink<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InfoSink")
+    }
+}
+
 /// Browsing a file system. See the [module](self) documentation.
 pub trait Namespace: crate::sealed::Ns + Send + Sync {
     /// The roots, the first the main one. Like [`Driver::open`](crate::Driver), reads a few
@@ -1048,25 +1151,16 @@ pub trait Namespace: crate::sealed::Ns + Send + Sync {
     /// [`node_infos`](Self::node_infos)), from one read of its record.
     fn node_info(&self, node: NodeId, want: Want) -> Result<NodeInfo>;
 
-    /// [`node_info`](Self::node_info) of each of `nodes`, passed to `f(index, info)` until `f`
-    /// breaks. The order is not defined: a driver reads the nodes a batch at a time, in the
-    /// order their records are on the volume. With [`Want::OPEN`] each regular file is opened
-    /// too. An error of one node is passed with that node; an error returned ends the call.
-    fn node_infos(
-        self: Arc<Self>,
-        nodes: &[NodeId],
-        want: Want,
-        f: &mut dyn FnMut(usize, Result<NodeInfo>) -> ControlFlow<()>,
-    ) -> Result<()> {
+    /// [`node_info`](Self::node_info) of each of `nodes`, given to `sink` with its index
+    /// until the caller breaks. The order is not defined: a driver reads the nodes a
+    /// batch at a time, in the order their records are on the volume. With [`Want::OPEN`] each
+    /// regular file is opened too. A cancel ends the call ([`InfoSink::give`]); any other error
+    /// of one node is given with that node. A driver that reads blocks of a shared structure
+    /// for its infos implements it with
+    /// [`node_infos_ahead`](crate::ahead_infos::node_infos_ahead).
+    fn node_infos(self: Arc<Self>, nodes: &[NodeId], want: Want, sink: &mut InfoSink<'_>) -> Result<()> {
         for (i, &node) in nodes.iter().enumerate() {
-            let info = self.node_info(node, want).map(|mut info| {
-                if want.contains(Want::OPEN) {
-                    info.readers =
-                        info.streams_to_open().into_iter().map(|s| (s, self.clone().open(node, s))).collect();
-                }
-                info
-            });
-            if f(i, info).is_break() {
+            if sink.give(i, node_info_opened(&self, node, want))?.is_break() {
                 break;
             }
         }
@@ -1096,8 +1190,9 @@ pub trait Namespace: crate::sealed::Ns + Send + Sync {
     }
 
     /// The entries of directory `dir` through `f`, until it breaks, in the order they are on
-    /// the volume. See the [module](self) documentation for errors and order.
-    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()>;
+    /// the volume, each with the [`EntryStat`] its directory keeps of it where it keeps one
+    /// (else `None`). See the [module](self) documentation for errors and order.
+    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()>;
 
     /// Whether [`read_dir_after`](Self::read_dir_after) starts a listing past an entry
     /// instead of reading the directory from its start. ReFS does, because its directories
@@ -1114,14 +1209,20 @@ pub trait Namespace: crate::sealed::Ns + Send + Sync {
     /// where [`resumes_listing`](Self::resumes_listing); elsewhere
     /// [`Unsupported`](crate::ErrorKind::Unsupported).
     #[doc(hidden)]
-    fn read_dir_after(&self, dir: NodeId, after: &Name, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir_after(
+        &self,
+        dir: NodeId,
+        after: &Name,
+        f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>,
+    ) -> Result<()> {
         let _ = (after, f);
         Err(Error::unsupported(format!("listing node {dir} from an entry")))
     }
 
     /// The entry `name` of directory `dir`, compared the way the file system does (without
-    /// case where it does); `None` when there is none or `dir` is not a directory.
-    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>>;
+    /// case where it does), as [`read_dir`](Self::read_dir) gives it; `None` when there is
+    /// none or `dir` is not a directory.
+    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>>;
 
     /// The value of extended attribute `name` of `node`, whatever its size (`None`: it has
     /// none of that name). POSIX ACLs in the form of Linux's attributes ([`crate::acl`]).
@@ -1195,13 +1296,13 @@ pub fn names(ns: &dyn Namespace, node: NodeId) -> Result<Vec<(NodeId, Name)>> {
 /// The node at `path` from directory `from` (`None`: a component is missing or not a
 /// directory), each component looked up with [`Namespace::lookup`].
 pub fn resolve(ns: &dyn Namespace, from: NodeId, path: &VolumePath) -> Result<Option<DirEntry>> {
-    let mut cur = DirEntry { name: Name::new(""), node: from, kind: Some(NodeKind::Dir), cloud: false };
+    let mut cur = DirEntry::unnamed(from, Some(NodeKind::Dir));
     for c in path.components() {
         if cur.kind.is_some_and(|k| k != NodeKind::Dir) {
             return Ok(None);
         }
         match ns.lookup(cur.node, &Name::new(c))? {
-            Some(e) => cur = e,
+            Some((e, _)) => cur = e,
             None => return Ok(None),
         }
     }
@@ -1231,10 +1332,10 @@ pub fn find_files(ns: &dyn Namespace, roots: &[RootInfo], path: &VolumePath) -> 
     Ok(out)
 }
 
-/// Every entry of directory `dir`, collected.
+/// Every entry of directory `dir`, collected (names only).
 pub fn list(ns: &dyn Namespace, dir: NodeId) -> Result<Vec<DirEntry>> {
     let mut out = Vec::new();
-    ns.read_dir(dir, &mut |e| {
+    ns.read_dir(dir, &mut |e, _| {
         out.push(e);
         ControlFlow::Continue(())
     })?;
@@ -1245,6 +1346,7 @@ pub fn list(ns: &dyn Namespace, dir: NodeId) -> Result<Vec<DirEntry>> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use fs_inspect_io::NO_CONTEXT;
 
     #[test]
     fn presence_puts_a_cloud_file_not_all_there_before_encryption() {
@@ -1304,10 +1406,10 @@ mod tests {
                 _ => Err(Error::not_found(format!("node {node}"))),
             }
         }
-        fn read_dir(&self, _: NodeId, _: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+        fn read_dir(&self, _: NodeId, _: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()> {
             Ok(())
         }
-        fn lookup(&self, _: NodeId, _: &Name) -> Result<Option<DirEntry>> {
+        fn lookup(&self, _: NodeId, _: &Name) -> Result<Option<Found>> {
             Ok(None)
         }
         fn open(self: Arc<Self>, node: NodeId, _: StreamId) -> Result<Box<dyn FileReader>> {
@@ -1330,26 +1432,34 @@ mod tests {
         let nodes = [NodeId::new(0, 2), NodeId::new(0, 9), NodeId::new(0, 3)];
         let mut seen = Vec::new();
         ns.clone()
-            .node_infos(&nodes, Want::default() | Want::OPEN, &mut |i, info| {
-                seen.push((i, info.map(|info| (info.stat.kind, info.readers))));
-                ControlFlow::Continue(())
-            })
+            .node_infos(
+                &nodes,
+                Want::default() | Want::OPEN,
+                &mut InfoSink::new(&mut |i, info| {
+                    seen.push((i, info.map(|info| (info.stat.kind, info.readers))));
+                    ControlFlow::Continue(())
+                }),
+            )
             .unwrap();
         assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1, 2]);
         let Ok((NodeKind::File, readers)) = &seen[0].1 else { panic!("node 2: {:?}", seen[0].1.as_ref().err()) };
         assert_eq!(readers.len(), 1);
         assert_eq!(readers[0].0, StreamId::MAIN);
         let mut b = [0u8; 3];
-        assert_eq!(readers[0].1.as_ref().unwrap().read_at(0, &mut b).unwrap(), 3);
+        assert_eq!(readers[0].1.as_ref().unwrap().read_at(0, &mut b, NO_CONTEXT).unwrap(), 3);
         assert_eq!(b, [2, 2, 2]);
         assert_eq!(seen[1].1.as_ref().err().map(Error::kind), Some(ErrorKind::NotFound));
         assert!(matches!(&seen[2].1, Ok((NodeKind::Dir, r)) if r.is_empty()));
         let mut calls = 0;
         ns.clone()
-            .node_infos(&nodes, Want::default(), &mut |_, _| {
-                calls += 1;
-                ControlFlow::Break(())
-            })
+            .node_infos(
+                &nodes,
+                Want::default(),
+                &mut InfoSink::new(&mut |_, _| {
+                    calls += 1;
+                    ControlFlow::Break(())
+                }),
+            )
             .unwrap();
         assert_eq!(calls, 1);
 
@@ -1359,7 +1469,7 @@ mod tests {
             assert_eq!(e.kind(), ErrorKind::Unsupported);
             assert!(e.message().contains("0:2"), "{e}");
         };
-        unsupported(ns.read_dir_after(node, &Name::new("a"), &mut |_| ControlFlow::Continue(())));
+        unsupported(ns.read_dir_after(node, &Name::new("a"), &mut |_, _| ControlFlow::Continue(())));
         unsupported(ns.read_xattr(node, &Name::new("user.a")).map(drop));
         unsupported(ns.exclusion_ranges(node).map(drop));
         assert!(!ns.resumes_listing() && !ns.ids_in_record_order());

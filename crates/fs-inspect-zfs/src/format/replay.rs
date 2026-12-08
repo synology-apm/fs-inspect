@@ -7,7 +7,7 @@
 //!
 //! - Only records an import replays: those after the header's replay sequence, from a txg the
 //!   pool has not synced (the claim's first txg when the log was claimed), up to where a claim
-//!   ended (see [`zil`](crate::format::zil)).
+//!   ended (see [`zil`]).
 //! - Create, mkdir, symlink: the object made (its number, generation, mode, owner and creation
 //!   time from the record; every time its creation time), its entry added. Remove, rmdir,
 //!   link, rename: entries and link counts (a directory's `..` counted), an object without

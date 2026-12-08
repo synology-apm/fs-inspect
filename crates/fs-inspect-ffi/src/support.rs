@@ -83,9 +83,8 @@ macro_rules! c_enum {
 }
 
 c_enum!(
-    fs_inspect::fs::AnswerKind,
     fs_inspect::layout::AreaContentKind,
-    fs_inspect::catalog::CatalogProblemKind,
+    fs_inspect::catalog::MountsProblemKind,
     fs_inspect::catalog::CatalogStateKind,
     fs_inspect::fs::Checksums,
     fs_inspect::BlockClass,
@@ -479,117 +478,4 @@ pub(crate) fn put_sized<T: SizedStruct>(out: *mut T, name: &str, value: T) -> Ff
         out.cast::<usize>().write_unaligned(n);
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use super::*;
-    use std::ptr::{null, null_mut};
-
-    /// A struct that gained `added` in a later minor version.
-    #[repr(C)]
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    struct Grown {
-        struct_size: usize,
-        first: u64,
-        added: u64,
-    }
-    sized_struct!(Grown, first);
-
-    /// What a caller built against the header before `added` sees.
-    #[repr(C)]
-    #[derive(Debug, Clone, Copy)]
-    struct Old {
-        struct_size: usize,
-        first: u64,
-    }
-
-    #[test]
-    fn a_caller_of_an_older_minor_version() {
-        assert_eq!(Grown::MIN_SIZE, size_of::<Old>());
-        // Its options: what it has is read, the field it lacks is zero (the default).
-        let old = Old { struct_size: size_of::<Old>(), first: 7 };
-        let got = read_sized(&raw const old as *const Grown, "opts").unwrap();
-        assert_eq!(got, Grown { struct_size: size_of::<Old>(), first: 7, added: 0 });
-        // Its results: only what it has room for is written, and struct_size says so.
-        let mut out = [Old { struct_size: size_of::<Old>(), first: 0 }, Old { struct_size: 99, first: 99 }];
-        let full = Grown { struct_size: size_of::<Grown>(), first: 5, added: 6 };
-        put_sized(out.as_mut_ptr().cast::<Grown>(), "out", full).unwrap();
-        assert_eq!((out[0].struct_size, out[0].first), (size_of::<Old>(), 5));
-        assert_eq!((out[1].struct_size, out[1].first), (99, 99), "written past the caller's struct");
-        // A struct_size below the first version's (0: not set) is refused.
-        let unset = Old { struct_size: 0, first: 7 };
-        let e = read_sized(&raw const unset as *const Grown, "opts").unwrap_err();
-        assert_eq!(e.status, FS_INSPECT_E_INVALID_ARGUMENT);
-        assert_eq!(
-            e.message,
-            format!("opts->struct_size is 0, below {}: set it to sizeof the struct", Grown::MIN_SIZE)
-        );
-        // A caller of the same version: everything both ways.
-        let mut same: Grown = sized();
-        put_sized(&raw mut same, "out", full).unwrap();
-        assert_eq!(same, full);
-        assert_eq!(read_sized::<Grown>(null(), "opts").unwrap_err().message, "opts must not be NULL");
-        assert_eq!(put_sized::<Grown>(null_mut(), "out", full).unwrap_err().message, "out must not be NULL");
-    }
-
-    #[test]
-    fn pointers_are_checked_and_named() {
-        let mut x = 0u32;
-        put(&raw mut x, "out", 5).unwrap();
-        assert_eq!(x, 5);
-        assert_eq!(put(null_mut::<u32>(), "out", 1).unwrap_err().message, "out must not be NULL");
-
-        let items = [1u8, 2, 3];
-        assert_eq!(slice(items.as_ptr(), 3, "items").unwrap(), &items);
-        assert!(slice(null::<u8>(), 0, "items").unwrap().is_empty());
-        assert_eq!(slice(null::<u8>(), 1, "items").unwrap_err().message, "items must not be NULL");
-    }
-
-    #[test]
-    fn strings_are_utf8_and_named() {
-        let ok = c"héllo";
-        assert_eq!(str_arg(ok.as_ptr(), "s").unwrap(), "héllo");
-        assert_eq!(str_arg(null(), "s").unwrap_err().message, "s must not be NULL");
-        let bad = c"\xff";
-        assert_eq!(str_arg(bad.as_ptr(), "s").unwrap_err().message, "s is not valid UTF-8");
-        assert_eq!(opt_str(null(), "s").unwrap(), None);
-        assert_eq!(opt_str(c"".as_ptr(), "s").unwrap(), None);
-        assert_eq!(opt_str(ok.as_ptr(), "s").unwrap().as_deref(), Some("héllo"));
-        let arr = [ok.as_ptr(), c"b".as_ptr()];
-        assert_eq!(str_array(arr.as_ptr(), 2, "names").unwrap(), ["héllo", "b"]);
-        assert!(str_array(null(), 0, "names").unwrap().is_empty());
-        let arr = [ok.as_ptr(), bad.as_ptr()];
-        assert_eq!(str_array(arr.as_ptr(), 2, "names").unwrap_err().message, "names[1] is not valid UTF-8");
-
-        let mut out = [1 as c_char; 4];
-        fill(&mut out, "aé b");
-        // "aé" is 3 bytes; " " would be the 4th, and the NUL takes the last place.
-        assert_eq!(out.map(|c| c.to_ne_bytes()[0]), [b'a', 0xC3, 0xA9, 0]);
-        fill(&mut out, "abcé");
-        assert_eq!(out.map(|c| c.to_ne_bytes()[0]), [b'a', b'b', b'c', 0], "é cut whole");
-        fill(&mut [], "x");
-        assert_eq!(cstring("a\0b").as_bytes(), b"a\\0b");
-    }
-
-    #[test]
-    fn handles_are_boxed_and_freed_once() {
-        let mut h: *mut String = null_mut();
-        boxed(&raw mut h, "x".to_string()).unwrap();
-        assert_eq!(handle(h, "h").unwrap(), "x");
-        free(h);
-        free(null_mut::<String>());
-        assert_eq!(boxed::<String>(null_mut(), String::new()).unwrap_err().message, "out must not be NULL");
-        assert_eq!(handle(null::<String>(), "h").unwrap_err().message, "h must not be NULL");
-    }
-
-    #[test]
-    fn a_panic_is_caught_with_its_message() {
-        assert_eq!(guard(|| Ok(())), FS_INSPECT_OK);
-        assert_eq!(guard(|| panic!("boom")), FS_INSPECT_E_INTERNAL);
-        assert_eq!(panic_message(&"boom"), "boom");
-        assert_eq!(panic_message(&"5".to_string()), "5");
-        assert_eq!(panic_message(&5u8), "unknown panic payload");
-    }
 }

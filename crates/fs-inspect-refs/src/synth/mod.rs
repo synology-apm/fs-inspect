@@ -19,6 +19,7 @@ use fs_inspect_core::{
 };
 use fs_inspect_io::SourceError;
 use fs_inspect_io::{BlockSource, check_range};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -52,7 +53,7 @@ impl Image {
 
     pub fn read(&self, offset: u64, n: usize) -> Vec<u8> {
         let mut v = vec![0; n];
-        self.read_exact_at(offset, &mut v).unwrap();
+        self.read_exact_at(offset, &mut v, NO_CONTEXT).unwrap();
         v
     }
 
@@ -75,7 +76,7 @@ impl Image {
 }
 
 impl BlockSource for Image {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], _: &ReadContext) -> Result<(), SourceError> {
         check_range(offset, buf.len(), self.len)?;
         let d = self.data.lock().unwrap();
         let mut pos = offset;

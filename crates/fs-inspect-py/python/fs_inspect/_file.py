@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import os
-from collections.abc import Buffer
+from collections.abc import Buffer, Sequence
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -64,6 +64,13 @@ class File(io.RawIOBase):
         """The file's metadata."""
         return self._open().stat
 
+    def with_read_context(self, context: object, /) -> File:
+        """Another handle of the same opened stream, whose reads of the stream's bytes hand
+        ``context`` to the source's ``read_into`` and ``read_batch`` (``None``: nothing).
+        Nothing is opened again, and the handles share what the stream's reads decoded. It
+        starts at position 0; closing either handle leaves the other open."""
+        return File._of(self._open().with_read_context(context))
+
     def readable(self) -> bool:
         self._open()
         return True
@@ -103,6 +110,15 @@ class File(io.RawIOBase):
         how many bytes it read: fewer than ``len(buf)`` only at the end of the stream. The
         position does not move."""
         return self._open().read_at(offset, buf, cancel=cancel)
+
+    def read_ranges(self, reads: Sequence[tuple[int, Buffer]], /, *, cancel: CancelToken | None = None) -> None:
+        """Fills each ``(offset, buf)`` of ``reads`` from the stream at ``offset``: a
+        vectored read, planned together, its data reaching the source as one ``read_batch``.
+        The reads may come in any order; they must not overlap, each must lie within the
+        stream (``InvalidArgumentError`` otherwise, before anything is read), and no two
+        buffers may share memory (``ValueError``). On an error, no buffer's bytes are promised.
+        The position does not move."""
+        self._open().read_ranges(reads, cancel=cancel)
 
     def extents(self, *, cancel: CancelToken | None = None) -> list[FileExtent]:
         """Where the stream's bytes are, in order, covering it."""
@@ -151,9 +167,7 @@ class File(io.RawIOBase):
                     raise OSError(f"the stream took {n} bytes of {len(data)}")
                 data = data[n:]
 
-        return native.copy_range(
-            range if range is not None else _whole(native.size), put, cancel=cancel
-        )
+        return native.copy_range(range if range is not None else _whole(native.size), put, cancel=cancel)
 
     def close(self) -> None:
         """Lets the stream go; reading it after raises ``ValueError``."""

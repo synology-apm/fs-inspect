@@ -48,7 +48,7 @@ fn read_on_disk_refuses_what_the_logs_change() {
     assert_eq!(roots.len(), 2);
     for r in &roots {
         // Each dataset's log creates files in its top directory.
-        let e = ns.read_dir(r.node, &mut |_| std::ops::ControlFlow::Continue(())).unwrap_err();
+        let e = ns.read_dir(r.node, &mut |_, _| std::ops::ControlFlow::Continue(())).unwrap_err();
         assert_eq!(e.kind(), fs_inspect_core::ErrorKind::Unsupported, "{}: {e}", r.name);
         assert!(e.to_string().contains("intent log"), "{}: {e}", r.name);
     }

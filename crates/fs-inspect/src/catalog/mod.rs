@@ -1,8 +1,10 @@
-//! A set's volumes listed and named as the guest systems on its disks know them
-//! ([`DiskSet::catalog`]): every volume in the order a guest shows them, each named
-//! `Local Disk (C:)`, `Data (D:)`, `fedora (/)`, `Macintosh HD`, and laid out in groups, one
-//! per disk holding its plain volumes (`Disk 1`) and one per container (a volume group, an md
-//! array, a dynamic disk group, a ZFS pool, by its own name).
+//! A set's volumes listed and named from what the disks hold ([`DiskSet::catalog`]): every
+//! volume in the order the disks hold them, each named `Windows`, `Partition 3`,
+//! `fedora`, `Macintosh HD`, and laid out in groups, one per disk holding its plain volumes
+//! (`Disk 1`) and one per container (a volume group, an md array, a dynamic disk group, a
+//! ZFS pool, by its own name). Where the guest systems mount each volume is apart from that
+//! ([`DiskSet::mounts`]): it reads their configuration (a Windows SYSTEM hive, an fstab), which a
+//! catalog never reads, so a name never depends on it.
 //!
 //! The rules:
 //!
@@ -10,50 +12,45 @@
 //!   ([`DiskIndex`] + 1). A container is its own name (an md array's without its
 //!   `host:` prefix), or `{KIND} {n}` (`LVM 1`, `md 1`, `LDM 1`, `ZFS 1`) without one.
 //! - A volume is named by the first that applies: its logical volume's name; its file-system
-//!   label; `Local Disk` when a drive letter names it; its GPT partition name, unless a
-//!   partitioning tool's default; its partition type's name (`EFI System Partition`,
-//!   `Recovery`); `Partition {n}`; `Volume`.
-//! - The guest mount that names it adds ` ({mount})`, the mount point as the guest writes it
-//!   (`C:`, `C:\mnt\data`, `/`, `/boot/efi`) without a trailing separator. A mount of any of
-//!   the volume's roots counts (Fedora mounts its btrfs subvolume `root` at `/`: the volume is
-//!   `fedora (/)`). A mount a system makes wins over a ZFS dataset's own mount point that no
-//!   system claims; then the system owning the file system's family; then a mount of the
-//!   default root; then the shallowest path (`/` before `/home`); then the system living on
-//!   the volume; then the first system.
-//! - APFS volumes get no mount: a System volume and its Data volume (one volume group) are
-//!   `{name} (System)` and `{name}`, as Finder shows the pair. Each APFS volume of a container
-//!   is one volume of the catalog.
+//!   label; its GPT partition name, unless a partitioning tool's default; its partition type's
+//!   name (`EFI System Partition`, `Recovery`); `Partition {n}`; `Volume`.
+//! - APFS volumes: a System volume and its Data volume (one volume group) are `{name} (System)`
+//!   and `{name}`, as Finder shows the pair.
 //! - A name is unique in the set, without regard to case: volumes named alike each add where
 //!   they are, ` ({group}, Partition {n})` or ` ({group})`; volumes still alike (at the same
 //!   place: a disk given twice) add their key, ` ({key})`. A name is for people: it is the
 //!   text as stored (a label may hold `/` or `:`), and it may change with what can be read (a
-//!   label or a guest's mounts read once the bytes holding them are there). A volume's
-//!   identity is its [`id`](CatalogVolume::id).
-//! - [`Catalog::volumes`] is in the order a guest shows them, by mount then by place: first
-//!   the volumes a system mounts, system by system, a Windows system's drives by letter, then
-//!   other mounts by depth and path (`/`, `/boot`, `/home`, `/boot/efi`), then a system's APFS
-//!   volumes, its Data volume before its System one; then the volumes only a ZFS dataset's own
-//!   mount point names, by depth and path; then the others. Ties go by group (the disks in
-//!   order, then the containers) and place in it.
+//!   label read once the bytes holding it are there). A volume's identity is its
+//!   [`id`](CatalogVolume::id).
+//! - [`Catalog::volumes`] is in the order the disks hold them: the disks in order, then the
+//!   containers, each group's volumes by place in it.
 //!
 //! A catalog is what the volumes are, not handles to them: [`DiskSet::browse`] opens the one
 //! a [`CatalogVolume::id`] names, sharing the file system the catalog opened to describe it.
 //!
 //! What is listed: every volume holding a file system to browse, whether it reads or not
-//! ([`CatalogVolume::state`] says why not), and a volume a guest mounts whose file system is not
-//! recognized. A volume holding nothing to browse (raw, swap, an XFS log) that no guest mounts is
-//! left out. Each APFS volume of a container is listed, also one that is encrypted or whose own
-//! structures cannot be read (nameless when its superblock is lost). Each place of the set is in
-//! [`Catalog::disks`], with why its partitions cannot be read ([`DiskProblem`]): an absent disk
-//! ([`DiskSpec::absent`](crate::DiskSpec::absent)), or a partition table damaged or with bytes
-//! missing. A source that fails (a read error that is not damage, an access refused) fails the
-//! catalog instead: what it hides is not known to be absent. What of the guest systems could not be
-//! read for what the disks hold (a volume they may be on, an fstab, a Windows SYSTEM hive) is in
-//! [`Catalog::problems`]: the volumes are then named without the mounts it would have given.
+//! ([`CatalogVolume::state`] says why not). A volume holding nothing to browse (raw, swap, an XFS
+//! log) is left out. Each APFS volume of a container is listed, also one that is encrypted or
+//! whose own structures cannot be read (nameless when its superblock is lost). Each place of the
+//! set is in [`Catalog::disks`], with why its partitions cannot be read ([`DiskProblem`]): an
+//! absent disk ([`DiskSpec::absent`](crate::DiskSpec::absent)), or a partition table damaged or
+//! with bytes missing. A source that fails (a read error that is not damage, an access refused)
+//! fails the catalog instead: what it hides is not known to be absent.
+//!
+//! [`DiskSet::mounts`] gives each catalog volume a guest mounts the one mount it is shown at,
+//! by these rules: a mount a system makes wins over a ZFS dataset's own mount point that no
+//! system claims; then the system owning the file system's family; then a mount of the default
+//! root; then the shallowest path (`/` before `/home`); then the system living on the volume;
+//! then the first system. A mount of any of the volume's roots counts (Fedora mounts its btrfs
+//! subvolume `root` at `/`); an APFS volume's is its own root's (a macOS System volume at `/`,
+//! its Data volume at `/System/Volumes/Data`).
 
 mod layout;
+mod mounts;
 mod naming;
 mod scan;
+
+pub use mounts::{CatalogMounts, MountsProblem, MountsProblemKind};
 
 use crate::CancelToken;
 use crate::fs::{BrowseOptions, FsHandle, NodeId, RootId};
@@ -68,28 +65,13 @@ use fs_inspect_core::{Error, FsKind, Result};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Catalog {
-    /// Every volume, in the order a guest shows them (see the [module](crate::catalog)).
+    /// Every volume, in the order the disks hold them (see the [module](crate::catalog)).
     pub volumes: Vec<CatalogVolume>,
     /// The disks' groups first, in disk order, then the containers', in the set's order; a
     /// group without a volume is not listed.
     pub groups: Vec<CatalogGroup>,
     /// The set's disks, by place ([`DiskIndex`]).
     pub disks: Vec<CatalogDisk>,
-    /// What of the guest systems could not be read: the volumes are then named without the
-    /// mounts it would have given.
-    pub problems: Vec<CatalogProblem>,
-}
-
-fs_inspect_io::tagged_enum! {
-    /// What of the guest systems on a set could not be read ([`Catalog::problems`]).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum CatalogProblem ("catalog problem") kind CatalogProblemKind {
-        /// No guest system is known: the search failed, by what the disks hold.
-        GuestUnknown(DiskProblem) = 1 => "guest_unknown",
-        /// A volume a system may be on: its file system, or the system's files on it (an fstab, a
-        /// Windows SYSTEM hive), could not be read. The other systems are known.
-        GuestUnread { volume: VolumeIndex, why: DiskProblem } = 2 => "guest_unread",
-    }
 }
 
 /// A disk's or a container's volumes.
@@ -209,9 +191,9 @@ pub struct CatalogVolume {
     pub volume: VolumeIndex,
     /// Its group, by place in [`Catalog::groups`].
     pub group: CatalogGroupIndex,
-    /// Its name as the guest shows it (`Local Disk (C:)`, `fedora (/)`), unique in the set
-    /// (see the [module](crate::catalog)). It may change with what can be read; the volume's
-    /// identity is its `id`.
+    /// Its name (`Windows`, `fedora`, `EFI System Partition`), unique in the set (see the
+    /// [module](crate::catalog)). It may change with what can be read; the volume's identity is
+    /// its `id`.
     pub name: String,
     /// Its identity, the same however the disks are given and whatever of them can be read.
     /// [`DiskSet::browse`] opens it.
@@ -225,8 +207,6 @@ pub struct CatalogVolume {
     /// being its container's, when it opened; `None` when it did not. Known from opening it:
     /// no read of its own.
     pub size: Option<u64>,
-    /// The guest mount it is named after.
-    pub mount: Option<CatalogMount>,
     /// The disks it lives on, by place in the set (from 0), sorted.
     pub disks: Vec<DiskIndex>,
     /// Whether its file system and the root it shows opened, or why they cannot be read.
@@ -254,12 +234,16 @@ pub struct CatalogRoot {
     pub fs: FsHandle,
     /// The root's directory (its root: [`NodeId::root`]).
     pub node: NodeId,
+    /// The file system the set's probe recognized ([`CatalogVolume::fs_kind`]).
+    pub fs_kind: FsKind,
 }
 
-/// The mount a volume is named after.
+/// Where a guest mounts a catalog volume ([`DiskSet::mounts`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CatalogMount {
+    /// The volume ([`CatalogVolume::id`]).
+    pub volume: CatalogVolumeId,
     pub by: MountBy,
     /// A drive (`C:`) or a path (`/boot/efi`).
     pub at: MountPoint,
@@ -277,27 +261,24 @@ fs_inspect_io::tagged_enum! {
 }
 
 impl DiskSet {
-    /// The set's volumes listed, laid out in groups and named as its guest systems know them
-    /// (see the [module](crate::catalog)). Each volume's file system is opened (several at a
-    /// time) to tell what it is and whether it reads; [`browse`](Self::browse) hands it out.
-    /// Fails when cancelled, or when a source fails (an error of
-    /// [`Scope::Source`](crate::Scope::Source)): reading a partition table, where a container's
-    /// metadata may be, the guest systems or a volume's file system; the error says which disk
-    /// or volume. Such a failure is not kept: calling again reads again. What of the guest
-    /// systems cannot be read is in [`Catalog::problems`], the details in
-    /// [`diagnostics`](Self::diagnostics).
+    /// The set's volumes listed, laid out in groups and named from what the disks hold (see
+    /// the [module](crate::catalog)); no guest system's configuration is read. Each volume's
+    /// file system is opened (several at a time) to tell what it is and whether it reads;
+    /// [`browse`](Self::browse) hands it out. Fails when cancelled, or when a source fails (an
+    /// error of [`Scope::Source`](crate::Scope::Source)): reading a partition table, where a
+    /// container's metadata may be, or a volume's file system; the error says which disk or
+    /// volume. Such a failure is not kept: calling again reads again.
     pub fn catalog(&self, cancel: Option<&CancelToken>) -> Result<Catalog> {
         fs_inspect_io::cancel::with_bound(cancel, || {
             let mut found = scan::scan(self)?;
             let disks = self.disks().len();
-            let (facts, layout) = layout::set_facts(&mut found, disks);
+            let (facts, layout) = layout::set_facts(&found, disks);
             let mut names = naming::name_set(&facts);
             naming::make_unique(&facts, &mut names);
-            let order = naming::volume_order(&facts, &names);
+            let order = naming::volume_order(&facts);
             let disks = std::mem::take(&mut found.disks);
-            let problems = std::mem::take(&mut found.problems);
             let (volumes, groups) = layout::assemble(found, &layout, &names, &order);
-            Ok(Catalog { volumes, groups, disks, problems })
+            Ok(Catalog { volumes, groups, disks })
         })
     }
 
@@ -318,20 +299,19 @@ impl DiskSet {
             let unreadable = |why: crate::DiskProblem| {
                 Error::new(why.error_kind(), format!("volume {id} cannot be read ({})", why.as_str()))
             };
-            let (fs, roots) = match scan::open(self, &v, opts)? {
-                scan::Opened::Open { handle, roots, .. } => (*handle, roots),
-                scan::Opened::Nothing => return Err(unreadable(crate::DiskProblem::Unrecognized)),
+            let missing = || Error::not_found(format!("no catalog volume {id} on these disks"));
+            let (fs, fs_kind, roots) = match scan::open(self, &v, opts)? {
+                scan::Opened::Open { handle, fs_kind, roots, .. } => (*handle, fs_kind, roots),
+                // A volume without a file system to browse is not one of the catalog's.
+                scan::Opened::Nothing => return Err(missing()),
                 scan::Opened::Unreadable(why) => return Err(unreadable(why)),
             };
             let r = match apfs {
-                Some(n) => roots
-                    .into_iter()
-                    .find(|r| r.root.0 == n.0)
-                    .ok_or_else(|| Error::not_found(format!("no catalog volume {id} on these disks")))?,
+                Some(n) => roots.into_iter().find(|r| r.root.0 == n.0).ok_or_else(missing)?,
                 None => roots.into_iter().next().ok_or_else(|| unreadable(crate::DiskProblem::Damaged))?,
             };
             match scan::root_state(&r, &v.key, v.readable)? {
-                CatalogState::Readable { .. } => Ok(CatalogRoot { fs, node: r.node }),
+                CatalogState::Readable { .. } => Ok(CatalogRoot { fs, node: r.node, fs_kind }),
                 CatalogState::Unreadable(why) => Err(unreadable(why)),
             }
         })

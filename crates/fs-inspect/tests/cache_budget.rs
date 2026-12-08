@@ -38,7 +38,12 @@ fn walk_all(all: &[(DiskSet, FsHandle)]) {
         let root = fs.roots(None).unwrap()[0].clone();
         let mut files = Vec::new();
         for b in &fs.walker(root.node, &WalkOptions::default().with_want(Want::STAT), None).unwrap() {
-            files.extend(b.unwrap().into_iter().filter(|w| w.entry.kind == Some(NodeKind::File)).map(|w| w.entry.node));
+            files.extend(
+                b.unwrap()
+                    .into_iter()
+                    .filter(|w| w.listed.entry.kind == Some(NodeKind::File))
+                    .map(|w| w.listed.entry.node),
+            );
         }
         for node in files {
             // A file whose content is not on the volume (a cloud file) is read as far as it goes.

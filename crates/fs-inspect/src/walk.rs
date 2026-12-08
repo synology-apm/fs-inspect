@@ -4,33 +4,37 @@
 //! Every walk of this crate goes through it: [`FsHandle::walker`](crate::fs::FsHandle::walker) (and
 //! so the command line's `ls` and `tree`) and [`export`](crate::fs::FsHandle::export).
 //!
-//! With [`WalkOptions::want`], each entry comes with its node's
-//! [`NodeInfo`], read for up to [`WalkOptions::batch`] entries of a directory at a time
-//! ([`Namespace::node_infos`]: a driver reads their records in the order they are on the
-//! volume).
+//! Each entry is handed as its directory's listing with the walk's options gives it (a
+//! [`Listed`]): with [`WalkOptions::want`], its node's [`NodeInfo`], with
+//! [`WalkOptions::entry_stat`], its [`EntryStat`], read for up to [`WalkOptions::batch`] entries
+//! of a directory at a time ([`read_entries`]: a driver reads their records in the order they
+//! are on the volume, and only those the options need).
 //!
 //! A visitor sees each batch whole before its entries ([`Visitor::batch`]): what it reads of
 //! them it can read together (an export reads small files' content so).
 //!
-//! What a walk holds does not grow with a directory's size in [`Order::DirsAfter`]: a
-//! directory's entries stream past the visitor (a batch at a time), and only the
-//! subdirectories it enters wait.
+//! What a walk holds in [`Order::DirsAfter`] is a batch of entries, the names of the directory
+//! being listed (to number its repeats, [`Listed::occurrence`]) and the subdirectories waiting:
+//! never a whole listing.
 
+use crate::fs::Listed;
+use fs_inspect_core::Name;
 use fs_inspect_core::WantExt;
-use fs_inspect_core::ns::{DirEntry, Namespace, NodeId, NodeInfo, Want};
+use fs_inspect_core::ns::{EntryStat, Found, InfoSink, Namespace, NodeId, NodeInfo, NodeKind, Want};
 use fs_inspect_core::{Error, Result};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// Entries of a directory whose [`NodeInfo`]s a walk reads together, at most, by default.
+/// Entries of a directory whose records a walk reads together, at most, by default.
 pub const BATCH: usize = 4096;
 
 fs_inspect_io::named_enum! {
     /// In what order a walk ([`FsHandle::walker`](crate::fs::FsHandle::walker)) visits a tree.
     pub enum Order ("walk order") {
         /// All of a directory's entries (streamed as it lists them), then each subdirectory
-        /// entered, in turn. Holds only the subdirectories waiting, never a whole listing.
+        /// entered, in turn. Holds the subdirectories waiting and the names of the directory
+        /// being listed, never a whole listing.
         DirsAfter = 1 => "dirs_after",
         /// Each entry, and a directory entered right after its own entry: what `tree` prints.
         /// Holds the listing of each directory on the way down.
@@ -61,11 +65,14 @@ pub struct WalkOptions {
     /// Levels of directories to list (`Some(1)`: only the top one); `None`: all.
     pub max_depth: Option<usize>,
     pub order: Order,
-    /// Each entry's [`NodeInfo`] read, with these facets
-    /// ([`WalkEntry::info`](crate::fs::WalkEntry::info); [`Want::STAT`]: the stat alone);
-    /// [`Want::NONE`] (the default): none.
+    /// Each entry's [`NodeInfo`] read, with these facets ([`Listed::info`]; [`Want::STAT`]:
+    /// the stat alone); [`Want::NONE`] (the default): none.
     pub want: Want,
-    /// Entries of a directory whose infos are read together, at most (4096 by default).
+    /// Each entry's [`EntryStat`] too ([`Listed::entry_stat`]), as
+    /// [`DirOptions::entry_stat`](crate::fs::DirOptions::entry_stat) reads it; `false` (the
+    /// default): none.
+    pub entry_stat: bool,
+    /// Entries of a directory whose records are read together, at most (4096 by default).
     /// More reads fewer times where a directory lists its entries far from the order of
     /// their records (ext's hashed directories), and holds more.
     pub batch: usize,
@@ -81,6 +88,7 @@ impl Default for WalkOptions {
             max_depth: None,
             order: Order::default(),
             want: Want::NONE,
+            entry_stat: false,
             batch: BATCH,
             on_error: OnError::Abort,
         }
@@ -98,6 +106,7 @@ fs_inspect_core::with_setters! { WalkOptions {
     max_depth / with_max_depth: Option<usize>,
     order / with_order: Order,
     want / with_want: Want,
+    entry_stat / with_entry_stat: bool,
     batch / with_batch: usize,
     on_error / with_on_error: OnError,
 } }
@@ -119,9 +128,90 @@ pub struct Visit<'a, D> {
     pub depth: usize,
     /// What the visitor keeps of the directory holding the entry.
     pub parent: &'a D,
-    pub entry: DirEntry,
-    /// The node's [`NodeInfo`] with [`WalkOptions::want`]; `None` without.
-    pub info: Option<Result<NodeInfo>>,
+    /// The entry, as its directory's listing with the walk's options gives it.
+    pub listed: Listed,
+}
+
+/// Whether reading `want` or entry stats may read entries' records (and so holds what the
+/// reads share, and reads a batch of entries together).
+pub(crate) fn reads_records(want: Want, entry_stat: bool) -> bool {
+    want.info().is_some() || entry_stat
+}
+
+/// `batch` (one directory's entries, together: each with the copy of its stat its driver gave
+/// and its occurrence) as a listing with `want` and `entry_stat` hands it. A node's record is
+/// read (all together, [`Namespace::node_infos`]) only for what needs it: [`Want::STAT`] or a
+/// facet other than [`Want::LINK`] needs every one; `LINK` alone, those of a symbolic link or
+/// an unknown kind; `entry_stat`, those of no copy and cloud files (their presence). A record
+/// not read is the error of `node_infos`, also returned.
+pub(crate) fn read_entries(
+    ns: &Arc<dyn Namespace>,
+    want: Want,
+    entry_stat: bool,
+    batch: Vec<(Found, u32)>,
+) -> (Vec<Listed>, Result<()>) {
+    let every = want != Want::NONE && want != Want::LINK;
+    let needs = |(e, copy): &Found| {
+        every
+            || (want.contains(Want::LINK) && e.kind.is_none_or(|k| k == NodeKind::Symlink))
+            || (entry_stat && (copy.is_none() || e.cloud))
+    };
+    let read: Vec<usize> = (0..batch.len()).filter(|&i| needs(&batch[i].0)).collect();
+    let mut infos: Vec<Option<Result<NodeInfo>>> = batch.iter().map(|_| None).collect();
+    let done = if read.is_empty() {
+        Ok(())
+    } else {
+        // The stat alone when only entry stats need the records.
+        let facets = want.info().unwrap_or(Want::NONE);
+        let nodes: Vec<NodeId> = read.iter().map(|&i| batch[i].0.0.node).collect();
+        ns.clone().node_infos(
+            &nodes,
+            facets,
+            &mut InfoSink::new(&mut |at, r| {
+                if let Some(slot) = read.get(at).and_then(|&i| infos.get_mut(i)) {
+                    *slot = Some(r);
+                }
+                ControlFlow::Continue(())
+            }),
+        )
+    };
+    for &i in &read {
+        if infos[i].is_none() {
+            let err = match &done {
+                Err(err) => err.clone(),
+                Ok(()) => Error::corrupt(format!("node {} not read with its directory's others", batch[i].0.0.node)),
+            };
+            infos[i] = Some(Err(err));
+        }
+    }
+    let listed = batch
+        .into_iter()
+        .zip(infos)
+        .map(|(((entry, copy), occurrence), info)| {
+            let stat = entry_stat.then(|| match (&info, copy) {
+                (Some(Ok(i)), _) => Ok(EntryStat::from(&i.stat)),
+                (_, Some(c)) if !entry.cloud => Ok(c),
+                (Some(Err(err)), _) => Err(err.clone()),
+                (None, _) => Err(Error::corrupt(format!("node {} not read", entry.node))),
+            });
+            Listed { entry, info: if want == Want::NONE { None } else { info }, entry_stat: stat, occurrence }
+        })
+        .collect();
+    (listed, done)
+}
+
+/// The occurrences of the names of one directory's entries, counted as they come
+/// ([`Listed::occurrence`]).
+#[derive(Debug, Default)]
+pub(crate) struct Occurrences(HashMap<Name, u32>);
+
+impl Occurrences {
+    /// The occurrence of the next entry named `name`.
+    pub(crate) fn next(&mut self, name: &Name) -> u32 {
+        let n = self.0.entry(name.clone()).or_insert(0);
+        *n = n.saturating_add(1);
+        *n
+    }
 }
 
 /// What a [`walk`] hands its entries to. `D` is what the visitor keeps of each directory it
@@ -129,10 +219,10 @@ pub struct Visit<'a, D> {
 pub trait Visitor<D> {
     fn entry(&mut self, visit: Visit<'_, D>) -> Result<Step<D>>;
 
-    /// The entries (and infos) about to be visited, in order, before the first of them: up to
-    /// [`WalkOptions::batch`] of a directory with [`WalkOptions::want`], else one. Nothing by
-    /// default.
-    fn batch(&mut self, entries: &[(DirEntry, Option<Result<NodeInfo>>)]) {
+    /// The entries about to be visited, in order, before the first of them: up to
+    /// [`WalkOptions::batch`] of a directory when records are read for them, else one.
+    /// Nothing by default.
+    fn batch(&mut self, entries: &[Listed]) {
         let _ = entries;
     }
 
@@ -171,7 +261,7 @@ pub fn walk<D>(
     }
     // Batches of infos may read the same structures again: the driver keeps what it read for
     // the walk.
-    let _hold = opts.want.info().is_some().then(|| ns.hold());
+    let _hold = reads_records(opts.want, opts.entry_stat).then(|| ns.hold());
     let mut w = Walker { ns, opts, seen: HashSet::from([top]), v };
     match opts.order {
         Order::DirsAfter => w.dirs_after(top, data),
@@ -188,10 +278,10 @@ struct Walker<'a, D> {
 }
 
 impl<D> Walker<'_, D> {
-    /// Entries visited together: [`WalkOptions::batch`] when their infos are read, else one (the
-    /// visitor sees each as the directory lists it).
+    /// Entries visited together: [`WalkOptions::batch`] when records are read for them, else
+    /// one (the visitor sees each as the directory lists it).
     fn batch(&self) -> usize {
-        if self.opts.want.info().is_some() { self.opts.batch.max(1) } else { 1 }
+        if reads_records(self.opts.want, self.opts.entry_stat) { self.opts.batch.max(1) } else { 1 }
     }
 
     /// Whether a directory found at `depth` (as `node`) is to be entered.
@@ -199,44 +289,25 @@ impl<D> Walker<'_, D> {
         self.opts.max_depth.is_none_or(|m| depth + 1 < m) && self.seen.insert(node)
     }
 
-    /// The infos of `entries` (with [`WalkOptions::want`]), in their order.
-    fn infos(&self, entries: &[DirEntry]) -> Vec<Option<Result<NodeInfo>>> {
-        let Some(want) = self.opts.want.info() else { return entries.iter().map(|_| None).collect() };
-        let nodes: Vec<NodeId> = entries.iter().map(|e| e.node).collect();
-        let mut out: Vec<Option<Result<NodeInfo>>> = entries.iter().map(|_| None).collect();
-        let done = self.ns.clone().node_infos(&nodes, want, &mut |i, r| {
-            if let Some(slot) = out.get_mut(i) {
-                *slot = Some(r);
-            }
-            ControlFlow::Continue(())
-        });
-        for (slot, e) in out.iter_mut().zip(entries) {
-            if slot.is_none() {
-                let err = match &done {
-                    Err(err) => err.clone(),
-                    Ok(()) => Error::corrupt(format!("node {} not read with its directory's others", e.node)),
-                };
-                *slot = Some(Err(err));
-            }
-        }
-        out
+    /// `batch` (entries of one directory, with their copies and occurrences) as listed.
+    fn listed(&self, batch: Vec<(Found, u32)>) -> Vec<Listed> {
+        read_entries(self.ns, self.opts.want, self.opts.entry_stat, batch).0
     }
 
-    /// Visit `entries` (of the directory kept as `data`, at `depth`), their infos read
-    /// together; the subdirectories to enter into `subdirs`.
+    /// Visit `entries` (of the directory kept as `data`, at `depth`), read together; the
+    /// subdirectories to enter into `subdirs`.
     fn visit(
         &mut self,
         depth: usize,
         data: &D,
-        entries: Vec<DirEntry>,
+        entries: Vec<(Found, u32)>,
         subdirs: &mut VecDeque<(NodeId, D)>,
     ) -> Result<()> {
-        let infos = self.infos(&entries);
-        let batch: Vec<_> = entries.into_iter().zip(infos).collect();
+        let batch = self.listed(entries);
         self.v.batch(&batch);
-        for (entry, info) in batch {
-            let node = entry.node;
-            match self.v.entry(Visit { depth, parent: data, entry, info })? {
+        for listed in batch {
+            let node = listed.entry.node;
+            match self.v.entry(Visit { depth, parent: data, listed })? {
                 Step::Enter(d) => {
                     if self.enters(depth, node) {
                         subdirs.push_back((node, d));
@@ -263,10 +334,12 @@ impl<D> Walker<'_, D> {
             }
             let mut subdirs = VecDeque::new();
             let mut pending = Vec::new();
+            let mut occurrences = Occurrences::default();
             let mut ended: Option<Error> = None;
             let ns = self.ns.clone();
-            let listed = ns.read_dir(dir, &mut |e| {
-                pending.push(e);
+            let listed = ns.read_dir(dir, &mut |e, copy| {
+                let occurrence = occurrences.next(&e.name);
+                pending.push(((e, copy), occurrence));
                 if pending.len() < batch {
                     return ControlFlow::Continue(());
                 }
@@ -294,7 +367,7 @@ impl<D> Walker<'_, D> {
 
     fn preorder(&mut self, top: NodeId, data: D) -> Result<()> {
         // Each directory on the way down: what it is kept as, its entries still to visit, and
-        // those whose infos are read, waiting.
+        // those read, waiting.
         let mut stack: Vec<Frame<D>> = Vec::new();
         self.push_listing(&mut stack, top, data)?;
         while let Some(depth) = stack.len().checked_sub(1) {
@@ -305,15 +378,14 @@ impl<D> Walker<'_, D> {
                     stack.pop();
                     continue;
                 }
-                let next: Vec<DirEntry> = frame.entries.drain(..n).collect();
-                let infos = self.infos(&next);
-                stack[depth].ready = next.into_iter().zip(infos).collect();
+                let next: Vec<(Found, u32)> = frame.entries.drain(..n).collect();
+                stack[depth].ready = self.listed(next).into();
                 self.v.batch(stack[depth].ready.make_contiguous());
             }
             let frame = &mut stack[depth];
-            let Some((entry, info)) = frame.ready.pop_front() else { continue };
-            let node = entry.node;
-            match self.v.entry(Visit { depth, parent: &frame.data, entry, info })? {
+            let Some(listed) = frame.ready.pop_front() else { continue };
+            let node = listed.entry.node;
+            match self.v.entry(Visit { depth, parent: &frame.data, listed })? {
                 Step::Enter(d) if self.enters(depth, node) => {
                     if self.v.entering(&d)? {
                         self.push_listing(&mut stack, node, d)?;
@@ -327,8 +399,10 @@ impl<D> Walker<'_, D> {
 
     fn push_listing(&mut self, stack: &mut Vec<Frame<D>>, dir: NodeId, data: D) -> Result<()> {
         let mut entries = VecDeque::new();
-        if let Err(e) = self.ns.read_dir(dir, &mut |e| {
-            entries.push_back(e);
+        let mut occurrences = Occurrences::default();
+        if let Err(e) = self.ns.read_dir(dir, &mut |e, copy| {
+            let occurrence = occurrences.next(&e.name);
+            entries.push_back(((e, copy), occurrence));
             ControlFlow::Continue(())
         }) {
             self.v.dir_failed(&data, e)?;
@@ -341,8 +415,10 @@ impl<D> Walker<'_, D> {
 /// A directory of a [`Order::Preorder`] walk.
 struct Frame<D> {
     data: D,
-    entries: VecDeque<DirEntry>,
-    ready: VecDeque<(DirEntry, Option<Result<NodeInfo>>)>,
+    /// Its entries not read yet, with their copies and occurrences.
+    entries: VecDeque<(Found, u32)>,
+    /// Its entries read, to visit.
+    ready: VecDeque<Listed>,
 }
 
 #[cfg(test)]
@@ -351,6 +427,86 @@ mod tests {
     use super::*;
     use crate::testns::MemNs;
     use fs_inspect_core::ns::NodeKind;
+
+    /// The nodes whose infos were read, in order.
+    type Reads = Arc<std::sync::Mutex<Vec<u64>>>;
+
+    /// A directory (node 1) of: 2, a file its directory keeps a stat of (size 99, the record
+    /// says 3); 3, the same but a cloud file; 4, a symbolic link with a copy; 5, a file with no
+    /// copy; 6, an entry of no kind its directory records, with a copy.
+    fn copies() -> (Arc<dyn Namespace>, Reads, Vec<(Found, u32)>) {
+        let mut m = MemNs::new();
+        m.file(1, "copy", 2, b"abc").file(1, "cloud", 3, b"abc").file(1, "link", 4, b"").file(1, "plain", 5, b"abc");
+        m.file(1, "unknown", 6, b"abc");
+        m.node(2).dir_size = Some(99);
+        m.node(3).dir_size = Some(99);
+        m.node(3).cloud = true;
+        m.node(4).kind = Some(NodeKind::Symlink);
+        m.node(4).dir_size = Some(0);
+        m.node(6).kind = None;
+        m.node(6).dir_size = Some(99);
+        let read = m.infos_read.clone();
+        let ns: Arc<dyn Namespace> = Arc::new(m);
+        let mut entries = Vec::new();
+        ns.read_dir(NodeId::new(0, 1), &mut |e, copy| {
+            entries.push(((e, copy), 1));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        (ns, read, entries)
+    }
+
+    fn read_with(want: Want, entry_stat: bool) -> (Vec<u64>, Vec<Listed>) {
+        let (ns, read, entries) = copies();
+        let (listed, done) = read_entries(&ns, want, entry_stat, entries);
+        done.unwrap();
+        let read = read.lock().unwrap().clone();
+        (read, listed)
+    }
+
+    fn size(l: &Listed) -> u64 {
+        l.entry_stat.as_ref().unwrap().as_ref().unwrap().size
+    }
+
+    #[test]
+    fn entry_stats_come_from_the_copies_but_for_cloud_files_and_entries_without() {
+        let (read, listed) = read_with(Want::NONE, true);
+        assert_eq!(read, [3, 5]);
+        assert_eq!(listed.iter().map(size).collect::<Vec<_>>(), [99, 3, 0, 3, 99]);
+        assert!(listed.iter().all(|l| l.info.is_none()), "no info was asked");
+    }
+
+    #[test]
+    fn link_alone_reads_links_and_entries_of_no_kind() {
+        let (read, listed) = read_with(Want::LINK, false);
+        assert_eq!(read, [4, 6]);
+        let infos: Vec<bool> = listed.iter().map(|l| l.info.is_some()).collect();
+        assert_eq!(infos, [false, false, true, false, true]);
+        assert!(listed.iter().all(|l| l.entry_stat.is_none()));
+    }
+
+    #[test]
+    fn entry_stat_and_link_read_the_union() {
+        let (read, listed) = read_with(Want::LINK, true);
+        assert_eq!(read, [3, 4, 5, 6]);
+        // Read for its link, an entry's stat is its record's.
+        assert_eq!(listed.iter().map(size).collect::<Vec<_>>(), [99, 3, 0, 3, 3]);
+    }
+
+    #[test]
+    fn stat_reads_every_record() {
+        let (read, listed) = read_with(Want::STAT, true);
+        assert_eq!(read, [2, 3, 4, 5, 6]);
+        assert_eq!(listed.iter().map(size).collect::<Vec<_>>(), [3, 3, 0, 3, 3]);
+        assert!(listed.iter().all(|l| l.info.is_some()));
+    }
+
+    #[test]
+    fn nothing_asked_reads_nothing() {
+        let (read, listed) = read_with(Want::NONE, false);
+        assert!(read.is_empty());
+        assert!(listed.iter().all(|l| l.info.is_none() && l.entry_stat.is_none()));
+    }
 
     /// /a/{x, b/{y}}, /c, with b also linking back to a (a cycle).
     fn tree() -> Arc<dyn Namespace> {
@@ -364,9 +520,9 @@ mod tests {
     fn paths(ns: &Arc<dyn Namespace>, opts: &WalkOptions) -> Vec<String> {
         let mut got = Vec::new();
         walk(ns, NodeId::new(0, 1), String::new(), opts, &mut |v: Visit<'_, String>| {
-            let path = format!("{}/{}", v.parent, v.entry.name.escape());
+            let path = format!("{}/{}", v.parent, v.listed.entry.name.escape());
             got.push(path.clone());
-            Ok(if v.entry.kind == Some(NodeKind::Dir) { Step::Enter(path) } else { Step::Next })
+            Ok(if v.listed.entry.kind == Some(NodeKind::Dir) { Step::Enter(path) } else { Step::Next })
         })
         .unwrap();
         got
@@ -404,8 +560,8 @@ mod tests {
             let opts = WalkOptions::default().with_order(order).with_want(Want::STAT);
             let mut n = 0;
             walk(&ns, NodeId::new(0, 1), (), &opts, &mut |v: Visit<'_, ()>| {
-                let st = v.info.unwrap().unwrap().stat;
-                assert_eq!((st.node, st.size), (v.entry.node, v.entry.node.id - 10));
+                let st = v.listed.info.unwrap().unwrap().stat;
+                assert_eq!((st.node, st.size), (v.listed.entry.node, v.listed.entry.node.id - 10));
                 n += 1;
                 Ok(Step::Next)
             })
@@ -421,13 +577,13 @@ mod tests {
         struct V(std::collections::VecDeque<NodeId>, Vec<usize>);
         impl Visitor<()> for V {
             fn entry(&mut self, v: Visit<'_, ()>) -> Result<Step<()>> {
-                assert_eq!(self.0.pop_front(), Some(v.entry.node));
-                Ok(if v.entry.kind == Some(NodeKind::Dir) { Step::Enter(()) } else { Step::Next })
+                assert_eq!(self.0.pop_front(), Some(v.listed.entry.node));
+                Ok(if v.listed.entry.kind == Some(NodeKind::Dir) { Step::Enter(()) } else { Step::Next })
             }
-            fn batch(&mut self, entries: &[(DirEntry, Option<Result<NodeInfo>>)]) {
+            fn batch(&mut self, entries: &[Listed]) {
                 assert!(self.0.is_empty(), "a batch before the last one's entries");
-                assert!(entries.iter().all(|(e, i)| i.as_ref().unwrap().as_ref().unwrap().stat.node == e.node));
-                self.0.extend(entries.iter().map(|(e, _)| e.node));
+                assert!(entries.iter().all(|l| l.info.as_ref().unwrap().as_ref().unwrap().stat.node == l.entry.node));
+                self.0.extend(entries.iter().map(|l| l.entry.node));
                 self.1.push(entries.len());
             }
         }
@@ -485,7 +641,7 @@ mod tests {
         struct V(Vec<String>);
         impl Visitor<u64> for V {
             fn entry(&mut self, v: Visit<'_, u64>) -> Result<Step<u64>> {
-                Ok(Step::Enter(v.entry.node.id))
+                Ok(Step::Enter(v.listed.entry.node.id))
             }
             fn dir_failed(&mut self, dir: &u64, e: Error) -> Result<()> {
                 self.0.push(format!("{dir}: {}", e.kind()));

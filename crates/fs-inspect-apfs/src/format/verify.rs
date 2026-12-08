@@ -21,6 +21,7 @@ use fs_inspect_core::FindingExt;
 use fs_inspect_core::Scope;
 use fs_inspect_core::StructureKind;
 use fs_inspect_core::{Finding, FindingKind, Outcome, Result, Role, Site, VerifyScope};
+use fs_inspect_io::ReadContext;
 
 /// The checks; damage is a finding, anything else stops them.
 pub(crate) fn verify(fs: &ApfsFs, scope: &VerifyScope) -> Result<()> {
@@ -66,13 +67,14 @@ pub(crate) fn verify(fs: &ApfsFs, scope: &VerifyScope) -> Result<()> {
         integrity.not_covered(StructureKind::ApfsFsTree, "of encrypted volumes");
     }
     if scope.data {
-        sealed_data(fs)?;
+        sealed_data(fs, &scope.read_context)?;
     }
     Ok(())
 }
 
-/// The data hashes of every sealed volume whose seal is intact.
-fn sealed_data(fs: &ApfsFs) -> Result<()> {
+/// The data hashes of every sealed volume whose seal is intact; each read of file data
+/// carries `ctx`.
+fn sealed_data(fs: &ApfsFs, ctx: &ReadContext) -> Result<()> {
     let integrity = &fs.integrity;
     let unreadable = |site: &Site, why: String| Finding::new(site, FindingKind::Unreadable, Outcome::Damaged, why);
     let l = match fs.lookups() {
@@ -122,7 +124,7 @@ fn sealed_data(fs: &ApfsFs) -> Result<()> {
                 let at = p + (s - e.logical);
                 first.get_or_insert(at);
                 let out = &mut bytes[(s - from) as usize..(t - from) as usize];
-                match src.read_exact_at(at, out) {
+                match src.read_exact_at(at, out, ctx) {
                     Ok(()) => {}
                     Err(e) if e.scope() == Scope::Unit => failed = Some(e.to_string()),
                     Err(e) => return Err(e.into()),

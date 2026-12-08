@@ -23,13 +23,20 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::u64_at;
 use fs_inspect_core::{Error, Finding, FindingKind, Integrity, Outcome, Result, Role, Site, VerifyScope};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use std::collections::HashSet;
 
 /// The checks; damage is a finding, anything else stops them.
 pub(crate) fn verify(fs: &ZfsFs, scope: &VerifyScope) -> Result<()> {
     let integrity = fs.reader().integrity();
     labels(fs)?;
-    let mut w = Walk { fs, data: scope.data, seen: HashSet::new(), budget: fs.limits().max_tree_nodes };
+    let mut w = Walk {
+        fs,
+        data: scope.data,
+        ctx: &scope.read_context,
+        seen: HashSet::new(),
+        budget: fs.limits().max_tree_nodes,
+    };
     w.visit(fs.uberblock().rootbp, Owner::Mos)?;
     if let Some(ub) = fs.dir_values("com.delphix:zpool_checkpoint") {
         let bytes: Vec<u8> = ub.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -86,7 +93,7 @@ fn labels(fs: &ZfsFs) -> Result<()> {
                 }
                 let site = Site::new(StructureKind::ZfsLabel).id(top).at(at);
                 let mark = integrity.damage_mark();
-                let phys = match src.read_vec(at + PHYS_OFFSET, PHYS_SIZE) {
+                let phys = match src.read_vec(at + PHYS_OFFSET, PHYS_SIZE, NO_CONTEXT) {
                     Ok(b) => b,
                     Err(e) if e.scope() == Scope::Unit => {
                         let f = Finding::new(&site, FindingKind::Unreadable, Outcome::Recovered, e.to_string());
@@ -112,7 +119,7 @@ fn labels(fs: &ZfsFs) -> Result<()> {
                 if at + LABEL_SIZE > src.size() {
                     continue;
                 }
-                let ring = match src.read_vec(at + RING_OFFSET, RING_SIZE) {
+                let ring = match src.read_vec(at + RING_OFFSET, RING_SIZE, NO_CONTEXT) {
                     Ok(b) => b,
                     // The label's read failed above already.
                     Err(e) if e.scope() == Scope::Unit => continue,
@@ -143,6 +150,8 @@ struct Walk<'a> {
     fs: &'a ZfsFs,
     /// The files' blocks too.
     data: bool,
+    /// The context a read of a file's block (data or indirect) carries.
+    ctx: &'a ReadContext,
     /// Blocks read, by their first copy's place.
     seen: HashSet<(u64, u64)>,
     /// Blocks of metadata left to read.
@@ -175,7 +184,8 @@ impl Walk<'_> {
             if meta {
                 self.budget = self.budget.checked_sub(1).ok_or_else(|| Error::limit("zfs blocks in one walk"))?;
             }
-            let Some(b) = r.verify_copies(&bp)? else { continue };
+            let ctx = if bp.ty == ot::PLAIN_FILE_CONTENTS { self.ctx } else { NO_CONTEXT };
+            let Some(b) = r.verify_copies(&bp, ctx)? else { continue };
             if !meta {
                 continue;
             }

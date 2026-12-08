@@ -29,6 +29,7 @@ use fs_inspect_core::bytes::{u16_at, u32_at, u64_at};
 use fs_inspect_core::patch::{PatchBuilder, PatchTable};
 use fs_inspect_core::store::Scratch;
 use fs_inspect_core::{ByteRange, Error, ReplaySummary, Replayed, Result};
+use fs_inspect_io::NO_CONTEXT;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -343,7 +344,7 @@ impl Recovery<'_> {
             }
             let mut bytes = Vec::with_capacity(size as usize);
             for r in &at {
-                bytes.extend_from_slice(&self.vol.source().read_vec(r.offset, r.length as usize)?);
+                bytes.extend_from_slice(&self.vol.source().read_vec(r.offset, r.length as usize, NO_CONTEXT)?);
             }
             let sound = match kind {
                 Kind::FileRecord | Kind::IndexBuffer => apply_fixup(&mut bytes).is_ok_and(|f| !f.torn()),

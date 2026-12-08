@@ -10,6 +10,7 @@ use fs_inspect_core::ns as facet;
 use fs_inspect_core::{
     LinkTarget, Name, Namespace, NodeFlags, NodeId, NodeKind, RootKind, Security, StreamId, VolumePath, ns,
 };
+use fs_inspect_io::NO_CONTEXT;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -135,7 +136,7 @@ pub fn check_fixture(ns: &Arc<dyn Namespace>, fs: &str, dir: &str) {
                 assert_eq!(st.flags.contains(NodeFlags::APPEND_ONLY), flags.contains('a'), "{what}: {:?}", st.flags);
                 let r = ns.clone().open(n, StreamId::MAIN).unwrap();
                 let mut b = vec![0u8; r.len() as usize];
-                r.read_exact_at(0, &mut b).unwrap();
+                r.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
                 assert_eq!(sha(&b), l.field("sha256"), "{what}");
                 files += 1;
             }

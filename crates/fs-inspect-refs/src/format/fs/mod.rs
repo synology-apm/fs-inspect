@@ -46,9 +46,9 @@ pub struct RefsFs {
     /// The Object ID table's pages read, by its seeks and its walk ([`RefsFs::object_reader`]).
     object_pages: Arc<PageCache>,
     /// The security table's descriptors by key, read once.
-    security: std::sync::OnceLock<Result<std::collections::HashMap<crate::format::files::SecurityKey, Vec<u8>>>>,
+    security: fs_inspect_core::settled::Settled<std::collections::HashMap<crate::format::files::SecurityKey, Vec<u8>>>,
     /// [`RefsFs::log_state`], read once.
-    log: std::sync::OnceLock<Result<Option<LogState>>>,
+    log: fs_inspect_core::settled::Settled<Option<LogState>>,
     /// The records the listings gave last, while a hold lives.
     listed: fs_inspect_core::Held<ns::Listed>,
 }
@@ -147,23 +147,26 @@ impl fs_inspect_core::Filesystem for RefsFs {
         Some(self)
     }
 
-    /// From the log: no page at or past the checkpoint's position, clean. Pages there may hold
-    /// changes the checkpoint does not (replayed at mount), but a clean dismount writes some
-    /// too, and what they hold is not read: not known then.
     fn verify(&self, scope: &fs_inspect_core::VerifyScope) -> Result<()> {
         verify::verify(self, scope)
     }
 
-    fn consistency(&self) -> fs_inspect_core::Consistency {
+    /// From the log: no page at or past the checkpoint's position, clean. Pages there may hold
+    /// changes the checkpoint does not (replayed at mount), but a clean dismount writes some
+    /// too, and what they hold is not read: not known then.
+    fn consistency(&self) -> Result<fs_inspect_core::Consistency> {
         use fs_inspect_core::Consistency;
-        match self.log_state() {
+        Ok(match self.log_state() {
             Ok(Some(l)) if l.last >= self.cp.log_lsn => {
                 Consistency::Unknown("the log has pages at or past the checkpoint's position".into())
             }
             Ok(Some(_)) => Consistency::Clean,
             Ok(None) => Consistency::Unknown("the log could not be placed".into()),
-            Err(e) => Consistency::Unknown(format!("the log could not be read: {e}")),
-        }
+            Err(e) if fs_inspect_core::settled::is_lasting(&e) => {
+                Consistency::Unknown(format!("the log could not be read: {e}"))
+            }
+            Err(e) => return Err(e),
+        })
     }
 
     fn implicit_exclusions(&self) -> Result<Vec<ByteRange>> {

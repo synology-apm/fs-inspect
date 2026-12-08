@@ -1,7 +1,8 @@
 //! [`LogicalSource`]: a logical device read through its map from the members present.
 
 use crate::map::{LogicalMap, MemberIx};
-use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, read_runs, runs};
+use fs_inspect_io::ReadContext;
+use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_batched, read_runs, runs};
 use fs_inspect_io::{BlockSource, DynSource, check_range};
 use fs_inspect_io::{SourceError, SourceErrorKind};
 use std::sync::Arc;
@@ -30,9 +31,9 @@ impl LogicalSource {
         self.members.get(m).and_then(|s| s.as_ref())
     }
 
-    fn read_member(&self, m: MemberIx, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_member(&self, m: MemberIx, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         match self.member(m) {
-            Some(s) => s.read_exact_at(offset, buf),
+            Some(s) => s.read_exact_at(offset, buf, ctx),
             None => Err(SourceError::new(SourceErrorKind::Corrupt, format!("member {m} is missing"))),
         }
     }
@@ -70,18 +71,18 @@ impl LogicalSource {
     }
 
     /// Read the piece at logical `pos` placed at `place` into `piece`, alone.
-    fn read_place(&self, place: Place, pos: u64, piece: &mut [u8]) -> Result<(), SourceError> {
+    fn read_place(&self, place: Place, pos: u64, piece: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         match place {
             Place::Hole => {
                 piece.fill(0);
                 Ok(())
             }
-            Place::Member(m, at) => match self.read_member(m, at, piece) {
+            Place::Member(m, at) => match self.read_member(m, at, piece, ctx) {
                 Ok(()) => Ok(()),
                 Err(e) if e.is_cancelled() => Err(e),
-                Err(_) => self.read_piece(pos, piece),
+                Err(_) => self.read_piece(pos, piece, ctx),
             },
-            Place::Missing => self.read_piece(pos, piece),
+            Place::Missing => self.read_piece(pos, piece, ctx),
         }
     }
 }
@@ -89,14 +90,14 @@ impl LogicalSource {
 impl LogicalSource {
     /// Read `piece` (inside one chunk) at logical `pos`: from the first copy that reads, else
     /// rebuilt from the rest of its row.
-    fn read_piece(&self, pos: u64, piece: &mut [u8]) -> Result<(), SourceError> {
+    fn read_piece(&self, pos: u64, piece: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         let segs = &self.map.segments;
         let seg = &segs[segs.partition_point(|s| s.start + s.len <= pos)];
         let p = seg.layout.locate(pos - seg.start, seg.len);
         let areas = seg.layout.areas();
         let mut last: Option<SourceError> = None;
         for &(ai, at) in &p.copies {
-            match self.read_member(areas[ai].member, at, piece) {
+            match self.read_member(areas[ai].member, at, piece, ctx) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(e) => last = Some(e),
@@ -113,7 +114,7 @@ impl LogicalSource {
             if ai == lost || Some(ai) == rb.q {
                 continue;
             }
-            self.read_member(a.member, a.start + rb.at, &mut tmp)
+            self.read_member(a.member, a.start + rb.at, &mut tmp, ctx)
                 .map_err(|e| e.context(format_args!("cannot rebuild a chunk at {pos} from member {}", a.member)))?;
             for (x, y) in piece.iter_mut().zip(&tmp) {
                 *x ^= *y;
@@ -129,11 +130,11 @@ impl BlockSource for LogicalSource {
     /// Otherwise the pieces one member holds close together (consecutive chunks of a stripe,
     /// across a parity chunk) are read from it in one request. A piece read alone, or one of
     /// a request that failed, takes `read_piece`.
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         check_range(offset, buf.len(), self.map.len)?;
         let first = self.place(offset, buf.len() as u64);
         if first.0 == buf.len() {
-            return self.read_place(first.1, offset, buf);
+            return self.read_place(first.1, offset, buf, ctx);
         }
         // `(at in buf, length, logical offset, place)` of each piece, and `(member, member
         // offset, length, piece)` of those read from a member.
@@ -155,18 +156,65 @@ impl BlockSource for LogicalSource {
         for group in on.chunk_by(|a, b| a.0 == b.0) {
             let Some(src) = self.member(group[0].0) else { continue };
             let items = group.iter().map(|&(_, at, n, k)| (at, n, k));
-            read_runs::<_, SourceError>(&**src, runs(items, max, GAP_BYTES), &mut |k, bytes| {
+            read_runs::<_, SourceError>(&**src, ctx, runs(items, max, GAP_BYTES), &mut |k, bytes| {
                 let (at, n, pos, _) = pieces[k];
                 match bytes {
                     Some(b) => buf[at..at + n].copy_from_slice(b),
-                    None => self.read_piece(pos, &mut buf[at..at + n])?,
+                    None => self.read_piece(pos, &mut buf[at..at + n], ctx)?,
                 }
                 Ok(())
             })?;
         }
         for &(at, n, pos, place) in &pieces {
             if !matches!(place, Place::Member(..)) {
-                self.read_place(place, pos, &mut buf[at..at + n])?;
+                self.read_place(place, pos, &mut buf[at..at + n], ctx)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every part of every run cut into pieces inside one chunk each; each member's pieces
+    /// handed to it as one batch ([`read_batched`]), a piece of a batch that fails then read
+    /// alone (`read_piece`). A batch of one run reads as `read_exact_at` does.
+    fn read_batch(&self, runs: &mut [fs_inspect_io::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+        if let [r] = runs {
+            return self.read_exact_at(r.offset, r.buf, ctx);
+        }
+        // `(logical offset, place, bytes)` of each piece, and `(member, member offset, length,
+        // piece)` of those read from a member.
+        let mut pieces: Vec<(u64, Place, &mut [u8])> = Vec::new();
+        let mut on: Vec<(MemberIx, u64, u64, usize)> = Vec::new();
+        for r in runs.iter_mut() {
+            check_range(r.offset, r.buf.len(), self.map.len)?;
+            for (pos, mut rest) in fs_inspect_io::parts_of(r.offset, r.buf, r.parts) {
+                let mut at = pos;
+                while !rest.is_empty() {
+                    let (n, place) = self.place(at, rest.len() as u64);
+                    let (piece, tail) = std::mem::take(&mut rest).split_at_mut(n);
+                    if let Place::Member(m, o) = place {
+                        on.push((m, o, n as u64, pieces.len()));
+                    }
+                    pieces.push((at, place, piece));
+                    (rest, at) = (tail, at + n as u64);
+                }
+            }
+        }
+        on.sort_unstable_by_key(|&(m, at, _, _)| (m, at));
+        for group in on.chunk_by(|a, b| a.0 == b.0) {
+            let Some(src) = self.member(group[0].0) else { continue };
+            let items = group.iter().map(|&(_, at, n, k)| (at, n, k)).collect();
+            read_batched::<_, SourceError>(&**src, ctx, plan(items, BATCH_BYTES, GAP_BYTES), &mut |k, bytes| {
+                let (pos, _, piece) = &mut pieces[k];
+                match bytes {
+                    Some(b) => piece.copy_from_slice(b),
+                    None => self.read_piece(*pos, piece, ctx)?,
+                }
+                Ok(())
+            })?;
+        }
+        for (pos, place, piece) in &mut pieces {
+            if !matches!(place, Place::Member(..)) {
+                self.read_place(*place, *pos, piece, ctx)?;
             }
         }
         Ok(())
@@ -186,6 +234,7 @@ mod tests {
     use super::*;
     use crate::map::{Area, Layout, ParityAlgo, Segment, parity_place};
     use fs_inspect_io::MemSource;
+    use fs_inspect_io::NO_CONTEXT;
     use proptest::prelude::*;
 
     /// Members holding `data` laid out by `l` (parity computed; RAID 6's Q left as garbage,
@@ -247,7 +296,7 @@ mod tests {
                 }).collect()
             };
             let mut got = vec![0u8; len as usize];
-            LogicalSource::new(map.clone(), srcs(None)).read_exact_at(0, &mut got).unwrap();
+            LogicalSource::new(map.clone(), srcs(None)).read_exact_at(0, &mut got, NO_CONTEXT).unwrap();
             prop_assert!(got == data, "whole read");
             // Degraded: one member missing, where the layout keeps a copy (RAID 6 only rebuilds
             // through P, so the missing one must not be needed with Q).
@@ -261,7 +310,7 @@ mod tests {
                 let mut step = 700u64;
                 while pos < len {
                     let k = step.min(len - pos) as usize;
-                    src.read_exact_at(pos, &mut got[pos as usize..pos as usize + k]).unwrap();
+                    src.read_exact_at(pos, &mut got[pos as usize..pos as usize + k], NO_CONTEXT).unwrap();
                     pos += k as u64;
                     step = step * 7 % 1500 + 1;
                 }
@@ -290,10 +339,10 @@ mod tests {
             .collect();
         let src = LogicalSource::new(map, srcs);
         let mut got = vec![0u8; 4096];
-        src.read_exact_at(8192, &mut got).unwrap();
+        src.read_exact_at(8192, &mut got, NO_CONTEXT).unwrap();
         assert!(got[..] == data[8192..8192 + 4096]);
         assert_eq!(stats.counts().reads, 1);
-        src.read_exact_at(4096, &mut got).unwrap();
+        src.read_exact_at(4096, &mut got, NO_CONTEXT).unwrap();
         assert!(got[..] == data[4096..8192]);
     }
 
@@ -327,11 +376,11 @@ mod tests {
                     .collect()
             };
             let mut got = vec![0u8; 1 << 20];
-            LogicalSource::new(map.clone(), srcs(None)).read_exact_at(1 << 20, &mut got).unwrap();
+            LogicalSource::new(map.clone(), srcs(None)).read_exact_at(1 << 20, &mut got, NO_CONTEXT).unwrap();
             assert!(got[..] == data[1 << 20..2 << 20]);
             assert_eq!(stats.counts().reads, members_read, "{layout:?}");
             let parity = matches!(layout, Layout::Parity { .. });
-            let res = LogicalSource::new(map, srcs(Some(c * 5 + 100))).read_exact_at(1 << 20, &mut got);
+            let res = LogicalSource::new(map, srcs(Some(c * 5 + 100))).read_exact_at(1 << 20, &mut got, NO_CONTEXT);
             if parity {
                 res.unwrap();
                 assert!(got[..] == data[1 << 20..2 << 20]);

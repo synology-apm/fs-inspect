@@ -36,6 +36,7 @@ use fs_inspect_core::read::mapped_blocks;
 use fs_inspect_core::{
     ByteRange, DiagCode, DirEntry, Error, FileExtent, Integrity, Name, NameMatch, Result, Role, Site,
 };
+use fs_inspect_io::NO_CONTEXT;
 use std::ops::ControlFlow;
 
 pub(crate) const S_IFDIR: u16 = 0o040000;
@@ -119,7 +120,7 @@ fn data_blocks(extents: &[FileExtent], dbs: u64) -> impl Iterator<Item = u64> + 
 impl XfsFs {
     /// The namespace is only answered with a clean log.
     pub(crate) fn check_log(&self) -> Result<()> {
-        match self.log_state() {
+        match self.log_state()? {
             LogState::Clean { .. } => Ok(()),
             LogState::Dirty { why, .. } => {
                 Err(Error::unsupported(format!("xfs lookup while the log holds changes to replay ({why})")))
@@ -347,7 +348,7 @@ impl XfsFs {
         for agno in ags {
             let off = sb.ag_byte(agno, 0).and_then(|o| o.checked_add(u64::from(sb.sectsize)));
             let off = off.ok_or_else(|| Error::corrupt("xfs: AGF offset overflows"))?;
-            let agf = self.source().read_vec(off, usize::from(sb.sectsize))?;
+            let agf = self.source().read_vec(off, usize::from(sb.sectsize), NO_CONTEXT)?;
             let bad = |e: Error| e.context(format_args!("xfs refcount btree of AG {agno}"));
             crate::format::ag::Agf::parse(&agf, g, agno).map_err(bad)?;
             let root = be_u32_at(&agf, AGF_REFCOUNT_ROOT).map_err(|e| bad(e.into()))?;
@@ -376,7 +377,7 @@ impl XfsFs {
         let sb = g.sb();
         *budget = budget.checked_sub(1).ok_or_else(|| Error::limit("xfs refcount btree nodes"))?;
         let off = g.ag_byte(agno, u64::from(agbno)).ok_or_else(|| Error::corrupt(format!("node {agbno} outside")))?;
-        let b = self.source().read_vec(off, sb.blocksize as usize)?;
+        let b = self.source().read_vec(off, sb.blocksize as usize, NO_CONTEXT)?;
         let h = btree::check_block(&b, g, REFCBT, agno, agbno)?;
         if h.level != level {
             return Err(Error::corrupt(format!("node {agbno} at level {} (expected {level})", h.level)));
@@ -776,18 +777,18 @@ mod tests {
     fn image(dir: &str, image: &str) -> Vec<u8> {
         let src = fixture(dir, image);
         let mut b = vec![0u8; src.size() as usize];
-        src.read_exact_at(0, &mut b).unwrap();
+        src.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         b
     }
 
     fn inode(fs: &XfsFs, ino: u64) -> (Dinode, Vec<u8>) {
-        let raw = fs.source().read_vec(fs.inode_byte(ino).unwrap(), fs.inode_len()).unwrap();
+        let raw = fs.source().read_vec(fs.inode_byte(ino).unwrap(), fs.inode_len(), NO_CONTEXT).unwrap();
         (fs.parse_inode(ino, &raw).unwrap().unwrap(), raw)
     }
 
     fn names(fs: &XfsFs, dir: NodeId) -> Vec<DirEntry> {
         let mut out = Vec::new();
-        fs.read_dir(dir, &mut |e| {
+        fs.read_dir(dir, &mut |e, _| {
             out.push(e);
             ControlFlow::Continue(())
         })
@@ -816,7 +817,7 @@ mod tests {
     fn at(fs: &XfsFs, path: &str) -> NodeId {
         path.split('/')
             .filter(|c| !c.is_empty())
-            .fold(NodeId::new(0, fs.superblock().rootino), |n, c| fs.lookup(n, &Name::new(c)).unwrap().unwrap().node)
+            .fold(NodeId::new(0, fs.superblock().rootino), |n, c| fs.lookup(n, &Name::new(c)).unwrap().unwrap().0.node)
     }
 
     /// Indexed lookup equals the linear one for each name of every directory, names that are
@@ -854,7 +855,7 @@ mod tests {
                     probes += 1;
                 }
                 for e in &entries {
-                    assert_eq!(fs.lookup(node, &e.name).unwrap().as_ref(), Some(e), "{img} {node}");
+                    assert_eq!(fs.lookup(node, &e.name).unwrap().map(|f| f.0).as_ref(), Some(e), "{img} {node}");
                 }
             }
             assert!(fs.warnings().is_empty(), "{img}: {:?}", fs.warnings());
@@ -901,7 +902,7 @@ mod tests {
         let entries = names(&fs, big);
         let fs = open(Arc::new(MemSource::new(bytes)));
         for e in &entries {
-            assert_eq!(fs.lookup(big, &e.name).unwrap().as_ref(), Some(e), "{img}");
+            assert_eq!(fs.lookup(big, &e.name).unwrap().map(|f| f.0).as_ref(), Some(e), "{img}");
         }
         assert_eq!(fs.lookup(big, &Name::new("no-such-name")).unwrap(), None);
         let w = fs.warnings();
@@ -932,7 +933,7 @@ mod tests {
         assert_eq!(all.len(), 400);
         let before = counter.stats();
         let mut n = 0;
-        fs.read_dir(big, &mut |_| {
+        fs.read_dir(big, &mut |_, _| {
             n += 1;
             ControlFlow::Break(())
         })

@@ -4,10 +4,12 @@
 //! junctions, owners and attributes.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+use fs_inspect_core::InfoSink;
 use fs_inspect_core::WantExt;
 use fs_inspect_core::{
     DirEntry, DriverContext, FileReader, LinkTarget, Namespace, NodeKind, Security, StreamId, VolumePath, Want, ns,
 };
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_refs::RefsFs;
 use fs_inspect_testkit::SparseSource;
 use sha2::{Digest, Sha256};
@@ -54,7 +56,7 @@ fn sha(b: &[u8]) -> String {
 
 fn read(r: &dyn FileReader, off: u64, len: u64) -> Vec<u8> {
     let mut b = vec![0u8; len as usize];
-    r.read_exact_at(off, &mut b).unwrap();
+    r.read_exact_at(off, &mut b, NO_CONTEXT).unwrap();
     b
 }
 
@@ -178,10 +180,14 @@ fn infos_match(hold: bool) {
         let nodes: Vec<_> = ns::list(&*fs, dir).unwrap().iter().map(|e| e.node).collect();
         let mut got: Vec<Option<Result<fs_inspect_core::NodeInfo, String>>> = (0..nodes.len()).map(|_| None).collect();
         ns.clone()
-            .node_infos(&nodes, Want::ALL | Want::OPEN, &mut |k, info| {
-                got[k] = Some(info.map_err(|e| e.to_string()));
-                std::ops::ControlFlow::Continue(())
-            })
+            .node_infos(
+                &nodes,
+                Want::ALL | Want::OPEN,
+                &mut InfoSink::new(&mut |k, info| {
+                    got[k] = Some(info.map_err(|e| e.to_string()));
+                    std::ops::ControlFlow::Continue(())
+                }),
+            )
             .unwrap();
         for (node, got) in nodes.iter().zip(got) {
             let (got, want) = (got.expect("every node given"), fs.node_info(*node, Want::ALL));
@@ -229,7 +235,7 @@ fn node_ids_and_names_that_name_nothing_are_refused() {
     let err = Arc::clone(&fs).open(root, StreamId::MAIN).err().unwrap();
     assert_eq!(err.kind(), ErrorKind::InvalidArgument, "{err}");
 
-    let err = fs.read_dir_after(root, &Name::Bytes(b"docs".to_vec()), &mut |_| std::ops::ControlFlow::Continue(()));
+    let err = fs.read_dir_after(root, &Name::Bytes(b"docs".to_vec()), &mut |_, _| std::ops::ControlFlow::Continue(()));
     assert_eq!(err.unwrap_err().kind(), ErrorKind::InvalidArgument);
 
     assert_eq!(fs.exclusion_ranges(root).unwrap(), vec![]);

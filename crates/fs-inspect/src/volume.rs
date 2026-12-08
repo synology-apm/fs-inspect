@@ -13,6 +13,7 @@ use fs_inspect_core::{
     ByteRange, DiagCode, Diagnostic, Diagnostics, DriverContext, Error, Filesystem, FsInfo, FsKind, Peers, Result,
 };
 use fs_inspect_core::{ChecksumPolicy, Checksums, FindingSink};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{DynSource, HeadSource};
 use std::sync::Arc;
 
@@ -302,7 +303,7 @@ impl Volume {
     }
 
     /// Whether the volume's metadata is consistent on disk.
-    pub(crate) fn consistency(&self) -> fs_inspect_core::Consistency {
+    pub(crate) fn consistency(&self) -> Result<fs_inspect_core::Consistency> {
         self.instances.consistency()
     }
 
@@ -432,7 +433,7 @@ fn file_content(fs: &Arc<dyn Filesystem>, kind: fs_inspect_core::FsKind) -> Resu
     while let Some(dir) = dirs.pop() {
         let mut entries = Vec::new();
         if ns
-            .read_dir(dir, &mut |e| {
+            .read_dir(dir, &mut |e, _| {
                 entries.push(e);
                 ControlFlow::Continue(())
             })
@@ -457,7 +458,7 @@ fn file_content(fs: &Arc<dyn Filesystem>, kind: fs_inspect_core::FsKind) -> Resu
                 NodeKind::File if !info.stat.flags.contains(NodeFlags::SYSTEM) => {
                     out.files += 1;
                     for s in info.streams_to_open() {
-                        let segs = ns.clone().open(e.node, s).and_then(|f| f.segments());
+                        let segs = ns.clone().open(e.node, s).and_then(|f| f.segments(NO_CONTEXT));
                         let Ok(segs) = segs else {
                             out.unreadable += 1;
                             continue;

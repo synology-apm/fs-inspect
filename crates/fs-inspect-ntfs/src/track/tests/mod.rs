@@ -9,6 +9,7 @@ use fs_inspect_change::testing::{self, Recorded};
 use fs_inspect_change::{Evidence, Reason};
 use fs_inspect_core::ByteRange;
 use fs_inspect_core::range::list;
+use fs_inspect_io::NO_CONTEXT;
 use harness::*;
 
 const K: u64 = 1024;
@@ -755,7 +756,7 @@ fn read_errors_and_truncation() {
     let reads = check_read_failures(w.source(), 400, go);
     assert!(reads > 5, "{reads}");
     let mut img = vec![0u8; w.source().size() as usize];
-    w.source().read_exact_at(0, &mut img).unwrap();
+    w.source().read_exact_at(0, &mut img, NO_CONTEXT).unwrap();
     check_truncations(&img, 200, go);
 }
 
@@ -781,7 +782,7 @@ fn mutation_base() -> &'static (Vec<u8>, Vec<ByteRange>, Recorded) {
         w.write(a, 0, 4 * K);
         let src = w.source();
         let mut bytes = vec![0u8; src.size() as usize];
-        src.read_exact_at(0, &mut bytes).unwrap();
+        src.read_exact_at(0, &mut bytes, NO_CONTEXT).unwrap();
         (bytes, w.j_ranges(), sig)
     })
 }

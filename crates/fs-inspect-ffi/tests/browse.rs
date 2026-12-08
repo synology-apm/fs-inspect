@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 #![allow(unsafe_code)]
 
+use fs_inspect::NO_CONTEXT;
 use fs_inspect_ffi::*;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
@@ -19,7 +20,7 @@ fn image(dir: &std::path::Path) -> CString {
         fs_inspect_testkit::fixture("ntfs/browse").join("ntfs-browse.fsbs"),
     );
     let p = dir.join("ntfs.img");
-    std::fs::write(&p, src.read_vec(0, src.size() as usize).unwrap()).unwrap();
+    std::fs::write(&p, src.read_vec(0, src.size() as usize, NO_CONTEXT).unwrap()).unwrap();
     CString::new(p.to_str().unwrap()).unwrap()
 }
 
@@ -237,13 +238,15 @@ fn browse_and_read() {
 
     // Looked up in its directory: by its listed text, by its bytes (case as NTFS compares).
     let look = |name: &[u8], flags: u32| {
-        let mut n = FsInspectNode::default();
-        let s = fs_inspect_fs_lookup(o.fs, r.node, name.as_ptr(), name.len(), flags, &mut n, ptr::null());
-        (s, n)
+        let (s, g) = lookup(o.fs, r.node, name, flags, ptr::null());
+        (s, g.map_or_else(FsInspectNode::default, |g| g.node))
     };
     let (s, n) = look(b"plain.bin", 0);
     assert_eq!((s, n), (FS_INSPECT_OK, plain), "{}", last_error());
     same_stat(&stat(o.fs, n), &st);
+    let stat_opts = FsInspectDirOptions { flags: FS_INSPECT_DIR_FLAG_STAT, ..sized() };
+    let (_, g) = lookup(o.fs, r.node, b"plain.bin", 0, &stat_opts);
+    same_stat(g.unwrap().stat.as_ref().unwrap(), &st);
     assert_eq!(look(b"PLAIN.BIN", FS_INSPECT_LOOKUP_FLAG_RAW).1, plain);
     assert_eq!(look(b"no such", 0).0, FS_INSPECT_E_NOT_FOUND);
     assert_eq!(look(b"bad\\q", 0).0, FS_INSPECT_E_INVALID_ARGUMENT);
@@ -913,6 +916,7 @@ struct Got {
     kind: u32,
     node: FsInspectNode,
     stat: Option<FsInspectStat>,
+    entry_stat: Option<FsInspectEntryStat>,
 }
 
 /// `e` copied out (its pointers valid until the next call on what it came from).
@@ -921,7 +925,9 @@ fn got(e: &FsInspectDirEntry) -> Got {
     assert_eq!(e.occurrence, 1, "{name}: a sound directory's names are each one");
     // SAFETY: NULL or the listing's stat, valid until the next call.
     let stat = unsafe { e.stat.as_ref() }.copied();
-    Got { name, raw: bytes(e.raw, e.raw_len), encoding: e.encoding, kind: e.kind, node: e.node, stat }
+    // SAFETY: as `stat`.
+    let entry_stat = unsafe { e.entry_stat.as_ref() }.copied();
+    Got { name, raw: bytes(e.raw, e.raw_len), encoding: e.encoding, kind: e.kind, node: e.node, stat, entry_stat }
 }
 
 /// The entries of `d` from where it is to the end, `page` at a time.
@@ -956,6 +962,34 @@ fn listing(fs: *const FsInspectFs, dir: FsInspectNode, opts: *const FsInspectDir
     let out = read_rest(d, page);
     fs_inspect_dir_free(d);
     out
+}
+
+/// The entry `name` of `dir` looked up with `flags` and `opts`, from the one-entry listing
+/// `fs_inspect_fs_lookup` hands (`None` on failure).
+fn lookup(
+    fs: *const FsInspectFs,
+    dir: FsInspectNode,
+    name: &[u8],
+    flags: u32,
+    opts: *const FsInspectDirOptions,
+) -> (FsInspectStatus, Option<Got>) {
+    let mut l = ptr::null_mut();
+    let s = fs_inspect_fs_lookup(fs, dir, name.as_ptr(), name.len(), flags, opts, &mut l, ptr::null_mut(), ptr::null());
+    if s != FS_INSPECT_OK {
+        assert!(l.is_null());
+        return (s, None);
+    }
+    let mut info: FsInspectListingInfo = sized();
+    assert_eq!(fs_inspect_listing_get_info(l, &mut info), FS_INSPECT_OK);
+    assert_eq!((info.dir, info.whole), (dir, false));
+    let mut es: Vec<FsInspectDirEntry> = (0..2).map(|_| zeroed()).collect();
+    let mut n = 0usize;
+    let esz = size_of::<FsInspectDirEntry>();
+    assert_eq!(fs_inspect_listing_read(l, 0, es.as_mut_ptr(), 2, esz, &mut n), FS_INSPECT_OK);
+    assert_eq!(n, 1, "one entry");
+    let g = got(&es[0]);
+    fs_inspect_listing_free(l);
+    (s, Some(g))
 }
 
 fn same_stat(a: &FsInspectStat, b: &FsInspectStat) {
@@ -1037,6 +1071,43 @@ fn listings_with_stats_and_batched_stats() {
     bad.flags = 1 << 7;
     let mut d = ptr::null_mut();
     assert_eq!(fs_inspect_dir_open(o.fs, r.node, &bad, &mut d, ptr::null()), FS_INSPECT_E_UNSUPPORTED);
+}
+
+/// Entry stats: every entry has one and no stat; a file's agrees with its stat in what the
+/// NTFS index copy keeps exactly (kind, presence) and, on this freshly written volume, its size.
+#[test]
+fn listings_with_entry_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = open(&image(dir.path()));
+    let r = root(o.fs);
+    let opts = FsInspectDirOptions { flags: FS_INSPECT_DIR_FLAG_ENTRY_STAT, ..sized() };
+    let shown = listing(o.fs, r.node, &opts, 5);
+    assert!(shown.len() > 3);
+    for g in &shown {
+        assert!(g.stat.is_none(), "{}", g.name);
+        let e = g.entry_stat.as_ref().unwrap_or_else(|| panic!("{}: no entry stat", g.name));
+        assert_eq!(e.struct_size, size_of::<FsInspectEntryStat>());
+        let st = stat(o.fs, g.node);
+        assert_eq!((e.kind, e.presence), (st.kind, st.presence), "{}", g.name);
+    }
+    let plain = shown.iter().find(|g| g.name == "plain.bin").unwrap();
+    let e = plain.entry_stat.unwrap();
+    assert_eq!(e.size, stat(o.fs, plain.node).size);
+    assert_ne!(e.has & FS_INSPECT_HAS_FLAG_MODIFIED, 0);
+    // Looked up with the same options, each entry is the one listed.
+    for g in &shown {
+        let (s, found) = lookup(o.fs, r.node, g.name.as_bytes(), 0, &opts);
+        assert_eq!(s, FS_INSPECT_OK, "{}: {}", g.name, last_error());
+        let f = found.unwrap();
+        let (l, e) = (f.entry_stat.unwrap(), g.entry_stat.unwrap());
+        assert_eq!((f.node, f.stat.is_none()), (g.node, true), "{}", g.name);
+        assert_eq!(
+            (l.kind, l.size, l.allocated, l.has, l.times.modified.secs, l.windows.attributes, l.presence),
+            (e.kind, e.size, e.allocated, e.has, e.times.modified.secs, e.windows.attributes, e.presence),
+            "{}",
+            g.name
+        );
+    }
 }
 
 /// A directory collected whole into a listing: the entries a handle reads, found by identity
@@ -1298,84 +1369,99 @@ fn small_files_read_ahead_of_their_opening() {
     }
     let small: Vec<usize> = (0..sibs.len()).filter(|&i| sibs[i].readable && sibs[i].size <= 256 << 10).collect();
     assert!(small.len() >= 3, "{} small files", small.len());
+    // Two opened with bytes to read (a read of none runs no batch), and the first file a batch
+    // reads ahead, in listing order.
+    let with_bytes: Vec<usize> = small.iter().copied().filter(|&i| sibs[i].size > 0).collect();
+    let (first, second) = (with_bytes[0], with_bytes[1]);
+    let other = small.iter().copied().find(|&i| i != first && i != second).unwrap();
+    let small = [first, second, other];
 
     let mut ra = ptr::null_mut();
     let opts = FsInspectReadAheadOptions { batch_files: 2, ..sized() };
     assert_eq!(fs_inspect_fs_read_ahead_new(o.fs, &opts, &mut ra, ptr::null()), FS_INSPECT_OK, "{}", last_error());
 
-    // A buffer's bytes (freed), or None for NULL.
-    let content = |b: *mut FsInspectBuf| (!b.is_null()).then(|| buf(b));
-    let read = |i: usize| {
-        let mut b = 9usize as *mut FsInspectBuf;
-        let st = fs_inspect_read_ahead_read(ra, s, i, &mut b, ptr::null());
-        assert_eq!(st, FS_INSPECT_OK, "{}", last_error());
-        content(b)
+    let stats = || {
+        let mut stats: FsInspectReadAheadStats = sized();
+        assert_eq!(fs_inspect_read_ahead_get_stats(ra, &mut stats), FS_INSPECT_OK);
+        stats
     };
-    let whole = |n: FsInspectNode| {
-        let mut f = ptr::null_mut();
-        assert_eq!(fs_inspect_fs_open(o.fs, n, 0, ptr::null_mut(), &mut f, ptr::null()), FS_INSPECT_OK);
-        let mut v = vec![0u8; stat(o.fs, n).size as usize];
+    // A file's handle and metadata.
+    let open = |i: usize, c: *const FsInspectCancel| {
+        let mut f = 9usize as *mut FsInspectFile;
+        let st = fs_inspect_read_ahead_open(ra, s, i, &mut f, c);
+        (st, f)
+    };
+    // A handle's whole stream (freed).
+    let content = |f: *mut FsInspectFile| {
+        let mut size = 0u64;
+        assert_eq!(fs_inspect_file_get_size(f, &mut size), FS_INSPECT_OK);
+        let mut v = vec![0u8; size as usize];
         let mut got = 0usize;
-        assert_eq!(fs_inspect_file_read_at(f, 0, v.as_mut_ptr(), v.len(), &mut got, ptr::null()), FS_INSPECT_OK);
+        let st = fs_inspect_file_read_at(f, 0, v.as_mut_ptr(), v.len(), &mut got, ptr::null());
+        assert_eq!(st, FS_INSPECT_OK, "{}", last_error());
         assert_eq!(got, v.len());
         fs_inspect_file_free(f);
         v
     };
-    let answer = |i: usize| {
-        let mut a = 9;
-        let mut kept = 9usize as *mut FsInspectBuf;
-        let st = fs_inspect_read_ahead_try_open(ra, s, i, &mut a, &mut kept);
-        assert_eq!(st, FS_INSPECT_OK, "{}", last_error());
-        assert_eq!(a == FS_INSPECT_AHEAD_KEPT, !kept.is_null());
-        (a, content(kept))
+    let whole = |n: FsInspectNode| {
+        let mut f = ptr::null_mut();
+        assert_eq!(fs_inspect_fs_open(o.fs, n, 0, ptr::null_mut(), &mut f, ptr::null()), FS_INSPECT_OK);
+        content(f)
     };
     let kept = |n: FsInspectNode| {
         let mut yes = false;
         assert_eq!(fs_inspect_read_ahead_is_kept(ra, n, &mut yes), FS_INSPECT_OK, "{}", last_error());
         yes
     };
+    let opened = |i: usize| {
+        let (st, f) = open(i, ptr::null());
+        assert_eq!(st, FS_INSPECT_OK, "{}", last_error());
+        f
+    };
     assert!(!kept(sibs[small[2]].node), "nothing kept before a batch");
-    assert_eq!(answer(small[0]), (FS_INSPECT_AHEAD_ALONE, None), "the first opened is read alone");
-    assert_eq!(answer(small[1]), (FS_INSPECT_AHEAD_BATCH, None));
-    assert_eq!(read(small[1]).unwrap(), whole(sibs[small[1]].node), "read with a batch");
+    assert_eq!(content(opened(small[0])), whole(sibs[small[0]].node), "the first opened is read alone");
+    assert_eq!(stats().batches, 0);
+    let batched = opened(small[1]);
+    assert!(!kept(sibs[small[2]].node), "opening reads no batch");
+    let mut st_c: FsInspectStat = sized();
+    assert_eq!(fs_inspect_file_get_stat(batched, &mut st_c), FS_INSPECT_OK);
+    assert_eq!(st_c.size, sibs[small[1]].size, "the listing's metadata");
+    assert_eq!(content(batched), whole(sibs[small[1]].node), "read with a batch");
     assert!(kept(sibs[small[2]].node), "the batch's other file is kept");
-    assert_eq!(answer(small[2]), (FS_INSPECT_AHEAD_KEPT, Some(whole(sibs[small[2]].node))), "kept");
-    let mut stats: FsInspectReadAheadStats = sized();
-    assert_eq!(fs_inspect_read_ahead_get_stats(ra, &mut stats), FS_INSPECT_OK);
-    assert_eq!((stats.hits, stats.misses, stats.batches, stats.files_read), (1, 2, 1, 2));
-    let mut a = 0;
-    let mut kb = ptr::null_mut();
-    let st = fs_inspect_read_ahead_try_open(ra, s, sibs.len(), &mut a, &mut kb);
-    assert_eq!(st, FS_INSPECT_E_NOT_FOUND);
-    let st = fs_inspect_read_ahead_try_open(ra, s, 0, ptr::null_mut(), &mut kb);
-    assert_eq!(st, FS_INSPECT_E_INVALID_ARGUMENT);
-    let st = fs_inspect_read_ahead_try_open(ra, s, 0, &mut a, ptr::null_mut());
-    assert_eq!(st, FS_INSPECT_E_INVALID_ARGUMENT);
+    assert_eq!(content(opened(small[2])), whole(sibs[small[2]].node), "kept");
+    assert!(!kept(sibs[small[2]].node));
+    let s1 = stats();
+    assert_eq!((s1.hits, s1.misses, s1.batches, s1.files_read), (1, 2, 1, 2));
     let mut yes = false;
     assert_eq!(fs_inspect_read_ahead_is_kept(ptr::null(), r.node, &mut yes), FS_INSPECT_E_INVALID_ARGUMENT);
 
     // An index past the entries, NULLs.
-    let mut b = ptr::null_mut();
-    let st = fs_inspect_read_ahead_read(ra, s, sibs.len(), &mut b, ptr::null());
+    let (st, _) = open(sibs.len(), ptr::null());
     assert_eq!(st, FS_INSPECT_E_NOT_FOUND);
-    let st = fs_inspect_read_ahead_read(ra, s, 0, ptr::null_mut(), ptr::null());
+    let st = fs_inspect_read_ahead_open(ra, s, 0, ptr::null_mut(), ptr::null());
     assert_eq!(st, FS_INSPECT_E_INVALID_ARGUMENT);
-    let st = fs_inspect_read_ahead_read(ra, ptr::null(), 0, &mut b, ptr::null());
+    let mut f = ptr::null_mut();
+    let st = fs_inspect_read_ahead_open(ra, ptr::null(), 0, &mut f, ptr::null());
     assert_eq!(st, FS_INSPECT_E_INVALID_ARGUMENT);
-    assert!(b.is_null());
+    assert!(f.is_null());
 
     // Clearing drops what is kept; forgetting makes the next opening a first one.
     assert_eq!(fs_inspect_read_ahead_clear(ra), FS_INSPECT_OK);
     assert_eq!(fs_inspect_read_ahead_forget(ra, r.node), FS_INSPECT_OK);
-    assert_eq!(read(small[0]), None);
-    assert_eq!(fs_inspect_read_ahead_get_stats(ra, &mut stats), FS_INSPECT_OK);
-    assert_eq!(stats.kept_files, 0);
+    content(opened(small[0]));
+    assert_eq!((stats().kept_files, stats().batches), (0, 1));
+    // A batch's read cancelled: the handle's next read runs it.
     let mut c = ptr::null_mut();
     assert_eq!(fs_inspect_cancel_new(&mut c), FS_INSPECT_OK);
+    let f = opened(small[1]);
     fs_inspect_cancel_trigger(c);
-    let st = fs_inspect_read_ahead_read(ra, s, small[1], &mut b, c);
-    assert!(st == FS_INSPECT_E_CANCELLED || st == FS_INSPECT_OK, "cancelled where it reads: {st}");
-    content(b);
+    let mut b = [0u8; 4];
+    let mut got = 0usize;
+    let st = fs_inspect_file_read_at(f, 0, b.as_mut_ptr(), b.len(), &mut got, c);
+    assert_eq!(st, FS_INSPECT_E_CANCELLED);
+    assert_eq!(content(f), whole(sibs[small[1]].node));
+    let (st, _) = open(small[2], c);
+    assert_eq!(st, FS_INSPECT_E_CANCELLED);
     fs_inspect_cancel_free(c);
     fs_inspect_read_ahead_free(ra);
     fs_inspect_listing_free(s);
@@ -1439,7 +1525,7 @@ fn every_string_handed_out_is_set() {
     for i in 0..n {
         let mut v: FsInspectCatalogVolume = sized();
         assert_eq!(fs_inspect_catalog_volume_get(cat, i, &mut v), FS_INSPECT_OK);
-        strings_set!("catalog_volume", v, name, id, label, mount_at);
+        strings_set!("catalog_volume", v, name, id, label);
     }
     assert_eq!(fs_inspect_catalog_group_count(cat, &mut n), FS_INSPECT_OK);
     for i in 0..n {

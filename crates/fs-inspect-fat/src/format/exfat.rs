@@ -15,8 +15,9 @@ use fs_inspect_core::{
     Integrity, Limits, RangeCursor, Result, Role, Site, Sniff, push_bit_runs, push_range,
 };
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::BATCH_BYTES;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// Largest Up-case Table accepted (a full table is 128 KiB).
 pub(crate) const MAX_UPCASE_BYTES: u64 = 256 << 10;
@@ -198,12 +199,14 @@ pub struct ExFatFs {
     /// The FAT window path lookups read through.
     win: Mutex<Window>,
     /// [`Filesystem::consistency`](fs_inspect_core::Filesystem::consistency), read once.
-    consistency: OnceLock<fs_inspect_core::Consistency>,
+    consistency: fs_inspect_core::settled::Settled<fs_inspect_core::Consistency>,
 }
 
 /// What a File / Stream Extension entry set says.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Found {
+    /// The File entry (attributes, times).
+    pub file: [u8; 32],
     pub is_dir: bool,
     pub alloc_possible: bool,
     pub no_fat_chain: bool,
@@ -220,13 +223,13 @@ impl ExFatFs {
         let diag = ctx.diagnostics.clone();
         let integrity = ctx.integrity();
         let mut head = vec![0u8; 512];
-        src.read_exact_at(0, &mut head)?;
+        src.read_exact_at(0, &mut head, NO_CONTEXT)?;
         let (bps_shift, _) = ExFatBoot::parse_basic(&head)?;
         let bps = 1usize << bps_shift;
         let mut region = vec![0u8; 24 * bps];
         let have = region.len().min(usize::try_from(src.size()).unwrap_or(usize::MAX));
         region.truncate(have);
-        src.read_exact_at(0, &mut region)?;
+        src.read_exact_at(0, &mut region, NO_CONTEXT)?;
         // The main region (sectors 0..12), else the backup (12..24), else the main one despite a
         // bad checksum.
         let boot_site = Site::new(StructureKind::ExfatBootRegion);
@@ -272,7 +275,7 @@ impl ExFatFs {
             diag,
             integrity,
             win: Mutex::default(),
-            consistency: OnceLock::new(),
+            consistency: fs_inspect_core::settled::Settled::new(),
         };
         fs.scan_root()?;
         Ok(fs)
@@ -432,7 +435,11 @@ impl ExFatFs {
             at += 32;
         }
         let flags = stream[1];
+        let file: [u8; 32] = fs_inspect_core::bytes::slice(set, 0, 32)?
+            .try_into()
+            .map_err(|_| fs_inspect_core::Error::corrupt("exFAT: a File entry short of 32 bytes"))?;
         let found = Found {
+            file,
             is_dir: attr & 0x10 != 0,
             alloc_possible: flags & 1 != 0,
             no_fat_chain: flags & 2 != 0,
@@ -533,7 +540,7 @@ impl ExFatFs {
         }
         // The largest set (19 entries) or up to the end of its cluster, in one read.
         let cluster_end = self.fat.cluster_offset(cluster)? + cs;
-        let mut set = self.fat.src.read_vec(off, (19 * 32).min(cluster_end - off) as usize)?;
+        let mut set = self.fat.src.read_vec(off, (19 * 32).min(cluster_end - off) as usize, NO_CONTEXT)?;
         if set[0] != 0x85 || !(2..=18).contains(&set[1]) {
             return Err(gone());
         }
@@ -550,7 +557,7 @@ impl ExFatFs {
                 }
             };
             let at = self.fat.cluster_offset(cluster).map_err(|_| gone())?;
-            set.extend(self.fat.src.read_vec(at, (want - set.len()).min(cs as usize))?);
+            set.extend(self.fat.src.read_vec(at, (want - set.len()).min(cs as usize), NO_CONTEXT)?);
         }
         if set[32..].as_chunks::<32>().0.iter().any(|s| s[0] & 0xC0 != 0xC0) {
             return Err(gone());
@@ -687,9 +694,9 @@ impl fs_inspect_core::Filesystem for ExFatFs {
         })))
     }
 
-    fn consistency(&self) -> fs_inspect_core::Consistency {
+    fn consistency(&self) -> Result<fs_inspect_core::Consistency> {
         let dirty = || crate::format::state::exfat_dirty(&self.fat.src);
-        self.consistency.get_or_init(|| crate::format::state::consistency(dirty())).clone()
+        self.consistency.get_or_try_init(|| crate::format::state::consistency(dirty())).cloned()
     }
 
     fn file_map(&self) -> Option<&dyn fs_inspect_core::FileMap> {
@@ -710,7 +717,7 @@ fn read_extents(src: &dyn fs_inspect_io::BlockSource, extents: &[(u64, u64)], po
         let (from, to) = (at.max(pos), (at + length).min(end));
         if from < to {
             let dst = &mut buf[(from - pos) as usize..(to - pos) as usize];
-            src.read_exact_at(offset + (from - at), dst)?;
+            src.read_exact_at(offset + (from - at), dst, NO_CONTEXT)?;
         }
         at += length;
         if at >= end {

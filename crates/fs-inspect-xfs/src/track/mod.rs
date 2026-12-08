@@ -70,13 +70,17 @@ pub fn open(fs: Arc<dyn Filesystem>) -> Result<Box<dyn FsScanner>> {
     if fs.info().kind == fs_inspect_core::FsKind::XfsLog {
         return logdev::open(fs);
     }
-    Ok(Box::new(XfsScanner { fs: Opened::<XfsFs>::new(fs)? }))
+    let fs = Opened::<XfsFs>::new(fs)?;
+    let log = fs.log_state()?.clone();
+    Ok(Box::new(XfsScanner { fs, log }))
 }
 
 /// Change-tracking scanner for XFS.
 #[derive(Debug)]
 pub struct XfsScanner {
     fs: Opened<XfsFs>,
+    /// The log's state, read at open.
+    log: LogState,
 }
 
 /// The `FS_STATE` blob.
@@ -96,7 +100,7 @@ impl XfsScanner {
     }
 
     fn log(&self) -> &LogState {
-        self.fs.log_state()
+        &self.log
     }
 
     fn state_value(&self) -> State {

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use fs_inspect_change::testing::compare as comparer;
+use fs_inspect_io::ReadContext;
 
 const BS: u64 = 4096;
 const BPG: u64 = 1024;
@@ -727,9 +728,9 @@ fn bad_inode_checksum_leaves_the_data_dirty() {
 struct Recording(MemSource, std::sync::Mutex<Vec<(u64, u64)>>);
 
 impl fs_inspect_io::BlockSource for Recording {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         self.1.lock().unwrap().push((offset, buf.len() as u64));
-        self.0.read_exact_at(offset, buf)
+        self.0.read_exact_at(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.0.size()

@@ -29,6 +29,7 @@ use crate::format::reader::BlockReader;
 use fs_inspect_core::Scope;
 use fs_inspect_core::bytes::{slice, u8_at, u16_at, u32_at, u64_at};
 use fs_inspect_core::{DiagCode, Diagnostics, Error, Name, NameMatch, Result};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::BATCH_BYTES;
 use std::borrow::Cow;
 use std::ops::ControlFlow;
@@ -110,15 +111,20 @@ impl Blocks for Object<'_> {
     }
 
     fn blocks(&self, ids: &[u64]) -> Result<Vec<Arc<Vec<u8>>>> {
-        let bps = ids.iter().map(|&id| block_pointer(self.r, self.d, id)).collect::<Result<Vec<BlkPtr>>>()?;
+        let bps =
+            ids.iter().map(|&id| block_pointer(self.r, self.d, id, NO_CONTEXT)).collect::<Result<Vec<BlkPtr>>>()?;
         let mut out: Vec<Option<Arc<Vec<u8>>>> =
             bps.iter().map(|bp| bp.is_hole().then(|| Arc::new(vec![0; self.d.datablksz as usize]))).collect();
         let live: Vec<usize> = (0..bps.len()).filter(|&i| out[i].is_none()).collect();
         let lbps: Vec<BlkPtr> = live.iter().map(|&i| bps[i]).collect();
-        self.r.read_batch(&lbps, &mut |k, b| {
-            out[live[k]] = Some(b?);
-            Ok(())
-        })?;
+        self.r.read_batch(
+            &lbps,
+            &mut |k, b| {
+                out[live[k]] = Some(b?);
+                Ok(())
+            },
+            NO_CONTEXT,
+        )?;
         out.into_iter().map(|b| b.ok_or_else(|| Error::corrupt("ZAP block not read"))).collect()
     }
 

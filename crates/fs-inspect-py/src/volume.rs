@@ -157,7 +157,7 @@ impl crate::opts::Field<fs_inspect::VolumeMapOptions> for VolumeMapOptions {
         VolumeMapOptions(r.clone())
     }
 }
-options! { VerifyOptions(fs_inspect::verify::VerifyOptions) { data: bool, max_findings: usize } }
+options! { VerifyOptions(fs_inspect::verify::VerifyOptions) { data: bool, max_findings: usize, read_context: crate::opts::Context } }
 
 value! { Counts { structures: u64, bytes: u64 } }
 value! { Stopped { error: Py<PyAny> } }
@@ -299,7 +299,7 @@ impl Map {
     }
     #[pyo3(signature = (block_class, /))]
     fn ranges(&self, py: Python<'_>, block_class: K<fs_inspect::BlockClass>) -> PyResult<Vec<Py<ByteRange>>> {
-        let r = crate::values::detached(py, || self.0.ranges(block_class.0));
+        let r = crate::values::detached_in_memory(py, || self.0.ranges(block_class.0));
         ranges(py, &r)
     }
     #[pyo3(signature = (block_class, unit = None, /))]
@@ -310,7 +310,7 @@ impl Map {
         unit: Option<NonZeroU64>,
     ) -> PyResult<Blocks> {
         let unit = unit_arg(py, unit)?;
-        crate::values::detached(py, || self.0.blocks(block_class.0, unit)).py_err(py).map(Blocks)
+        crate::values::detached_in_memory(py, || self.0.blocks(block_class.0, unit)).py_err(py).map(Blocks)
     }
     #[pyo3(signature = (block_class, unit = None, /))]
     fn bitmap(
@@ -320,7 +320,7 @@ impl Map {
         unit: Option<NonZeroU64>,
     ) -> PyResult<Bitmap> {
         let unit = unit_arg(py, unit)?;
-        let b = crate::values::detached(py, || self.0.bitmap(block_class.0, unit)).py_err(py)?;
+        let b = crate::values::detached_in_memory(py, || self.0.bitmap(block_class.0, unit)).py_err(py)?;
         Ok(Bitmap { shape: shape(&b.shape()), bits: PyBytes::new(py, b.bits()).unbind() })
     }
     #[pyo3(signature = (unit = None, /))]
@@ -337,7 +337,7 @@ impl Map {
     ) -> PyResult<BitmapShape> {
         let unit = unit_arg(py, unit)?;
         let b = WritableBuf::get(py, buf)?;
-        b.fill(py, None, |out, _| self.0.bitmap_into(block_class.0, unit, out)).py_err(py).map(|s| shape(&s))
+        b.fill(py, None, |out, _| self.0.bitmap_into(block_class.0, unit, out))?.py_err(py).map(|s| shape(&s))
     }
     #[pyo3(signature = (offset, /))]
     fn moved_to(&self, py: Python<'_>, offset: u64) -> PyResult<Map> {
@@ -377,7 +377,7 @@ impl Volume {
     fn browse(&self, py: Python<'_>, options: Option<BrowseOptions>, cancel: Option<&CancelToken>) -> PyResult<Fs> {
         let v = self.handle(py)?;
         let o = options.unwrap_or_default().0;
-        cancellable(py, cancel, |c| v.browse(&o, c)).py_err(py).map(Fs::new)
+        cancellable(py, cancel, |c| v.browse(&o, c))?.py_err(py).map(Fs::new)
     }
 
     #[getter]
@@ -393,14 +393,14 @@ impl Volume {
     #[getter]
     fn diagnostics(&self, py: Python<'_>) -> PyResult<Vec<Py<Diagnostic>>> {
         let v = self.handle(py)?;
-        let d = crate::values::detached(py, || v.diagnostics());
+        let d = crate::values::detached_in_memory(py, || v.diagnostics());
         list(py, &d)
     }
 
     #[pyo3(signature = (*, cancel = None))]
     fn state(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Py<VolumeState>> {
         let v = self.handle(py)?;
-        let s = cancellable(py, cancel, |c| v.state(c)).py_err(py)?;
+        let s = cancellable(py, cancel, |c| v.state(c))?.py_err(py)?;
         obj(py, &s)
     }
 
@@ -408,7 +408,7 @@ impl Volume {
     fn map(&self, py: Python<'_>, options: Option<VolumeMapOptions>, cancel: Option<&CancelToken>) -> PyResult<Map> {
         let v = self.handle(py)?;
         let o = options.unwrap_or_default().0;
-        cancellable(py, cancel, |c| v.map(&o, c)).py_err(py).map(|m| Map(Arc::new(m)))
+        cancellable(py, cancel, |c| v.map(&o, c))?.py_err(py).map(|m| Map(Arc::new(m)))
     }
 
     #[pyo3(signature = (options = None, /, *, cancel = None))]
@@ -420,14 +420,14 @@ impl Volume {
     ) -> PyResult<Py<VerifyReport>> {
         let v = self.handle(py)?;
         let o = options.unwrap_or_default().0;
-        let r = cancellable(py, cancel, |c| v.verify(&o, c)).py_err(py)?;
+        let r = cancellable(py, cancel, |c| v.verify(&o, c))?.py_err(py)?;
         obj(py, &r)
     }
 
     #[pyo3(signature = (*, cancel = None))]
     fn file_content(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<FileContent> {
         let v = self.handle(py)?;
-        let c = cancellable(py, cancel, |c| v.file_content(c)).py_err(py)?;
+        let c = cancellable(py, cancel, |c| v.file_content(c))?.py_err(py)?;
         Ok(FileContent { ranges: ranges(py, &c.ranges)?, files: c.files, unreadable: c.unreadable })
     }
 
@@ -439,20 +439,20 @@ impl Volume {
         cancel: Option<&CancelToken>,
     ) -> PyResult<Option<Vec<Py<ByteRange>>>> {
         let v = self.handle(py)?;
-        let r = cancellable(py, cancel, |c| v.file_ranges(&pattern.0, c)).py_err(py)?;
+        let r = cancellable(py, cancel, |c| v.file_ranges(&pattern.0, c))?.py_err(py)?;
         r.map(|r| ranges(py, &r)).transpose()
     }
 
     #[pyo3(signature = (*, cancel = None))]
     fn members(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Vec<(u32, Volume)>> {
         let v = self.handle(py)?;
-        let m = cancellable(py, cancel, |c| v.members(c)).py_err(py)?;
+        let m = cancellable(py, cancel, |c| v.members(c))?.py_err(py)?;
         Ok(m.into_iter().map(|(i, v)| (i.0, Volume::new(v))).collect())
     }
 
     /// Lets the volume go now; what was opened from it (file systems, files) keeps working.
     fn close(&self, py: Python<'_>) {
-        self.0.close(py);
+        self.0.close(py)
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -461,7 +461,7 @@ impl Volume {
 
     #[pyo3(signature = (*_args))]
     fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, pyo3::types::PyTuple>) {
-        self.close(py);
+        self.close(py)
     }
 
     fn __repr__(&self, py: Python<'_>) -> String {

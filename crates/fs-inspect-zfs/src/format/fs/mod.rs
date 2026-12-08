@@ -49,12 +49,12 @@ pub struct ZfsFs {
     limits: Limits,
     diag: Diagnostics,
     /// The namespace's datasets and mounts (read once).
-    pub(crate) ns: std::sync::OnceLock<Result<Arc<crate::format::ns::Mounts>>>,
+    pub(crate) ns: fs_inspect_core::settled::Settled<Arc<crate::format::ns::Mounts>>,
     /// Opened over a replay ([`DriverContext::replayed`]): what the intent logs change.
     pub(crate) overlay: Option<Arc<Overlay>>,
     /// Read on disk: the objects the intent logs change, which its namespace refuses (read
     /// once).
-    pub(crate) touched: std::sync::OnceLock<Result<Arc<Touched>>>,
+    pub(crate) touched: fs_inspect_core::settled::Settled<Arc<Touched>>,
     scratch: Scratch,
 }
 
@@ -264,8 +264,8 @@ impl fs_inspect_core::Filesystem for ZfsFs {
 
     /// Every transaction group is consistent; an intent log holds synchronous writes the next
     /// import replays (its blocks are in the allocation map). Over a replay: clean.
-    fn consistency(&self) -> Consistency {
-        if self.zil_datasets.is_empty() || self.overlay.is_some() {
+    fn consistency(&self) -> Result<Consistency> {
+        Ok(if self.zil_datasets.is_empty() || self.overlay.is_some() {
             Consistency::Clean
         } else {
             Consistency::Inconsistent {
@@ -273,7 +273,7 @@ impl fs_inspect_core::Filesystem for ZfsFs {
                 allocation_covered: true,
                 notes: Vec::new(),
             }
-        }
+        })
     }
 
     /// The intent logs of the file system datasets replayed in memory (`format::replay`).

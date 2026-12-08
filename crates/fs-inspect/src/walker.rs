@@ -20,10 +20,9 @@
 //! were for that call. When the walker is closed, the call returns `false`: closing is the
 //! owner's decision to stop, not an error.
 
-use crate::fs::{FsHandle, Parent};
+use crate::fs::{FsHandle, Listed, Parent};
 use crate::walk::{OnError, Step, Visit, Visitor, WalkOptions};
-use fs_inspect_core::WantExt;
-use fs_inspect_core::ns::{DirEntry, NodeId, NodeInfo};
+use fs_inspect_core::ns::NodeId;
 use fs_inspect_core::{Error, Result};
 use fs_inspect_io::CancelToken;
 use std::collections::HashSet;
@@ -35,8 +34,8 @@ use std::time::Duration;
 /// it: the longest a cancel waits to be seen there.
 const WATCH: Duration = Duration::from_millis(20);
 
-/// Entries a batch holds at most when the walk reads no infos (with infos, a batch is those
-/// read together, up to [`WalkOptions::batch`]).
+/// Entries a batch holds at most when the walk reads no records (when it does, a batch is
+/// those read together, up to [`WalkOptions::batch`]).
 const NAMES_BATCH: usize = 1024;
 
 /// One entry of a [`Walker`] batch.
@@ -45,14 +44,15 @@ const NAMES_BATCH: usize = 1024;
 pub struct WalkEntry {
     /// Levels below the top (the top directory's entries: 0).
     pub depth: usize,
-    /// The entry's path from the top: names [escaped](crate::fs::Name::escape), each after a `/`.
+    /// The entry's path from the top: the [ids](Listed::id) of the entries on the way as text
+    /// (a name [escaped](crate::fs::Name::escape), `\#n` after a repeat), each after a `/`.
     pub path: String,
-    pub entry: DirEntry,
-    /// The node's info with [`WalkOptions::want`]; `None` without. An entry whose node cannot
-    /// be read has its error here, the walk going on.
-    pub info: Option<Result<NodeInfo>>,
+    /// The entry, as its directory's listing with the walk's options gives it: an entry whose
+    /// node cannot be read has its error there, the walk going on.
+    pub listed: Listed,
     /// With [`OnError::SkipAndReport`]: this directory, handed before, could not be listed
-    /// (or not to its end, after the entries it gave); handed again with the error.
+    /// (or not to its end, after the entries it gave); handed again with the error, its entry
+    /// and occurrence alone (no info or entry stat).
     pub failed: Option<Error>,
 }
 
@@ -69,7 +69,7 @@ pub struct WalkEntry {
 /// for batch in &walker {
 ///     for e in batch? {
 ///         if e.path.ends_with("/node_modules") {
-///             walker.skip(e.entry.node);
+///             walker.skip(e.listed.entry.node);
 ///         }
 ///     }
 /// }
@@ -143,7 +143,8 @@ impl Walker {
         let token = CancelToken::new();
         let call = fs_inspect_io::cancel::call_token();
         let made_in = call.clone();
-        let limit = if opts.want.info().is_some() { opts.batch.max(1) } else { NAMES_BATCH };
+        let limit =
+            if crate::walk::reads_records(opts.want, opts.entry_stat) { opts.batch.max(1) } else { NAMES_BATCH };
         let (theirs, own) = (shared.clone(), token.clone());
         let walk = move || {
             fs_inspect_io::cancel::with_call_token(Some(own), || {
@@ -319,11 +320,16 @@ impl Producer<'_> {
 
 impl Visitor<Parent> for Producer<'_> {
     fn entry(&mut self, v: Visit<'_, Parent>) -> Result<Step<Parent>> {
-        let path = format!("{}/{}", v.parent.path, v.entry.name.escape());
-        let dir = self.fs.is_dir(&v.entry, v.info.as_ref())?;
+        let l = v.listed;
+        let path = format!("{}/{}", v.parent.path, l.id());
         let depth = v.depth;
-        let next = dir.then(|| Parent { path: path.clone(), depth: depth + 1, entry: v.entry.clone() });
-        self.push(WalkEntry { depth, path, entry: v.entry, info: v.info, failed: None })?;
+        let next = self.fs.is_dir(&l)?.then(|| Parent {
+            path: path.clone(),
+            depth: depth + 1,
+            entry: l.entry.clone(),
+            occurrence: l.occurrence,
+        });
+        self.push(WalkEntry { depth, path, listed: l, failed: None })?;
         Ok(next.map_or(Step::Next, Step::Enter))
     }
 
@@ -346,8 +352,7 @@ impl Visitor<Parent> for Producer<'_> {
         let e = WalkEntry {
             depth: dir.depth.saturating_sub(1),
             path: dir.path.clone(),
-            entry: dir.entry.clone(),
-            info: None,
+            listed: Listed { entry: dir.entry.clone(), info: None, entry_stat: None, occurrence: dir.occurrence },
             failed: Some(error),
         };
         self.push(e)
@@ -382,9 +387,9 @@ mod tests {
         while w.next_batch(&mut batch, None).unwrap() {
             for e in batch.drain(..) {
                 if skip.contains(&e.path.as_str()) {
-                    w.skip(e.entry.node);
+                    w.skip(e.listed.entry.node);
                 }
-                assert_eq!(e.info.is_some(), opts.want != Want::NONE, "{}", e.path);
+                assert_eq!(e.listed.info.is_some(), opts.want != Want::NONE, "{}", e.path);
                 got.push((e.depth, e.path));
             }
         }
@@ -396,9 +401,9 @@ mod tests {
     fn walked(fs: &FsHandle, opts: &WalkOptions, skip: &[&str]) -> Vec<(usize, String)> {
         let mut got = Vec::new();
         crate::walk::walk(fs.namespace(), root(fs), String::new(), opts, &mut |v: Visit<'_, String>| {
-            let path = format!("{}/{}", v.parent, v.entry.name.escape());
+            let path = format!("{}/{}", v.parent, v.listed.id());
             got.push((v.depth, path.clone()));
-            let enter = !skip.contains(&path.as_str()) && fs.is_dir(&v.entry, v.info.as_ref())?;
+            let enter = !skip.contains(&path.as_str()) && fs.is_dir(&v.listed)?;
             Ok(if enter { Step::Enter(path) } else { Step::Next })
         })
         .unwrap();
@@ -415,7 +420,7 @@ mod tests {
         for batch in &w {
             for e in batch.unwrap() {
                 if e.path == "/a" {
-                    w.skip(e.entry.node);
+                    w.skip(e.listed.entry.node);
                 }
                 got.push((e.depth, e.path));
             }
@@ -446,6 +451,34 @@ mod tests {
                     assert_eq!(got.iter().any(|(_, p)| p == "/a/x"), !skip.contains(&"/a"));
                 }
             }
+        }
+    }
+
+    /// A name a damaged directory repeats: each walked entry is the listing's, its path naming
+    /// it alone by its occurrence.
+    #[test]
+    fn a_repeated_name_is_walked_by_its_occurrence() {
+        let mut ns = MemNs::new();
+        ns.file(1, "a", 2, b"x").file(1, "b", 3, b"y").file(1, "a", 4, b"z");
+        let fs = ns.handle();
+        let listed: Vec<(String, u64)> = fs
+            .dir(root(&fs), &crate::fs::DirOptions::default(), None)
+            .read(usize::MAX, None)
+            .unwrap()
+            .iter()
+            .map(|l| (format!("/{}", l.id()), l.entry.node.id))
+            .collect();
+        assert_eq!(listed, [("/a".to_owned(), 2), ("/b".to_owned(), 3), (r"/a\#2".to_owned(), 4)]);
+        for order in [Order::DirsAfter, Order::Preorder] {
+            let opts = WalkOptions::default().with_order(order).with_entry_stat(true);
+            let w = fs.walker(root(&fs), &opts, None).unwrap();
+            let mut walked = Vec::new();
+            for e in (&w).flat_map(Result::unwrap) {
+                assert_eq!(e.listed.entry_stat.as_ref().unwrap().as_ref().unwrap().size, 1, "{}", e.path);
+                assert_eq!(e.path, format!("/{}", e.listed.id()));
+                walked.push((e.path, e.listed.entry.node.id));
+            }
+            assert_eq!(walked, listed, "{order:?}");
         }
     }
 

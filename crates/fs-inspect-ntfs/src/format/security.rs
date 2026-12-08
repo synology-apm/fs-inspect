@@ -15,6 +15,7 @@ use crate::format::name::NtfsName;
 use crate::format::volume::NtfsVolume;
 use fs_inspect_core::Result;
 use fs_inspect_core::bytes::{u32_at, u64_at};
+use fs_inspect_io::NO_CONTEXT;
 use std::collections::HashMap;
 
 /// `$Secure`'s record.
@@ -38,7 +39,7 @@ impl SdsIndex {
         let mut block = 0u64;
         while block < size {
             let len = BLOCK.min(size - block);
-            let b = vol.read_stream(sds, block, len)?;
+            let b = vol.read_stream(sds, block, len, NO_CONTEXT)?;
             let mut at = 0u64;
             while at + HEADER <= len {
                 let p = at as usize;

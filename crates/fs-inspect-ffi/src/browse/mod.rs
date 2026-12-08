@@ -17,7 +17,7 @@ use fs_inspect::export::{
     OnError, Sparse, Streams, Symlinks, TarSink, ZipCompression, ZipSink,
 };
 use fs_inspect::fs::{
-    BrowseOptions, Checksums, DirEntry, DirOptions, FsHandle, Name, NodeId, Order, Security, Stat, StreamId,
+    BrowseOptions, Checksums, DirEntry, DirOptions, EntryStat, FsHandle, Name, NodeId, Order, Security, Stat, StreamId,
     WalkOptions, Want,
 };
 use fs_inspect::{ByteRange, CancelToken};
@@ -335,21 +335,28 @@ pub extern "C" fn fs_inspect_fs_resolve(
 /// handed the kernel in `readdir` (`raw` or `name`, by `encoding`) back to `lookup` this way.
 pub const FS_INSPECT_LOOKUP_FLAG_RAW: u32 = 1;
 
-/// Find the entry `name` of directory `dir` and set `*out` to its node; `fs_inspect_fs_stat`
-/// gives its metadata. `name` is `name_len` bytes, no NUL needed: escaped text as
+/// Find the entry `name` of directory `dir` and set `*out` to a listing of that one entry,
+/// exactly as `fs_inspect_dir_open` with `opts` (NULL: names only) lists it: the same stat and
+/// entry stat, read the same way. Read it with `fs_inspect_listing_read`; free it with
+/// `fs_inspect_listing_free`. `*errors` (NULL: not wanted) holds the entry when its stat could
+/// not be read. `name` is `name_len` bytes, no NUL needed: escaped text as
 /// `fs_inspect_dir_entry.name` gives it, or the name's bytes with `FS_INSPECT_LOOKUP_FLAG_RAW`.
 /// Names are compared the way the file system compares them (ignoring case where it does).
 /// `FS_INSPECT_E_NOT_FOUND` when there is no such entry.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn fs_inspect_fs_lookup(
     fs: *const FsInspectFs,
     dir: FsInspectNode,
     name: *const u8,
     name_len: usize,
     flags: u32,
-    out: *mut FsInspectNode,
+    opts: *const FsInspectDirOptions,
+    out: *mut *mut FsInspectListing,
+    errors: *mut *mut crate::errors::FsInspectItemErrors,
     cancel: *const FsInspectCancel,
 ) -> FsInspectStatus {
+    crate::errors::clear_item_errors(errors);
     guard(|| {
         let f = fs_ref(fs)?;
         unknown_bits("fs_inspect_fs_lookup flags", flags, FS_INSPECT_LOOKUP_FLAG_RAW)?;
@@ -357,6 +364,8 @@ pub extern "C" fn fs_inspect_fs_lookup(
             return Err(FfiError::null("name"));
         }
         out_arg(out, "out")?;
+        let o = if opts.is_null() { FsInspectDirOptions::default() } else { read_sized(opts, "opts")? };
+        let options = dir::listing_options("fs_inspect_dir_options.flags", o.flags, 0)?;
         let bytes = if name_len == 0 {
             &[][..]
         } else {
@@ -369,9 +378,13 @@ pub extern "C" fn fs_inspect_fs_lookup(
             let s = std::str::from_utf8(bytes).map_err(|_| FfiError::invalid("name is not UTF-8"))?;
             Name::unescape(s)?
         };
-        let e = crate::cancel::under(cancel, |c| f.fs.lookup(dir.into(), &n, c))?
+        let l = crate::cancel::under(cancel, |c| f.fs.lookup(dir.into(), &n, &options, c))?
             .ok_or_else(|| fs_inspect::Error::not_found(format!("no entry {n}")))?;
-        put(out, "out", e.node.into())
+        let listing = fs_inspect::fs::Listing::of_lookup(dir.into(), l);
+        let errs = dir::info_errors(listing.entries().iter());
+        boxed(out, FsInspectListing::new(listing))?;
+        crate::errors::put_item_errors(errors, errs);
+        Ok(())
     })
 }
 
@@ -560,56 +573,133 @@ pub struct FsInspectStat {
 
 crate::sized_struct!(FsInspectStat, cloud);
 
+/// What a listing shows of an entry (`FS_INSPECT_DIR_FLAG_ENTRY_STAT`, which says where it comes
+/// from): its size, times, attributes and presence. On NTFS it can lag the node's
+/// `fs_inspect_stat`: what must be exact (an export's sizes) uses `FS_INSPECT_DIR_FLAG_STAT`.
+/// `has` says which optional fields are set (`FS_INSPECT_HAS_FLAG_*`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FsInspectEntryStat {
+    /// `sizeof` this struct in the caller's header (set it before the call).
+    pub struct_size: usize,
+    /// `FS_INSPECT_NODE_*`.
+    pub kind: u32,
+    /// `FS_INSPECT_HAS_FLAG_*` bits.
+    pub has: u32,
+    /// Bytes of the main stream.
+    pub size: u64,
+    /// Bytes allocated to it (`FS_INSPECT_HAS_FLAG_ALLOCATED`). An NTFS copy counts the main
+    /// stream alone (a resident one rounded up to 8 bytes), where `fs_inspect_stat` counts every
+    /// data stream.
+    pub allocated: u64,
+    /// Its times.
+    pub times: FsInspectTimes,
+    /// POSIX metadata.
+    pub unix_mode: FsInspectUnixMode,
+    /// Windows metadata.
+    pub windows: FsInspectWinAttrs,
+    /// `FS_INSPECT_PRESENCE_*`: whether the content reads as it is. Exact: an entry whose
+    /// directory knows it only as a cloud file has it from its record.
+    pub presence: u32,
+}
+
+crate::sized_struct!(FsInspectEntryStat, presence);
+
+/// The fields `fs_inspect_stat` and `fs_inspect_entry_stat` share, and their `has` bits.
+struct Common {
+    has: u32,
+    allocated: u64,
+    times: FsInspectTimes,
+    unix_mode: FsInspectUnixMode,
+    windows: FsInspectWinAttrs,
+}
+
+fn common(
+    allocated: Option<u64>,
+    times: &fs_inspect::fs::Times,
+    unix: Option<&fs_inspect::fs::UnixMode>,
+    windows: Option<&fs_inspect::fs::WinAttrs>,
+) -> Common {
+    let mut c = Common {
+        has: 0,
+        allocated: 0,
+        times: FsInspectTimes::default(),
+        unix_mode: FsInspectUnixMode::default(),
+        windows: FsInspectWinAttrs::default(),
+    };
+    if let Some(a) = allocated {
+        c.allocated = a;
+        c.has |= FS_INSPECT_HAS_FLAG_ALLOCATED;
+    }
+    for (t, dst, bit) in [
+        (times.created, &mut c.times.created, FS_INSPECT_HAS_FLAG_CREATED),
+        (times.modified, &mut c.times.modified, FS_INSPECT_HAS_FLAG_MODIFIED),
+        (times.changed, &mut c.times.changed, FS_INSPECT_HAS_FLAG_CHANGED),
+        (times.accessed, &mut c.times.accessed, FS_INSPECT_HAS_FLAG_ACCESSED),
+    ] {
+        if let Some(t) = t {
+            *dst = FsInspectTimestamp { secs: t.secs, nanos: t.nanos, reserved: 0 };
+            c.has |= bit;
+        }
+    }
+    if let Some(u) = unix {
+        (c.unix_mode.mode, c.unix_mode.uid, c.unix_mode.gid) = (u.mode, u.uid, u.gid);
+        c.has |= FS_INSPECT_HAS_FLAG_UNIX;
+        if let Some(r) = u.rdev {
+            c.unix_mode.rdev = r;
+            c.has |= FS_INSPECT_HAS_FLAG_RDEV;
+        }
+    }
+    if let Some(w) = windows {
+        c.windows.attributes = w.attributes;
+        c.has |= FS_INSPECT_HAS_FLAG_WINDOWS;
+        if let Some(s) = w.security_id {
+            c.windows.security_id = s;
+            c.has |= FS_INSPECT_HAS_FLAG_SECURITY_ID;
+        }
+        if let Some(t) = w.reparse_tag {
+            c.windows.reparse_tag = t;
+            c.has |= FS_INSPECT_HAS_FLAG_REPARSE_TAG;
+        }
+    }
+    c
+}
+
+fn entry_stat_c(st: &EntryStat) -> FsInspectEntryStat {
+    let c = common(st.allocated, &st.times, st.unix.as_ref(), st.windows.as_ref());
+    FsInspectEntryStat {
+        struct_size: size_of::<FsInspectEntryStat>(),
+        kind: code(st.kind),
+        has: c.has,
+        size: st.size,
+        allocated: c.allocated,
+        times: c.times,
+        unix_mode: c.unix_mode,
+        windows: c.windows,
+        presence: code(st.presence),
+    }
+}
+
 fn stat_c(st: &Stat) -> FsInspectStat {
     use fs_inspect::fs::CloudProvider;
+    let shared = common(st.allocated, &st.times, st.unix.as_ref(), st.windows.as_ref());
     let mut c = FsInspectStat {
         struct_size: size_of::<FsInspectStat>(),
         node: st.node.into(),
         kind: code(st.kind),
         size: st.size,
+        allocated: shared.allocated,
         flags: st.flags.bits(),
+        times: shared.times,
+        unix_mode: shared.unix_mode,
+        windows: shared.windows,
         presence: code(st.presence()),
         ..Default::default()
     };
-    let mut has = 0;
-    if let Some(a) = st.allocated {
-        c.allocated = a;
-        has |= FS_INSPECT_HAS_FLAG_ALLOCATED;
-    }
+    let mut has = shared.has;
     if let Some(n) = st.nlink {
         c.nlink = n;
         has |= FS_INSPECT_HAS_FLAG_NLINK;
-    }
-    for (t, dst, bit) in [
-        (st.times.created, &mut c.times.created, FS_INSPECT_HAS_FLAG_CREATED),
-        (st.times.modified, &mut c.times.modified, FS_INSPECT_HAS_FLAG_MODIFIED),
-        (st.times.changed, &mut c.times.changed, FS_INSPECT_HAS_FLAG_CHANGED),
-        (st.times.accessed, &mut c.times.accessed, FS_INSPECT_HAS_FLAG_ACCESSED),
-    ] {
-        if let Some(t) = t {
-            *dst = FsInspectTimestamp { secs: t.secs, nanos: t.nanos, reserved: 0 };
-            has |= bit;
-        }
-    }
-    if let Some(u) = st.unix {
-        (c.unix_mode.mode, c.unix_mode.uid, c.unix_mode.gid) = (u.mode, u.uid, u.gid);
-        has |= FS_INSPECT_HAS_FLAG_UNIX;
-        if let Some(r) = u.rdev {
-            c.unix_mode.rdev = r;
-            has |= FS_INSPECT_HAS_FLAG_RDEV;
-        }
-    }
-    if let Some(w) = st.windows {
-        c.windows.attributes = w.attributes;
-        has |= FS_INSPECT_HAS_FLAG_WINDOWS;
-        if let Some(s) = w.security_id {
-            c.windows.security_id = s;
-            has |= FS_INSPECT_HAS_FLAG_SECURITY_ID;
-        }
-        if let Some(t) = w.reparse_tag {
-            c.windows.reparse_tag = t;
-            has |= FS_INSPECT_HAS_FLAG_REPARSE_TAG;
-        }
     }
     if let Some(g) = st.generation {
         c.generation = g;

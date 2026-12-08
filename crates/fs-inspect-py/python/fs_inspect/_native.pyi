@@ -10,11 +10,9 @@ from typing_extensions import disjoint_base
 from fs_inspect._errors import FsInspectError
 from fs_inspect._file import File
 from fs_inspect._kinds import (
-    AnswerKind,
     AreaContentKind,
     BlockClass,
     Bound,
-    CatalogProblemKind,
     CatalogStateKind,
     Checksums,
     CloudPolicy,
@@ -41,6 +39,7 @@ from fs_inspect._kinds import (
     MetaFacets,
     MountByKind,
     MountPointKind,
+    MountsProblemKind,
     NamePolicy,
     NodeFlags,
     NodeKind,
@@ -80,8 +79,8 @@ from fs_inspect._kinds import (
 from fs_inspect._source import Source
 
 __all__ = [
+    "DEFAULT_QUEUE_DEPTH",
     "AclEntry",
-    "Answer",
     "Area",
     "AreaContent",
     "Bitmap",
@@ -95,7 +94,7 @@ __all__ = [
     "CatalogDisk",
     "CatalogGroup",
     "CatalogMount",
-    "CatalogProblem",
+    "CatalogMounts",
     "CatalogRoot",
     "CatalogState",
     "CatalogVolume",
@@ -118,6 +117,7 @@ __all__ = [
     "DiskLayout",
     "DiskSet",
     "DiskSpec",
+    "EntryStat",
     "ExcludePattern",
     "ExportOptions",
     "ExportReport",
@@ -147,6 +147,7 @@ __all__ = [
     "MetadataReport",
     "MountBy",
     "MountPoint",
+    "MountsProblem",
     "Name",
     "NodeId",
     "NodeInfo",
@@ -204,6 +205,8 @@ __all__ = [
     "set_max_helper_threads",
 ]
 __version__: str
+DEFAULT_QUEUE_DEPTH: int
+"""Reads of a source in flight at once when it gives no ``queue_depth``."""
 
 def set_cache_budget(bytes: int | None) -> None:
     """Caps the memory the file systems' caches of the whole process hold, in bytes; ``None``
@@ -432,6 +435,33 @@ class Stat:
     @property
     def presence(self) -> Presence:
         """Whether its content is here to read, encrypted, or held by a cloud provider."""
+
+@final
+class EntryStat:
+    """What a listing shows of an entry (``DirOptions.entry_stat``, which says where it comes
+    from): its size, times, attributes and presence. On NTFS it can lag the node's ``Stat``:
+    what must be exact (an export's sizes) uses ``Want.STAT``."""
+    @property
+    def kind(self) -> NodeKind: ...
+    @property
+    def size(self) -> int: ...
+    @property
+    def allocated(self) -> int | None:
+        """Bytes allocated to it on the volume, where the file system says. An NTFS copy counts
+        the main data stream alone (a resident one rounded up to 8 bytes), where ``Stat``
+        counts every data stream."""
+    @property
+    def times(self) -> Times: ...
+    @property
+    def unix(self) -> UnixMode | None: ...
+    @property
+    def windows(self) -> WinAttrs | None: ...
+    @property
+    def presence(self) -> Presence:
+        """Exact: an entry whose directory knows it only as a cloud file has it from its
+        record."""
+    def __eq__(self, value: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
 
 @final
 class DirEntry:
@@ -709,13 +739,18 @@ class Usage:
 
 @final
 class Listed:
-    """An entry of a listing: the entry, its info when listed with it (or the error it failed
-    with), and which of the directory's names exactly alike it is (1: the first; 2, 3, ...:
-    repeats on a damaged file system)."""
+    """An entry of a listing (or of a lookup, or a walk, as its directory's listing gives it):
+    the entry, its info and entry stat when listed with them (or the error they failed with),
+    and which of the directory's names exactly alike it is (1: the first; 2, 3, ...: repeats on
+    a damaged file system)."""
     @property
     def entry(self) -> DirEntry: ...
     @property
     def info(self) -> NodeInfo | FsInspectError | None: ...
+    @property
+    def entry_stat(self) -> EntryStat | FsInspectError | None:
+        """Its ``EntryStat`` with ``entry_stat`` asked for, else ``None``; the error its record
+        failed with when that had to be read."""
     @property
     def occurrence(self) -> int: ...
     @property
@@ -790,12 +825,18 @@ class Listing(Sequence[Listed]):
 
 @final
 class DirOptions:
-    """How a cursor lists: the info read with each entry (``want``; ``Want.NONE``: names
-    only). A cursor starts at the first entry; ``DirCursor.seek`` moves it."""
-    def __new__(cls, *, want: Want | None = None) -> Self: ...
+    """How a directory is listed (``Fs.dir``, ``Fs.lookup``): the info read with each entry
+    (``want``), and its ``EntryStat`` (``entry_stat``): its record's stat where the entry's record
+    is read (for ``want``, or because its directory keeps no copy: ReFS, ext, XFS, APFS, btrfs,
+    ZFS, one record an entry, read in batches, as with ``Want.STAT``), else the copy its
+    directory keeps (FAT, exFAT, NTFS: almost no read more). With neither (the default), names
+    only. A cursor starts at the first entry; ``DirCursor.seek`` moves it."""
+    def __new__(cls, *, want: Want | None = None, entry_stat: bool | None = None) -> Self: ...
     @property
     def want(self) -> Want: ...
-    def replace(self, *, want: Want = ...) -> DirOptions:
+    @property
+    def entry_stat(self) -> bool: ...
+    def replace(self, *, want: Want = ..., entry_stat: bool = ...) -> DirOptions:
         """A copy with the given fields changed."""
     def __eq__(self, value: object, /) -> bool: ...
     def __hash__(self) -> int: ...
@@ -836,6 +877,7 @@ class ReadAheadOptions:
         batch_files: int | None = None,
         batch_bytes: int | None = None,
         kept_bytes: int | None = None,
+        read_context: object = None,
     ) -> Self: ...
     @property
     def file_max(self) -> int: ...
@@ -845,6 +887,9 @@ class ReadAheadOptions:
     def batch_bytes(self) -> int: ...
     @property
     def kept_bytes(self) -> int: ...
+    @property
+    def read_context(self) -> object:
+        """What each read of the files' bytes hands to the source (``None``: nothing)."""
     def replace(
         self,
         *,
@@ -852,6 +897,7 @@ class ReadAheadOptions:
         batch_files: int = ...,
         batch_bytes: int = ...,
         kept_bytes: int = ...,
+        read_context: object = ...,
     ) -> ReadAheadOptions:
         """A copy with the given fields changed."""
     def __eq__(self, value: object, /) -> bool: ...
@@ -877,47 +923,25 @@ class ReadAheadStats:
     @property
     def kept_bytes(self) -> int: ...
 
-@disjoint_base
-class Answer:
-    """What ``ReadAhead.read`` would do for an opening: the content ``Kept``, a ``Batch``
-    read, or nothing (``Alone``: read the file yourself)."""
-    @property
-    def kind(self) -> AnswerKind: ...
-    def __eq__(self, value: object, /) -> bool: ...
-    def __hash__(self) -> int: ...
-    @final
-    class Kept(Answer):
-        __match_args__ = ("data",)
-        @property
-        def data(self) -> bytes: ...
-
-    @final
-    class Batch(Answer):
-        __match_args__ = ()
-
-    @final
-    class Alone(Answer):
-        __match_args__ = ()
-
 @final
 class ReadAhead:
-    """A file system's small files read ahead of their opening (``Fs.read_ahead``): once a
-    second file of a directory is opened, its small files are read together in volume order
-    and kept until opened. Any thread may use it. Close it (or use it as a context manager) to
-    let what it keeps go."""
-    def read(
-        self, listing: Listing, index: int, /, *, cancel: CancelToken | None = None
-    ) -> bytes | None:
-        """The content of file ``index`` of ``listing``, which is being opened. ``listing`` is
-        a whole directory listed with its stats. The content is the kept copy, or is read now
-        with the next batch. ``None`` means: read the file yourself. A cancelled batch raises
-        ``CancelledError``."""
-    def try_open(self, listing: Listing, index: int, /) -> Answer:
-        """Opens file ``index`` of ``listing`` without reading, and says what ``read`` would
-        do. ``Answer.Kept`` hands over the content read ahead, which is then dropped from the
-        read-ahead. ``Answer.Alone``: read the file yourself. ``Answer.Batch``: call ``read``,
-        which reads the file with the next batch; it is the only answer to call ``read``
-        after."""
+    """A file system's files opened with their directory's small files read ahead
+    (``Fs.read_ahead``): once a second file of a directory is opened, the first read of a
+    small one reads the directory's small files together in volume order, and they are kept
+    until opened. Any thread may use it. Close it (or use it
+    as a context manager) to let what it keeps go; the files it opened keep working."""
+    def open(self, listing: Listing, index: int, /, *, cancel: CancelToken | None = None) -> File:
+        """File ``index`` of ``listing``, which is being opened, as a ``File`` of its main stream
+        whose reads carry the read-ahead's ``read_context``. A file a batch already read comes
+        with those bytes and the ``Stat`` that batch read. A small file that is not the first
+        of its directory opened comes with its stat (its listing's, or read from its record when
+        the listing holds only entry stats); its first read reads it with the next batch of the
+        directory's small files. A handle from ``File.with_read_context`` starts no batch and
+        takes only bytes a batch already read, unless both its context and the read-ahead's are
+        ``None``: a context object given there is a new context, never the read-ahead's. Any
+        other file is opened as ``Fs.open`` opens it. Only a listing read with stats or entry
+        stats has files read ahead. An index past the listing raises
+        ``InvalidArgumentError``; a node that is not a file raises as ``Fs.open`` does."""
     def is_kept(self, node: NodeId, /) -> bool: ...
     def forget(self, dir: NodeId, /) -> None:
         """Forgets how directory ``dir`` is being opened: its next opening counts as a first one
@@ -934,8 +958,9 @@ class ReadAhead:
 @final
 class WalkOptions:
     """How a walk goes: its ``order``, at most ``max_depth`` levels (1: the top directory's
-    entries only), the info read with each entry (``want``), what to do with a directory that
-    cannot be listed (``on_error``), and how many entries' infos to read together (``batch``)."""
+    entries only), the info read with each entry (``want``) and its ``EntryStat``
+    (``entry_stat``, as ``DirOptions.entry_stat``), what to do with a directory that cannot be
+    listed (``on_error``), and how many entries' records to read together (``batch``)."""
     def __new__(
         cls,
         *,
@@ -944,6 +969,7 @@ class WalkOptions:
         on_error: OnError | None = None,
         order: Order | None = None,
         want: Want | None = None,
+        entry_stat: bool | None = None,
     ) -> Self: ...
     @property
     def batch(self) -> int: ...
@@ -955,6 +981,8 @@ class WalkOptions:
     def order(self) -> Order: ...
     @property
     def want(self) -> Want: ...
+    @property
+    def entry_stat(self) -> bool: ...
     def replace(
         self,
         *,
@@ -963,6 +991,7 @@ class WalkOptions:
         on_error: OnError = ...,
         order: Order = ...,
         want: Want = ...,
+        entry_stat: bool = ...,
     ) -> WalkOptions:
         """A copy with the given fields changed."""
     def __eq__(self, value: object, /) -> bool: ...
@@ -971,16 +1000,15 @@ class WalkOptions:
 @final
 class WalkEntry:
     """An entry of a walk: its depth (the top directory's entries: 0), its path from the top
-    (escaped names, each after a ``/``), the entry, its info when asked for (or the error it
-    failed with), and for a directory that could not be listed, why (``failed``)."""
+    (the ``Listed.id`` of each entry on the way, each after a ``/``), the entry as its
+    directory's listing with the walk's options gives it (``listed``), and for a directory that
+    could not be listed, why (``failed``; its ``listed`` then has no info or entry stat)."""
     @property
     def depth(self) -> int: ...
     @property
     def path(self) -> str: ...
     @property
-    def entry(self) -> DirEntry: ...
-    @property
-    def info(self) -> NodeInfo | FsInspectError | None: ...
+    def listed(self) -> Listed: ...
     @property
     def failed(self) -> FsInspectError | None: ...
 
@@ -1005,6 +1033,7 @@ class Walker:
 @final
 class _File:
     """The native stream behind ``File``."""
+    def with_read_context(self, context: object, /) -> _File: ...
     @property
     def size(self) -> int: ...
     @property
@@ -1012,6 +1041,7 @@ class _File:
     @property
     def stat(self) -> Stat: ...
     def read_at(self, offset: int, buf: Buffer, /, *, cancel: CancelToken | None = None) -> int: ...
+    def read_ranges(self, reads: Sequence[tuple[int, Buffer]], /, *, cancel: CancelToken | None = None) -> None: ...
     def extents(self, *, cancel: CancelToken | None = None) -> list[FileExtent]: ...
     def available(self, range: ByteRange, /, *, cancel: CancelToken | None = None) -> bool: ...
     def copy_range(
@@ -1060,10 +1090,16 @@ class Fs:
     def resolve(self, root: int, path: str, /, *, cancel: CancelToken | None = None) -> DirEntry:
         """The entry at ``path`` in root ``root``: ``/``-separated escaped names."""
     def lookup(
-        self, dir: NodeId, name: Name | str, /, *, cancel: CancelToken | None = None
-    ) -> DirEntry | None:
-        """Entry ``name`` (a ``Name``, or a ``str`` as it is) of directory ``dir``; ``stat`` or
-        ``info`` read its node."""
+        self,
+        dir: NodeId,
+        name: Name | str,
+        options: DirOptions | None = None,
+        /,
+        *,
+        cancel: CancelToken | None = None,
+    ) -> Listed | None:
+        """Entry ``name`` (a ``Name``, or a ``str`` as it is) of directory ``dir``, exactly as a
+        listing with ``options`` (``None``: names only) gives it."""
     def stat(self, node: NodeId, /, *, cancel: CancelToken | None = None) -> Stat: ...
     def info(self, node: NodeId, want: Want, /, *, cancel: CancelToken | None = None) -> NodeInfo:
         """``node``'s stat and the facets ``want`` names."""
@@ -1086,29 +1122,18 @@ class Fs:
     ) -> Walker:
         """The tree below directory ``dir``, entry by entry."""
     def open(self, node: NodeId, stream: int = 0, /, *, cancel: CancelToken | None = None) -> File:
-        """Stream ``stream`` (0: the main one) of ``node``, to read."""
-    def read_ahead(
-        self, options: ReadAheadOptions | None = None, /, *, cancel: CancelToken | None = None
-    ) -> ReadAhead:
+        """Stream ``stream`` (0: the main one) of ``node``, to read. Its reads carry no read
+        context; ``File.with_read_context`` makes a handle whose reads do."""
+    def read_ahead(self, options: ReadAheadOptions | None = None, /, *, cancel: CancelToken | None = None) -> ReadAhead:
         """A reader of the file system's small files ahead of their opening."""
-    def security(
-        self, node: NodeId, /, *, cancel: CancelToken | None = None
-    ) -> Security | None: ...
-    def read_link(
-        self, node: NodeId, /, *, cancel: CancelToken | None = None
-    ) -> LinkTarget | None: ...
-    def streams(
-        self, node: NodeId, /, *, cancel: CancelToken | None = None
-    ) -> list[StreamInfo]: ...
+    def security(self, node: NodeId, /, *, cancel: CancelToken | None = None) -> Security | None: ...
+    def read_link(self, node: NodeId, /, *, cancel: CancelToken | None = None) -> LinkTarget | None: ...
+    def streams(self, node: NodeId, /, *, cancel: CancelToken | None = None) -> list[StreamInfo]: ...
     def xattrs(self, node: NodeId, /, *, cancel: CancelToken | None = None) -> list[Xattr]: ...
-    def read_xattr(
-        self, node: NodeId, name: Name | str, /, *, cancel: CancelToken | None = None
-    ) -> bytes | None:
+    def read_xattr(self, node: NodeId, name: Name | str, /, *, cancel: CancelToken | None = None) -> bytes | None:
         """Extended attribute ``name`` (a ``Name``, or a ``str`` as it is)'s value; ``None`` when
         there is none of that name."""
-    def names(
-        self, node: NodeId, /, *, cancel: CancelToken | None = None
-    ) -> list[tuple[NodeId, Name]]:
+    def names(self, node: NodeId, /, *, cancel: CancelToken | None = None) -> list[tuple[NodeId, Name]]:
         """Every name of ``node`` (its hard links), each with its directory."""
     def usage(self, *, cancel: CancelToken | None = None) -> Usage: ...
     def export(
@@ -1164,6 +1189,7 @@ class ExportOptions:
         symlinks: Symlinks | None = None,
         system: bool | None = None,
         xattrs: bool | None = None,
+        read_context: object = None,
     ) -> Self: ...
     @property
     def cloud(self) -> CloudPolicy: ...
@@ -1189,6 +1215,9 @@ class ExportOptions:
     def system(self) -> bool: ...
     @property
     def xattrs(self) -> bool: ...
+    @property
+    def read_context(self) -> object:
+        """What each read of the files' bytes hands to the source (``None``: nothing)."""
     def replace(
         self,
         *,
@@ -1204,6 +1233,7 @@ class ExportOptions:
         symlinks: Symlinks = ...,
         system: bool = ...,
         xattrs: bool = ...,
+        read_context: object = ...,
     ) -> ExportOptions:
         """A copy with the given fields changed."""
     def __eq__(self, value: object, /) -> bool: ...
@@ -2006,9 +2036,7 @@ class DeviceMapOptions:
     def map(self) -> VolumeMapOptions: ...
     @property
     def unread(self) -> list[int]: ...
-    def replace(
-        self, *, map: VolumeMapOptions = ..., unread: Sequence[int] = ...
-    ) -> DeviceMapOptions:
+    def replace(self, *, map: VolumeMapOptions = ..., unread: Sequence[int] = ...) -> DeviceMapOptions:
         """A copy with the given fields changed."""
     def __eq__(self, value: object, /) -> bool: ...
     def __hash__(self) -> int: ...
@@ -2111,9 +2139,7 @@ class Map:
         unit), kept by the map."""
     def bitmap(self, block_class: BlockClass, unit: int | None = None, /) -> Bitmap: ...
     def bitmap_shape(self, unit: int | None = None, /) -> BitmapShape: ...
-    def bitmap_into(
-        self, block_class: BlockClass, buf: Buffer, unit: int | None = None, /
-    ) -> BitmapShape:
+    def bitmap_into(self, block_class: BlockClass, buf: Buffer, unit: int | None = None, /) -> BitmapShape:
         """The bitmap written into ``buf`` (a writable buffer of at least
         ``bitmap_shape(unit).bytes``)."""
     def moved_to(self, offset: int, /) -> Map:
@@ -2136,12 +2162,17 @@ class Stopped:
 @final
 class VerifyOptions:
     """A verification: of the file contents too (``data``), keeping at most ``max_findings``."""
-    def __new__(cls, *, data: bool | None = None, max_findings: int | None = None) -> Self: ...
+    def __new__(
+        cls, *, data: bool | None = None, max_findings: int | None = None, read_context: object = None
+    ) -> Self: ...
     @property
     def data(self) -> bool: ...
     @property
     def max_findings(self) -> int: ...
-    def replace(self, *, data: bool = ..., max_findings: int = ...) -> VerifyOptions:
+    @property
+    def read_context(self) -> object:
+        """What each read of file data hands to the source (``None``: nothing)."""
+    def replace(self, *, data: bool = ..., max_findings: int = ..., read_context: object = ...) -> VerifyOptions:
         """A copy with the given fields changed."""
     def __eq__(self, value: object, /) -> bool: ...
     def __hash__(self) -> int: ...
@@ -2172,9 +2203,7 @@ class Volume:
     """A volume opened (``DiskSet.open_volume``)."""
     @property
     def info(self) -> VolumeInfo: ...
-    def browse(
-        self, options: BrowseOptions | None = None, /, *, cancel: CancelToken | None = None
-    ) -> Fs:
+    def browse(self, options: BrowseOptions | None = None, /, *, cancel: CancelToken | None = None) -> Fs:
         """Opens the file system to browse."""
     @property
     def device(self) -> Device: ...
@@ -2183,16 +2212,10 @@ class Volume:
     @property
     def diagnostics(self) -> list[Diagnostic]: ...
     def state(self, *, cancel: CancelToken | None = None) -> VolumeState: ...
-    def map(
-        self, options: VolumeMapOptions | None = None, /, *, cancel: CancelToken | None = None
-    ) -> Map: ...
-    def verify(
-        self, options: VerifyOptions | None = None, /, *, cancel: CancelToken | None = None
-    ) -> VerifyReport: ...
+    def map(self, options: VolumeMapOptions | None = None, /, *, cancel: CancelToken | None = None) -> Map: ...
+    def verify(self, options: VerifyOptions | None = None, /, *, cancel: CancelToken | None = None) -> VerifyReport: ...
     def file_content(self, *, cancel: CancelToken | None = None) -> FileContent: ...
-    def file_ranges(
-        self, pattern: ExcludePattern, /, *, cancel: CancelToken | None = None
-    ) -> list[ByteRange] | None:
+    def file_ranges(self, pattern: ExcludePattern, /, *, cancel: CancelToken | None = None) -> list[ByteRange] | None:
         """The volume ranges excluding ``pattern`` frees (its files as recovery leaves them);
         ``None`` when it names no regular file."""
     def members(self, *, cancel: CancelToken | None = None) -> list[tuple[int, Volume]]:
@@ -2262,6 +2285,9 @@ class CatalogRoot:
     @property
     def node(self) -> NodeId:
         """The root's directory (its root: ``NodeId.root``)."""
+    @property
+    def fs_kind(self) -> FsKind:
+        """The file system the set's probe recognized (``CatalogVolume.fs_kind``)."""
 
 @disjoint_base
 class CatalogState:
@@ -2301,7 +2327,10 @@ class MountBy:
 
 @final
 class CatalogMount:
-    """The mount a catalog volume is named after: where, and by whom."""
+    """Where a guest mounts a catalog volume (``DiskSet.mounts``): the volume (its
+    ``CatalogVolume.id``), where, and by whom."""
+    @property
+    def volume(self) -> str: ...
     @property
     def at(self) -> MountPoint: ...
     @property
@@ -2309,7 +2338,7 @@ class CatalogMount:
 
 @final
 class CatalogVolume:
-    """A volume of a catalog, named as the guest systems know it."""
+    """A volume of a catalog, named from what the disks hold."""
     @property
     def volume(self) -> int: ...
     @property
@@ -2328,8 +2357,6 @@ class CatalogVolume:
     @property
     def size(self) -> int | None:
         """Bytes its file system spans (an APFS volume's: its container's), when it opened."""
-    @property
-    def mount(self) -> CatalogMount | None: ...
     @property
     def disks(self) -> list[int]: ...
     @property
@@ -2378,20 +2405,20 @@ class CatalogDisk:
     def problem(self) -> DiskProblem | None: ...
 
 @disjoint_base
-class CatalogProblem:
-    """What of the guest systems a catalog could not read."""
+class MountsProblem:
+    """What of the guest systems the mounts could not read."""
     @property
-    def kind(self) -> CatalogProblemKind: ...
+    def kind(self) -> MountsProblemKind: ...
     def __eq__(self, value: object, /) -> bool: ...
     def __hash__(self) -> int: ...
     @final
-    class GuestUnknown(CatalogProblem):
+    class GuestUnknown(MountsProblem):
         __match_args__ = ("why",)
         @property
         def why(self) -> DiskProblem: ...
 
     @final
-    class GuestUnread(CatalogProblem):
+    class GuestUnread(MountsProblem):
         __match_args__ = ("volume", "why")
         @property
         def volume(self) -> int: ...
@@ -2400,15 +2427,22 @@ class CatalogProblem:
 
 @final
 class Catalog:
-    """A set's volumes as the guest systems show them (``DiskSet.catalog``)."""
+    """A set's volumes named from what the disks hold (``DiskSet.catalog``)."""
     @property
     def volumes(self) -> list[CatalogVolume]: ...
     @property
     def groups(self) -> list[CatalogGroup]: ...
     @property
     def disks(self) -> list[CatalogDisk]: ...
+
+@final
+class CatalogMounts:
+    """Where the guest systems mount a set's catalog volumes (``DiskSet.mounts``): one mount per
+    volume a guest mounts, and what of the systems could not be read."""
     @property
-    def problems(self) -> list[CatalogProblem]: ...
+    def mounts(self) -> list[CatalogMount]: ...
+    @property
+    def problems(self) -> list[MountsProblem]: ...
 
 @disjoint_base
 class AreaContent:
@@ -2517,27 +2551,23 @@ class DiskSet:
         cancelling it cancels everything of the set."""
     @property
     def disks(self) -> list[SetDisk]: ...
-    def device(
-        self, device: DeviceRef | int, /, *, cancel: CancelToken | None = None
-    ) -> Device: ...
-    def reader(
-        self, device: DeviceRef | int, /, *, cancel: CancelToken | None = None
-    ) -> BlockSource:
+    def device(self, device: DeviceRef | int, /, *, cancel: CancelToken | None = None) -> Device: ...
+    def reader(self, device: DeviceRef | int, /, *, cancel: CancelToken | None = None) -> BlockSource:
         """A source of device ``device``'s bytes: the way to read them, a map's ranges too."""
     def volumes(self, *, cancel: CancelToken | None = None) -> list[VolumeEntry]:
         """Every volume, once: each disk's partitions no container claims, then the volumes on
         logical volumes."""
     def containers(self, *, cancel: CancelToken | None = None) -> list[ContainerInfo]: ...
-    def partitions(
-        self, device: DeviceRef | int, /, *, cancel: CancelToken | None = None
-    ) -> PartitionTable: ...
-    def layout(
-        self, device: DeviceRef | int, /, *, cancel: CancelToken | None = None
-    ) -> DiskLayout: ...
+    def partitions(self, device: DeviceRef | int, /, *, cancel: CancelToken | None = None) -> PartitionTable: ...
+    def layout(self, device: DeviceRef | int, /, *, cancel: CancelToken | None = None) -> DiskLayout: ...
     def guest(self, *, cancel: CancelToken | None = None) -> Guest: ...
     def catalog(self, *, cancel: CancelToken | None = None) -> Catalog:
-        """The volumes in groups, named as the guest systems know them. A source that fails
-        raises; calling again reads again."""
+        """The volumes in groups, named from what the disks hold; no guest system's
+        configuration is read. A source that fails raises; calling again reads again."""
+    def mounts(self, *, cancel: CancelToken | None = None) -> CatalogMounts:
+        """Where the guest systems mount the catalog volumes, each at the one mount it is shown
+        at. It reads their configuration (a Windows SYSTEM hive, an fstab), once per set. A
+        source that fails raises."""
     def browse(
         self,
         id: str,
@@ -2586,9 +2616,7 @@ class DiskSet:
         *,
         cancel: CancelToken | None = None,
     ) -> Map: ...
-    def verify(
-        self, options: VerifyOptions | None = None, /, *, cancel: CancelToken | None = None
-    ) -> VerifyReport:
+    def verify(self, options: VerifyOptions | None = None, /, *, cancel: CancelToken | None = None) -> VerifyReport:
         """Verifies the set's containers and partition tables."""
     def device_to_disks(
         self,

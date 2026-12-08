@@ -107,7 +107,7 @@ pub fn rust_scenario(image: &Path, tar: &Path) -> fs_inspect::Result<String> {
     while walker.next_batch(&mut batch, None)? {
         for e in &batch {
             if shown.len() < WALK_SHOWN {
-                shown.push(format!("entry {} {}", e.path, e.entry.kind.map_or("unknown", |k| k.as_str())));
+                shown.push(format!("entry {} {}", e.path, e.listed.entry.kind.map_or("unknown", |k| k.as_str())));
             }
             walked += 1;
         }

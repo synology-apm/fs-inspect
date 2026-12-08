@@ -346,13 +346,13 @@ impl Device {
     #[pyo3(signature = (*, cancel = None))]
     fn info(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Py<DeviceInfo>> {
         let d = self.0.get(py)?;
-        let i = cancellable(py, cancel, |c| d.info(c)).py_err(py)?;
+        let i = cancellable(py, cancel, |c| d.info(c))?.py_err(py)?;
         obj(py, &i)
     }
 
     /// Lets the device go now.
     fn close(&self, py: Python<'_>) {
-        self.0.close(py);
+        self.0.close(py)
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -361,7 +361,7 @@ impl Device {
 
     #[pyo3(signature = (*_args))]
     fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, pyo3::types::PyTuple>) {
-        self.close(py);
+        self.close(py)
     }
 
     fn __repr__(&self) -> &'static str {
@@ -756,7 +756,7 @@ impl crate::values::Wrap for fs_inspect::guest::Guest {
     }
 }
 
-value! { CatalogRoot { fs: Py<Fs>, node: NodeId } }
+value! { CatalogRoot { fs: Py<Fs>, node: NodeId, fs_kind: K<fs_inspect::FsKind> } }
 variants! {
     /// Whether a catalog's volume can be read, or why not.
     CatalogState: rc::CatalogStateKind {
@@ -765,13 +765,13 @@ variants! {
     }
 }
 variants! {
-    /// Who mounts a volume where its catalog says.
+    /// Who mounts a catalog volume.
     MountBy: rc::MountByKind {
         System { os: K<fs_inspect::guest::GuestOs> },
         Unclaimed {},
     }
 }
-value! { CatalogMount { at: Py<MountPoint>, by: Py<MountBy> } }
+value! { CatalogMount { volume: String, at: Py<MountPoint>, by: Py<MountBy> } }
 value! {
     CatalogVolume {
         volume: u32,
@@ -781,7 +781,6 @@ value! {
         fs_kind: Option<K<fs_inspect::FsKind>>,
         label: Option<String>,
         size: Option<u64>,
-        mount: Option<Py<CatalogMount>>,
         disks: Vec<u32>,
         state: Py<CatalogState>,
     }
@@ -796,8 +795,8 @@ variants! {
 value! { CatalogGroup { of: Py<GroupOf>, key: String, name: String, disks: Vec<u32>, volumes: Vec<usize> } }
 value! { CatalogDisk { problem: Option<K<fs_inspect::DiskProblem>> } }
 variants! {
-    /// What of the guest systems a catalog could not read.
-    CatalogProblem: rc::CatalogProblemKind {
+    /// What of the guest systems the mounts could not read.
+    MountsProblem: rc::MountsProblemKind {
         GuestUnknown { why: K<fs_inspect::DiskProblem> },
         GuestUnread { volume: u32, why: K<fs_inspect::DiskProblem> },
     }
@@ -807,9 +806,9 @@ value! {
         volumes: Vec<Py<CatalogVolume>>,
         groups: Vec<Py<CatalogGroup>>,
         disks: Vec<Py<CatalogDisk>>,
-        problems: Vec<Py<CatalogProblem>>,
     }
 }
+value! { CatalogMounts { mounts: Vec<Py<CatalogMount>>, problems: Vec<Py<MountsProblem>> } }
 
 impl crate::values::Wrap for rc::CatalogVolume {
     type Out = CatalogVolume;
@@ -819,18 +818,6 @@ impl crate::values::Wrap for rc::CatalogVolume {
             rc::CatalogState::Unreadable(u) => CatalogState::Unreadable { why: K(*u) },
             _ => return Err(unknown(py, "catalog state")),
         };
-        let mount = self
-            .mount
-            .as_ref()
-            .map(|m| -> PyResult<Py<CatalogMount>> {
-                let by = match &m.by {
-                    rc::MountBy::System(os) => MountBy::System { os: K(*os) },
-                    rc::MountBy::Unclaimed => MountBy::Unclaimed {},
-                    _ => return Err(unknown(py, "mount claim")),
-                };
-                Py::new(py, CatalogMount { at: obj(py, &m.at)?, by: by.into_pyobject(py)?.unbind() })
-            })
-            .transpose()?;
         Ok(CatalogVolume {
             volume: self.volume.0,
             group: self.group.0 as usize,
@@ -839,7 +826,6 @@ impl crate::values::Wrap for rc::CatalogVolume {
             fs_kind: self.fs_kind.map(K),
             label: self.label.clone(),
             size: self.size,
-            mount,
             disks: self.disks.iter().map(|d| d.0).collect(),
             state: state.into_pyobject(py)?.unbind(),
         })
@@ -873,16 +859,35 @@ impl crate::values::Wrap for rc::CatalogDisk {
     }
 }
 
-impl crate::values::Wrap for rc::CatalogProblem {
-    type Out = CatalogProblem;
-    fn wrap(&self, py: Python<'_>) -> PyResult<CatalogProblem> {
+impl crate::values::Wrap for rc::MountsProblem {
+    type Out = MountsProblem;
+    fn wrap(&self, py: Python<'_>) -> PyResult<MountsProblem> {
         Ok(match self {
-            rc::CatalogProblem::GuestUnknown(w) => CatalogProblem::GuestUnknown { why: K(*w) },
-            rc::CatalogProblem::GuestUnread { volume, why } => {
-                CatalogProblem::GuestUnread { volume: volume.0, why: K(*why) }
+            rc::MountsProblem::GuestUnknown(w) => MountsProblem::GuestUnknown { why: K(*w) },
+            rc::MountsProblem::GuestUnread { volume, why } => {
+                MountsProblem::GuestUnread { volume: volume.0, why: K(*why) }
             }
-            _ => return Err(unknown(py, "catalog problem")),
+            _ => return Err(unknown(py, "mounts problem")),
         })
+    }
+}
+
+impl crate::values::Wrap for rc::CatalogMount {
+    type Out = CatalogMount;
+    fn wrap(&self, py: Python<'_>) -> PyResult<CatalogMount> {
+        let by = match &self.by {
+            rc::MountBy::System(os) => MountBy::System { os: K(*os) },
+            rc::MountBy::Unclaimed => MountBy::Unclaimed {},
+            _ => return Err(unknown(py, "mount claim")),
+        };
+        Ok(CatalogMount { volume: self.volume.to_string(), at: obj(py, &self.at)?, by: by.into_pyobject(py)?.unbind() })
+    }
+}
+
+impl crate::values::Wrap for rc::CatalogMounts {
+    type Out = CatalogMounts;
+    fn wrap(&self, py: Python<'_>) -> PyResult<CatalogMounts> {
+        Ok(CatalogMounts { mounts: list(py, &self.mounts)?, problems: list(py, &self.problems)? })
     }
 }
 
@@ -893,7 +898,6 @@ impl crate::values::Wrap for rc::Catalog {
             volumes: list(py, &self.volumes)?,
             groups: list(py, &self.groups)?,
             disks: list(py, &self.disks)?,
-            problems: list(py, &self.problems)?,
         })
     }
 }
@@ -937,12 +941,12 @@ impl DiskSet {
     ) -> PyResult<Self> {
         let specs: Vec<RSpec> = specs.iter().map(DiskSpec::rust).collect();
         let opts = options.unwrap_or_default().0;
-        cancellable(py, cancel, |c| RSet::open(&specs, &opts, c)).py_err(py).map(DiskSet::of)
+        cancellable(py, cancel, |c| RSet::open(&specs, &opts, c))?.py_err(py).map(DiskSet::of)
     }
 
     fn close(&self, py: Python<'_>) {
-        let s = crate::values::detached(py, || self.0.write().unwrap_or_else(PoisonError::into_inner).take());
-        crate::values::detached(py, || drop(s));
+        let s = crate::values::detached_in_memory(py, || self.0.write().unwrap_or_else(PoisonError::into_inner).take());
+        drop(s);
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -951,7 +955,7 @@ impl DiskSet {
 
     #[pyo3(signature = (*_args))]
     fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, pyo3::types::PyTuple>) {
-        self.close(py);
+        self.close(py)
     }
 
     #[getter]
@@ -968,33 +972,33 @@ impl DiskSet {
     #[pyo3(signature = (device, /, *, cancel = None))]
     fn device(&self, py: Python<'_>, device: DeviceArg, cancel: Option<&CancelToken>) -> PyResult<Device> {
         let s = self.set(py)?;
-        cancellable(py, cancel, |c| s.device(device.rust(), c).cloned()).py_err(py).map(Device::new)
+        cancellable(py, cancel, |c| s.device(device.rust(), c).cloned())?.py_err(py).map(Device::new)
     }
 
     #[pyo3(signature = (device, /, *, cancel = None))]
     fn reader(&self, py: Python<'_>, device: DeviceArg, cancel: Option<&CancelToken>) -> PyResult<BlockSource> {
         let s = self.set(py)?;
-        cancellable(py, cancel, |c| s.reader(device.rust(), c)).py_err(py).map(BlockSource::new)
+        cancellable(py, cancel, |c| s.reader(device.rust(), c))?.py_err(py).map(BlockSource::new)
     }
 
     #[pyo3(signature = (*, cancel = None))]
     fn volumes(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Vec<Py<VolumeEntry>>> {
         let s = self.set(py)?;
-        let v = cancellable(py, cancel, |c| s.volumes(c).map(<[_]>::to_vec)).py_err(py)?;
+        let v = cancellable(py, cancel, |c| s.volumes(c).map(<[_]>::to_vec))?.py_err(py)?;
         list(py, &v)
     }
 
     #[pyo3(signature = (*, cancel = None))]
     fn containers(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Vec<Py<ContainerInfo>>> {
         let s = self.set(py)?;
-        let c = cancellable(py, cancel, |c| s.containers(c).map(<[_]>::to_vec)).py_err(py)?;
+        let c = cancellable(py, cancel, |c| s.containers(c).map(<[_]>::to_vec))?.py_err(py)?;
         list(py, &c)
     }
 
     #[pyo3(signature = (device, /, *, cancel = None))]
     fn partitions(&self, py: Python<'_>, device: DeviceArg, cancel: Option<&CancelToken>) -> PyResult<PartitionTable> {
         let s = self.set(py)?;
-        let t = cancellable(py, cancel, |c| s.partitions(device.rust(), c)).py_err(py)?;
+        let t = cancellable(py, cancel, |c| s.partitions(device.rust(), c))?.py_err(py)?;
         crate::values::Wrap::wrap(&t, py)
     }
 
@@ -1006,21 +1010,28 @@ impl DiskSet {
         cancel: Option<&CancelToken>,
     ) -> PyResult<crate::layout::DiskLayout> {
         let s = self.set(py)?;
-        cancellable(py, cancel, |c| s.layout(device.rust(), c)).py_err(py).map(crate::layout::DiskLayout)
+        cancellable(py, cancel, |c| s.layout(device.rust(), c))?.py_err(py).map(crate::layout::DiskLayout)
     }
 
     #[pyo3(signature = (*, cancel = None))]
     fn guest(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Py<Guest>> {
         let s = self.set(py)?;
-        let g = cancellable(py, cancel, |c| s.guest(c).cloned()).py_err(py)?;
+        let g = cancellable(py, cancel, |c| s.guest(c).cloned())?.py_err(py)?;
         obj(py, &g)
     }
 
     #[pyo3(signature = (*, cancel = None))]
     fn catalog(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Py<Catalog>> {
         let s = self.set(py)?;
-        let c = cancellable(py, cancel, |c| s.catalog(c)).py_err(py)?;
+        let c = cancellable(py, cancel, |c| s.catalog(c))?.py_err(py)?;
         obj(py, &c)
+    }
+
+    #[pyo3(signature = (*, cancel = None))]
+    fn mounts(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Py<CatalogMounts>> {
+        let s = self.set(py)?;
+        let m = cancellable(py, cancel, |c| s.mounts(c))?.py_err(py)?;
+        obj(py, &m)
     }
 
     #[pyo3(signature = (id, options = None, /, *, cancel = None))]
@@ -1034,14 +1045,14 @@ impl DiskSet {
         let s = self.set(py)?;
         let id: rc::CatalogVolumeId = id.parse().py_err(py)?;
         let o = options.unwrap_or_default().0;
-        let r = cancellable(py, cancel, |c| s.browse(&id, &o, c)).py_err(py)?;
-        Py::new(py, CatalogRoot { fs: Py::new(py, Fs::new(r.fs))?, node: r.node.into() })
+        let r = cancellable(py, cancel, |c| s.browse(&id, &o, c))?.py_err(py)?;
+        Py::new(py, CatalogRoot { fs: Py::new(py, Fs::new(r.fs))?, node: r.node.into(), fs_kind: K(r.fs_kind) })
     }
 
     #[getter]
     fn diagnostics(&self, py: Python<'_>) -> PyResult<Vec<Py<Diagnostic>>> {
         let s = self.set(py)?;
-        let d = crate::values::detached(py, || s.diagnostics());
+        let d = crate::values::detached_in_memory(py, || s.diagnostics());
         list(py, &d)
     }
 
@@ -1053,19 +1064,19 @@ impl DiskSet {
     #[pyo3(signature = (what, /, *, cancel = None))]
     fn find_volume(&self, py: Python<'_>, what: &str, cancel: Option<&CancelToken>) -> PyResult<u32> {
         let s = self.set(py)?;
-        cancellable(py, cancel, |c| s.find_volume(what, c)).py_err(py).map(|v| v.0)
+        cancellable(py, cancel, |c| s.find_volume(what, c))?.py_err(py).map(|v| v.0)
     }
 
     #[pyo3(signature = (*, cancel = None))]
     fn only_volume(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<u32> {
         let s = self.set(py)?;
-        cancellable(py, cancel, |c| s.only_volume(c)).py_err(py).map(|v| v.0)
+        cancellable(py, cancel, |c| s.only_volume(c))?.py_err(py).map(|v| v.0)
     }
 
     #[pyo3(signature = (index, /, *, cancel = None))]
     fn open_volume(&self, py: Python<'_>, index: u32, cancel: Option<&CancelToken>) -> PyResult<Volume> {
         let s = self.set(py)?;
-        cancellable(py, cancel, |c| s.open_volume(fs_inspect::VolumeIndex(index), c)).py_err(py).map(Volume::new)
+        cancellable(py, cancel, |c| s.open_volume(fs_inspect::VolumeIndex(index), c))?.py_err(py).map(Volume::new)
     }
 
     #[pyo3(signature = (disk, offset, length = None, /, *, cancel = None))]
@@ -1078,7 +1089,7 @@ impl DiskSet {
         cancel: Option<&CancelToken>,
     ) -> PyResult<Volume> {
         let s = self.set(py)?;
-        cancellable(py, cancel, |c| s.open_volume_at(fs_inspect::DiskIndex(disk), offset, length, c))
+        cancellable(py, cancel, |c| s.open_volume_at(fs_inspect::DiskIndex(disk), offset, length, c))?
             .py_err(py)
             .map(Volume::new)
     }
@@ -1093,7 +1104,7 @@ impl DiskSet {
     ) -> PyResult<Map> {
         let s = self.set(py)?;
         let o = options.unwrap_or_default().0;
-        cancellable(py, cancel, |c| s.map(device.rust(), &o, c)).py_err(py).map(|m| Map(Arc::new(m)))
+        cancellable(py, cancel, |c| s.map(device.rust(), &o, c))?.py_err(py).map(|m| Map(Arc::new(m)))
     }
 
     #[pyo3(signature = (options = None, /, *, cancel = None))]
@@ -1105,7 +1116,7 @@ impl DiskSet {
     ) -> PyResult<crate::volume::VerifyReport> {
         let s = self.set(py)?;
         let o = options.unwrap_or_default().0;
-        let r = cancellable(py, cancel, |c| s.verify(&o, c)).py_err(py)?;
+        let r = cancellable(py, cancel, |c| s.verify(&o, c))?.py_err(py)?;
         crate::values::Wrap::wrap(&r, py)
     }
 
@@ -1120,7 +1131,7 @@ impl DiskSet {
     ) -> PyResult<Vec<Py<DiskExtent>>> {
         let s = self.set(py)?;
         let r: Vec<fs_inspect::ByteRange> = ranges.iter().map(ByteRange::rust).collect();
-        let e = cancellable(py, cancel, |c| s.device_to_disks(device.rust(), &r, projection.0, c)).py_err(py)?;
+        let e = cancellable(py, cancel, |c| s.device_to_disks(device.rust(), &r, projection.0, c))?.py_err(py)?;
         list(py, &e)
     }
 
@@ -1135,7 +1146,7 @@ impl DiskSet {
     ) -> PyResult<Vec<Py<DiskExtent>>> {
         let s = self.set(py)?;
         let r: Vec<fs_inspect::ByteRange> = ranges.iter().map(ByteRange::rust).collect();
-        let e = cancellable(py, cancel, |c| s.volume_to_disks(fs_inspect::VolumeIndex(volume), &r, projection.0, c))
+        let e = cancellable(py, cancel, |c| s.volume_to_disks(fs_inspect::VolumeIndex(volume), &r, projection.0, c))?
             .py_err(py)?;
         list(py, &e)
     }
@@ -1144,7 +1155,7 @@ impl DiskSet {
     fn replace_disk_source(&self, py: Python<'_>, disk: u32, source: SourceArg) -> PyResult<DiskSet> {
         let s = self.set(py)?;
         let src = source.source(py)?;
-        crate::values::detached(py, || s.replace_disk_source(fs_inspect::DiskIndex(disk), src, None))
+        crate::values::detached_reading(py, || s.replace_disk_source(fs_inspect::DiskIndex(disk), src, None))?
             .py_err(py)
             .map(DiskSet::of)
     }
@@ -1159,9 +1170,11 @@ impl DiskSet {
     ) -> PyResult<DiskSet> {
         let s = self.set(py)?;
         let src = source.source(py)?;
-        crate::values::detached(py, || s.replace_volume_source(fs_inspect::VolumeIndex(volume), src, tail.0, None))
-            .py_err(py)
-            .map(DiskSet::of)
+        crate::values::detached_reading(py, || {
+            s.replace_volume_source(fs_inspect::VolumeIndex(volume), src, tail.0, None)
+        })?
+        .py_err(py)
+        .map(DiskSet::of)
     }
 
     fn __repr__(&self) -> &'static str {
@@ -1220,8 +1233,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GroupOf>()?;
     m.add_class::<CatalogGroup>()?;
     m.add_class::<CatalogDisk>()?;
-    m.add_class::<CatalogProblem>()?;
+    m.add_class::<MountsProblem>()?;
     m.add_class::<Catalog>()?;
+    m.add_class::<CatalogMounts>()?;
     m.add_class::<DiskSet>()?;
     Ok(())
 }

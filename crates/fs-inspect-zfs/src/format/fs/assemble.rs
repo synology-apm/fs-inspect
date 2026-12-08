@@ -281,9 +281,9 @@ impl ZfsFs {
             zil_datasets: Vec::new(),
             limits,
             diag,
-            ns: std::sync::OnceLock::new(),
+            ns: fs_inspect_core::settled::Settled::new(),
             overlay: None,
-            touched: std::sync::OnceLock::new(),
+            touched: fs_inspect_core::settled::Settled::new(),
             scratch: ctx.scratch.clone(),
         })
     }

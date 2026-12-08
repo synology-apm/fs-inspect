@@ -1,5 +1,6 @@
 //! Sources for tests (the `test-util` feature): failing reads on purpose, reads held at a gate.
 
+use crate::ReadContext;
 use crate::SourceError;
 #[doc(hidden)]
 pub use crate::stats::{CountingSource, IoCounts, IoStats};
@@ -91,7 +92,7 @@ impl FaultySource {
 }
 
 impl BlockSource for FaultySource {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         let n = self.reads.fetch_add(1, Relaxed);
         let (len, end) = (buf.len() as u64, offset.saturating_add(buf.len() as u64));
         let bad = self.after.is_some_and(|k| n >= k) || self.bad.iter().any(|b| b.start < end && offset < b.end);
@@ -111,7 +112,7 @@ impl BlockSource for FaultySource {
                 }
             });
         }
-        self.inner.read_exact_at(offset, buf)
+        self.inner.read_exact_at(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.inner.size()
@@ -233,12 +234,12 @@ impl GateSource {
 }
 
 impl BlockSource for GateSource {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         let end = offset.saturating_add(buf.len() as u64);
         let over = |rs: &[Range<u64>]| rs.iter().any(|r| r.start < end && offset < r.end);
         self.reads.lock().unwrap_or_else(|e| e.into_inner()).push(ByteRange::new(offset, buf.len() as u64));
         self.gate.pass(over(&self.held), over(&self.counted));
-        self.inner.read_exact_at(offset, buf)
+        self.inner.read_exact_at(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.inner.size()
@@ -253,6 +254,7 @@ impl BlockSource for GateSource {
 mod tests {
     use super::*;
     use crate::MemSource;
+    use crate::NO_CONTEXT;
     use std::sync::Arc;
 
     #[test]
@@ -262,11 +264,11 @@ mod tests {
         let s = GateSource::new(mem, gate.clone()).hold(0..1024).count(1024..4096);
         let mut b = [0u8; 16];
         // Unarmed, nothing waits.
-        s.read_exact_at(0, &mut b).unwrap();
+        s.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         gate.arm();
         std::thread::scope(|t| {
-            t.spawn(|| s.read_exact_at(0, &mut [0u8; 16]).unwrap());
-            t.spawn(|| s.read_exact_at(2048, &mut [0u8; 16]).unwrap());
+            t.spawn(|| s.read_exact_at(0, &mut [0u8; 16], NO_CONTEXT).unwrap());
+            t.spawn(|| s.read_exact_at(2048, &mut [0u8; 16], NO_CONTEXT).unwrap());
         });
         assert!(gate.met());
         assert_eq!(s.reads().len(), 3);
@@ -277,16 +279,18 @@ mod tests {
         let mem = || Arc::new(MemSource::new(vec![0u8; 4096])) as DynSource;
         let mut b = [0u8; 16];
         let s = FaultySource::after(mem(), 2, Fault::Device);
-        assert!(s.read_exact_at(0, &mut b).is_ok() && s.read_exact_at(16, &mut b).is_ok());
-        assert!(matches!(s.read_exact_at(32, &mut b), Err(e) if e.source_error::<std::io::Error>().is_some()));
+        assert!(s.read_exact_at(0, &mut b, NO_CONTEXT).is_ok() && s.read_exact_at(16, &mut b, NO_CONTEXT).is_ok());
+        assert!(
+            matches!(s.read_exact_at(32, &mut b, NO_CONTEXT), Err(e) if e.source_error::<std::io::Error>().is_some())
+        );
         assert_eq!((s.reads(), s.hits()), (3, 1));
         let s = FaultySource::with_fault(mem(), 100..101, Fault::Device);
-        assert!(s.read_exact_at(0, &mut b).is_ok() && s.read_exact_at(101, &mut b).is_ok());
-        assert!(s.read_exact_at(96, &mut b).is_err());
+        assert!(s.read_exact_at(0, &mut b, NO_CONTEXT).is_ok() && s.read_exact_at(101, &mut b, NO_CONTEXT).is_ok());
+        assert!(s.read_exact_at(96, &mut b, NO_CONTEXT).is_err());
         let s = FaultySource::new(mem(), 100..101).longer_than(16);
-        assert!(s.read_exact_at(96, &mut b).is_ok());
+        assert!(s.read_exact_at(96, &mut b, NO_CONTEXT).is_ok());
         assert!(
-            matches!(s.read_exact_at(96, &mut [0u8; 32]), Err(e) if e.source_error::<crate::error::OutOfRange>().is_some())
+            matches!(s.read_exact_at(96, &mut [0u8; 32], NO_CONTEXT), Err(e) if e.source_error::<crate::error::OutOfRange>().is_some())
         );
     }
 }

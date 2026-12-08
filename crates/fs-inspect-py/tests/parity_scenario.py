@@ -50,10 +50,7 @@ def scenario(image: str, tar: str) -> list[str]:
             line = f"volume {v.index} fs={fs_kind} readable={v.readability.value} key={v.key}"
             match v.location:
                 case fi.VolumeLocation.Device(device, span):
-                    line += (
-                        f" location=device device={device_text(device)}"
-                        f" offset={span.offset} length={span.length}"
-                    )
+                    line += f" location=device device={device_text(device)} offset={span.offset} length={span.length}"
                 case fi.VolumeLocation.Pool(container):
                     line += f" location=pool container={container}"
             out.append(line)
@@ -69,8 +66,7 @@ def scenario(image: str, tar: str) -> list[str]:
                 case _:
                     vol_text = ""
             out.append(
-                f"area {i} kind={a.content.kind.value}{vol_text}"
-                f" offset={a.range.offset} length={a.range.length}"
+                f"area {i} kind={a.content.kind.value}{vol_text} offset={a.range.offset} length={a.range.length}"
             )
 
         # 3. The only volume's map.
@@ -78,10 +74,7 @@ def scenario(image: str, tar: str) -> list[str]:
         m = vol.map()
         ranges = m.blocks(fi.BlockClass.USED, UNIT)
         out.append(f"map used_bytes={m.bytes(fi.BlockClass.USED)}")
-        out.append(
-            f"map unit={UNIT} used_ranges={len(ranges)}"
-            f" used_range_bytes={sum(r.length for r in ranges)}"
-        )
+        out.append(f"map unit={UNIT} used_ranges={len(ranges)} used_range_bytes={sum(r.length for r in ranges)}")
 
         # 4. A walk of the main root.
         fs = vol.browse()
@@ -90,7 +83,7 @@ def scenario(image: str, tar: str) -> list[str]:
         shown: list[str] = []
         for w in fs.walker(root.node):
             if len(shown) < WALK_SHOWN:
-                kind = w.entry.kind.value if w.entry.kind is not None else "unknown"
+                kind = w.listed.entry.kind.value if w.listed.entry.kind is not None else "unknown"
                 shown.append(f"entry {w.path} {kind}")
             walked += 1
         out.append(f"walk entries={walked} shown={len(shown)}")

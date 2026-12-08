@@ -112,7 +112,7 @@ impl ExtScanner {
     /// The journal holds transactions to replay: [`Filesystem::consistency`] says recovery is
     /// needed and the allocation map covers it (the journal's bitmaps are read).
     fn needs_recovery(&self) -> bool {
-        matches!(self.fs.consistency(), Consistency::Inconsistent { allocation_covered: true, .. })
+        matches!(self.fs.consistency(), Ok(Consistency::Inconsistent { allocation_covered: true, .. }))
     }
 
     /// Both snapshots of a guest not running, and the superblock and the journal superblock as
@@ -278,7 +278,7 @@ impl TypedScanner for ExtScanner {
                 "timestamps kept only in memory (lazytime) at snapshot time hide the writes they cover",
             ));
         }
-        let consistency = self.fs.consistency();
+        let consistency = self.fs.consistency()?;
         if let Consistency::Inconsistent { allocation_covered: true, .. } = consistency {
             warn.warn(
                 DiagCode::JournalRecovery,

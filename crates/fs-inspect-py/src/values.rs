@@ -441,10 +441,11 @@ impl<T: Clone + Send + Sync> Held<T> {
             .ok_or_else(|| crate::errors::invalid(py, format_args!("the {} is closed", self.what)))
     }
 
-    /// Lets the value go (dropped detached, outside the lock); closing again does nothing.
+    /// Lets the value go; closing again does nothing. Taking it waits only for a `get`'s clone;
+    /// dropping it waits for no read (no `Drop` of the library joins a thread or waits for one).
     pub fn close(&self, py: Python<'_>) {
-        let v = detached(py, || self.value.write().unwrap_or_else(std::sync::PoisonError::into_inner).take());
-        detached(py, move || drop(v));
+        let v = detached_in_memory(py, || self.value.write().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+        drop(v);
     }
 }
 
@@ -485,33 +486,71 @@ impl CancelToken {
     }
 }
 
-/// `f` run detached from Python, handed the call's token (`cancel`) to pass on.
+/// `f`, a call of the facade under `cancel` (a call that may read), run as
+/// [`detached_reading`] runs it, handed the call's token to pass on.
+#[track_caller]
 pub fn cancellable<T: Send>(
     py: Python<'_>,
     cancel: Option<&CancelToken>,
     f: impl FnOnce(Option<&fs_inspect::CancelToken>) -> T + Send,
-) -> T {
+) -> PyResult<T> {
     let token = cancel.map(|c| &c.0);
-    detached(py, || f(token))
+    detached_reading(py, || f(token))
 }
 
-/// The asyncio event loops whose own thread is in a call of this module, by address, once per
-/// call. A `fs_inspect.aio.LoopSource` read waiting for such a loop gives up ([`loop_blocked`]):
-/// the loop runs it only once the call returns, and the call may be waiting for it.
-static BLOCKED_LOOPS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// The asyncio event loops some live `fs_inspect.aio.LoopSource` reads through, by address,
+/// each with how many: the source keeps its loop alive, so an address names one loop while
+/// counted.
+static LOOP_SOURCES: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
-/// `f` run detached from Python, the event loop running on this thread (if any) in
-/// [`BLOCKED_LOOPS`] meanwhile: the binding's only way to detach (`clippy.toml` forbids
-/// `Python::detach`).
-pub fn detached<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
-    let _blocked = running_loop(py).map(LoopBlocked::enter);
-    #[expect(clippy::disallowed_methods, reason = "the one place the binding detaches")]
+/// Where each [`detached_reading`] entered on a thread running an event loop was called,
+/// refused or not, since the module was loaded.
+#[cfg(feature = "testkit")]
+static LOOP_WAITS: std::sync::Mutex<Vec<&'static std::panic::Location<'static>>> = std::sync::Mutex::new(Vec::new());
+
+/// [`LOOP_WAITS`] as `file:line`, in call order: the tests' check that the async API waits for
+/// nothing on the loop's thread, and where it did.
+#[cfg(feature = "testkit")]
+pub fn loop_waits() -> Vec<String> {
+    let waits = LOOP_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    waits.iter().map(|l| format!("{}:{}", l.file(), l.line())).collect()
+}
+
+/// `f`, which may wait for a source's read (it reads, or waits for a call that does: closing
+/// a directory cursor), run detached from Python.
+///
+/// On the thread of an event loop a live `LoopSource` reads through, `RuntimeError` instead,
+/// `f` not run: the loop would run none of its reads until `f` returned. A `testkit` build
+/// notes where each entry on a loop's thread was made ([`loop_waits`]).
+///
+/// With [`detached_in_memory`], the binding's only ways to detach (`clippy.toml` forbids
+/// `Python::detach`); a call that returns at once (making a handle, starting a thread) stays
+/// attached.
+#[track_caller]
+pub fn detached_reading<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> PyResult<T> {
+    if let Some(running) = running_loop(py) {
+        #[cfg(feature = "testkit")]
+        LOOP_WAITS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(std::panic::Location::caller());
+        if loop_sources().iter().any(|(l, _)| *l == running) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "blocking fs-inspect call on the thread of an event loop a LoopSource reads through: use fs_inspect.aio",
+            ));
+        }
+    }
+    #[expect(clippy::disallowed_methods, reason = "one of the two places the binding detaches")]
+    Ok(py.detach(f))
+}
+
+/// `f`, which works on what is in memory only (it reads no source and waits for no call that
+/// does), run detached from Python, on any thread.
+pub fn detached_in_memory<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
+    #[expect(clippy::disallowed_methods, reason = "one of the two places the binding detaches")]
     py.detach(f)
 }
 
 /// The address of the asyncio event loop running on this thread; none before asyncio is
-/// imported or when asking fails. Asked on every detach (a cursor's once per entry), so the
-/// module table and `asyncio._get_running_loop` are looked up once.
+/// imported or when asking fails. Asked on every [`detached_reading`] (a cursor's once per
+/// entry), so the module table and `asyncio._get_running_loop` are looked up once.
 fn running_loop(py: Python<'_>) -> Option<usize> {
     static MODULES: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
     static GET_RUNNING: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -532,37 +571,35 @@ fn running_loop(py: Python<'_>) -> Option<usize> {
     (!running.is_none()).then(|| running.as_ptr() as usize)
 }
 
-/// A loop in [`BLOCKED_LOOPS`] until dropped. Its address names it meanwhile: the loop runs on
-/// the thread holding this.
-struct LoopBlocked(usize);
+/// [`LOOP_SOURCES`], locked; never held while calling Python.
+fn loop_sources() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+    LOOP_SOURCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
-impl LoopBlocked {
-    fn enter(running: usize) -> Self {
-        blocked_loops().push(running);
-        LoopBlocked(running)
+/// Counts a `LoopSource` made for `event_loop` ([`LOOP_SOURCES`]).
+#[pyfunction]
+#[pyo3(name = "_loop_source_opened")]
+fn loop_source_opened(event_loop: &Bound<'_, PyAny>) {
+    let at = event_loop.as_ptr() as usize;
+    let mut loops = loop_sources();
+    match loops.iter_mut().find(|(l, _)| *l == at) {
+        Some((_, n)) => *n += 1,
+        None => loops.push((at, 1)),
     }
 }
 
-impl Drop for LoopBlocked {
-    fn drop(&mut self) {
-        let mut loops = blocked_loops();
-        if let Some(i) = loops.iter().position(|l| *l == self.0) {
+/// Uncounts a `LoopSource` of `event_loop` gone.
+#[pyfunction]
+#[pyo3(name = "_loop_source_closed")]
+fn loop_source_closed(event_loop: &Bound<'_, PyAny>) {
+    let at = event_loop.as_ptr() as usize;
+    let mut loops = loop_sources();
+    if let Some(i) = loops.iter().position(|(l, _)| *l == at) {
+        loops[i].1 -= 1;
+        if loops[i].1 == 0 {
             loops.swap_remove(i);
         }
     }
-}
-
-/// [`BLOCKED_LOOPS`], locked; never held while calling Python, so a thread holding the GIL
-/// waits for it only briefly.
-fn blocked_loops() -> std::sync::MutexGuard<'static, Vec<usize>> {
-    BLOCKED_LOOPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Whether `event_loop`'s own thread is in a call of this module ([`BLOCKED_LOOPS`]).
-#[pyfunction]
-#[pyo3(name = "_loop_blocked")]
-fn loop_blocked(event_loop: &Bound<'_, PyAny>) -> bool {
-    blocked_loops().contains(&(event_loop.as_ptr() as usize))
 }
 
 // ---- ranges, names, nodes, times ----
@@ -1345,6 +1382,38 @@ impl Wrap for rfs::NodeInfo {
     }
 }
 
+value! {
+    /// What a listing shows of an entry (`DirOptions.entry_stat`).
+    EntryStat {
+        kind: K<rfs::NodeKind>,
+        size: u64,
+        allocated: Option<u64>,
+        times: Py<Times>,
+        unix: Option<Py<UnixMode>>,
+        windows: Option<Py<WinAttrs>>,
+        presence: K<rfs::Presence>,
+    }
+}
+impl Wrap for rfs::EntryStat {
+    type Out = EntryStat;
+    fn wrap(&self, py: Python<'_>) -> PyResult<EntryStat> {
+        Ok(EntryStat {
+            kind: K(self.kind),
+            size: self.size,
+            allocated: self.allocated,
+            times: obj(py, &self.times)?,
+            unix: opt(py, self.unix.as_ref())?,
+            windows: opt(py, self.windows.as_ref())?,
+            presence: K(self.presence),
+        })
+    }
+}
+
+/// An entry stat asked for: the entry stat, the error it failed with, or `None`.
+pub fn entry_stat_of(py: Python<'_>, s: Option<&fs_inspect::Result<rfs::EntryStat>>) -> PyResult<Option<Py<PyAny>>> {
+    facet(py, s, |s| Ok(obj(py, s)?.into_any()))
+}
+
 /// An info asked for: the info, the error it failed with, or `None`.
 pub fn info_of(py: Python<'_>, i: Option<&fs_inspect::Result<rfs::NodeInfo>>) -> PyResult<Option<Py<PyAny>>> {
     facet(py, i, |i| Ok(obj(py, i)?.into_any()))
@@ -1441,7 +1510,8 @@ impl Wrap for fs_inspect::fs::Usage {
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rebuild, m)?)?;
-    m.add_function(wrap_pyfunction!(loop_blocked, m)?)?;
+    m.add_function(wrap_pyfunction!(loop_source_opened, m)?)?;
+    m.add_function(wrap_pyfunction!(loop_source_closed, m)?)?;
     m.add_class::<CancelToken>()?;
     m.add_class::<ByteRange>()?;
     m.add_class::<Name>()?;
@@ -1463,6 +1533,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AclEntry>()?;
     m.add_class::<Security>()?;
     m.add_class::<NodeInfo>()?;
+    m.add_class::<EntryStat>()?;
     m.add_class::<Diagnostic>()?;
     m.add_class::<Finding>()?;
     m.add_class::<FindingSite>()?;

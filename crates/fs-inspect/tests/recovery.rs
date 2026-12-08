@@ -133,7 +133,7 @@ fn replayed_volumes() {
         };
         assert_eq!(recovery_notes(&vol), Vec::<String>::new(), "{dir}");
         // ... which the map read as on disk reports, every note of its consistency.
-        let notes = match fs_inspect::unstable::filesystem(&on_disk).unwrap().consistency() {
+        let notes = match fs_inspect::unstable::filesystem(&on_disk).unwrap().consistency().unwrap() {
             fs_inspect_core::Consistency::Inconsistent { notes, .. } => notes,
             other => panic!("{dir}: {other:?}"),
         };
@@ -259,6 +259,23 @@ fn a_replay_cancelled() {
         assert!(e.is_cancelled(), "{dir}: {e}");
     }
     assert!(cancelled > 0, "no replay read anything after the open");
+}
+
+/// A call cancelled while it reads the state keeps nothing: the next call gives the state a
+/// volume never cancelled gives.
+#[test]
+fn a_state_cancelled_is_read_again() {
+    let cancelled = fs_inspect::CancelToken::new();
+    cancelled.cancel();
+    let clean = [("xfs/linux", "xfs.fsbs")];
+    for (dir, image) in FIXTURES.iter().map(|f| (f.0, f.1)).chain(OVERLAYS.iter().map(|f| (f.0, f.1))).chain(clean) {
+        let vol = open(dir, image, &OpenOptions::default());
+        if let Err(e) = vol.state(Some(&cancelled)) {
+            assert!(e.is_cancelled(), "{dir}: {e}");
+        }
+        let expected = open(dir, image, &OpenOptions::default()).state(None).unwrap();
+        assert_eq!(format!("{:?}", vol.state(None).unwrap()), format!("{expected:?}"), "{dir}");
+    }
 }
 
 /// A volume marked dirty whose driver replays nothing (FAT32, its boot sector's dirty bit set):

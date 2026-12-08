@@ -5,6 +5,7 @@ use crate::format::fat::lfn_checksum;
 use crate::format::{open_exfat, open_fat, probe_exfat, probe_fat};
 use fs_inspect_core::bytes::{put_u16, put_u32, put_u64};
 use fs_inspect_core::{ByteRange, Confidence, CursorIter, DriverContext, Filesystem, FsKind, Result, Sniff};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{DynSource, MemSource};
 use proptest::prelude::*;
 use std::sync::Arc;
@@ -997,7 +998,7 @@ fn dirty_flags_make_the_volume_need_recovery() {
         } else {
             open_fat(src(img), &DriverContext::default())
         };
-        fs.unwrap().consistency()
+        fs.unwrap().consistency().unwrap()
     };
     // FAT32 with mirroring off and FAT 1 active.
     let mut f = fat32_image();
@@ -1117,11 +1118,11 @@ fn namespace_stats_lists_and_reads() {
     assert_eq!((st.kind, st.size, st.windows.unwrap().attributes), (NodeKind::File, 2000, 0x20));
     let r = ns.clone().open(e.node, StreamId::MAIN).unwrap();
     let mut b = [0u8; 4];
-    r.read_exact_at(1534, &mut b).unwrap();
+    r.read_exact_at(1534, &mut b, NO_CONTEXT).unwrap();
     assert_eq!(&b, b"ccdd", "clusters 7 then 10");
     assert_eq!(r.len(), 2000);
     assert_eq!(
-        ns.read_dir(e.node, &mut |_| std::ops::ControlFlow::Continue(())).unwrap_err().kind(),
+        ns.read_dir(e.node, &mut |_, _| std::ops::ControlFlow::Continue(())).unwrap_err().kind(),
         ErrorKind::InvalidArgument
     );
     assert_eq!(ns.lookup(e.node, &Name::new("x")).unwrap(), None);
@@ -1158,7 +1159,7 @@ fn namespace_stats_lists_and_reads() {
     }
     let n = resolve(&*ns, root, &p("/frag.bin")).unwrap().unwrap().node;
     let mut b = [0u8; 2];
-    ns.clone().open(n, StreamId::MAIN).unwrap().read_exact_at(2047, &mut b).unwrap();
+    ns.clone().open(n, StreamId::MAIN).unwrap().read_exact_at(2047, &mut b, NO_CONTEXT).unwrap();
     assert_eq!(&b, b"yz", "clusters 22 then 21");
     let d = resolve(&*ns, root, &p("/Dir É")).unwrap().unwrap();
     assert_eq!((d.kind, stat(&*ns, d.node).unwrap().kind), (Some(NodeKind::Dir), NodeKind::Dir));

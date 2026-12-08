@@ -9,6 +9,7 @@
 use crate::error::{Error, Result, SourceError};
 use crate::range::ByteRange;
 use crate::store::{Arena, Record, SortedTable, StoreKind, TableBuilder};
+use fs_inspect_io::ReadContext;
 use fs_inspect_io::{BlockSource, DynSource};
 use std::sync::Arc;
 
@@ -220,7 +221,7 @@ impl PatchSource {
     /// The patches over `[offset, offset + buf.len())` written into `buf`. A failed read of
     /// the source is its error as it is; the table's own (its store) is told by what it is
     /// about ([`store_failed`]).
-    fn apply(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn apply(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         let end = offset + buf.len() as u64;
         let mut source: Option<SourceError> = None;
         let done = self.patches.over(offset, buf.len() as u64, |at, p| {
@@ -230,7 +231,7 @@ impl PatchSource {
             match *p {
                 Patch::Stored { at: stored, .. } => self.patches.table.arena().read_at(stored + skip, dst)?,
                 Patch::Copy { from: src, head, .. } => {
-                    if let Err(e) = self.inner.read_exact_at(src + skip, dst) {
+                    if let Err(e) = self.inner.read_exact_at(src + skip, dst, ctx) {
                         source = Some(e.clone());
                         return Err(e.into());
                     }
@@ -262,9 +263,9 @@ fn store_failed(e: Error) -> SourceError {
 }
 
 impl BlockSource for PatchSource {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-        self.inner.read_exact_at(offset, buf)?;
-        self.apply(offset, buf)
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+        self.inner.read_exact_at(offset, buf, ctx)?;
+        self.apply(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.inner.size()
@@ -291,10 +292,10 @@ impl BlockSource for PatchSource {
         hint.sort_unstable_by_key(|r| r.offset);
         Ok(Some(fs_inspect_io::clip(crate::range::coalesce(hint).collect(), range)))
     }
-    fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[std::ops::Range<usize>]) -> Result<(), SourceError> {
-        self.inner.read_parts(offset, buf, parts)?;
+    fn read_batch(&self, runs: &mut [fs_inspect_io::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+        self.inner.read_batch(runs, ctx)?;
         // Over the gaps too: their bytes are no one's.
-        self.apply(offset, buf)
+        runs.iter_mut().try_for_each(|r| self.apply(r.offset, r.buf, ctx))
     }
 }
 
@@ -310,6 +311,7 @@ mod tests {
     use super::*;
     use crate::store::Scratch;
     use fs_inspect_io::MemSource;
+    use fs_inspect_io::NO_CONTEXT;
 
     fn source() -> DynSource {
         Arc::new(MemSource::new((0..64u8).collect::<Vec<_>>()))
@@ -341,7 +343,7 @@ mod tests {
             assert_eq!(t.ranges().unwrap(), [ByteRange::new(8, 4), ByteRange::new(16, 8)]);
             let s = PatchSource::new(source(), Arc::new(t)).unwrap();
             let mut all = vec![0u8; 64];
-            s.read_exact_at(0, &mut all).unwrap();
+            s.read_exact_at(0, &mut all, NO_CONTEXT).unwrap();
             let mut want: Vec<u8> = (0..64).collect();
             want[8..12].copy_from_slice(&[200, 201, 202, 203]);
             want[16..24].copy_from_slice(&[9, 9, 9, 9, 44, 45, 46, 47]);
@@ -349,11 +351,11 @@ mod tests {
             // Reads that start or end inside a patch, or inside its head.
             for (at, n) in [(10, 6), (18, 6), (17, 2), (0, 9), (23, 1), (30, 4)] {
                 let mut part = vec![0u8; n];
-                s.read_exact_at(at, &mut part).unwrap();
+                s.read_exact_at(at, &mut part, NO_CONTEXT).unwrap();
                 assert_eq!(part, want[at as usize..at as usize + n], "{at}+{n}");
             }
             let mut run = vec![0u8; 18];
-            s.read_parts(6, &mut run, &[0..4, 14..18]).unwrap();
+            fs_inspect_io::batch::read_parts(&s, 6, &mut run, &[0..4, 14..18], NO_CONTEXT).unwrap();
             assert_eq!((&run[..4], &run[14..]), (&want[6..10], &want[20..24]));
         }
     }
@@ -376,8 +378,8 @@ mod tests {
     #[derive(Debug)]
     struct Holes(MemSource, Option<Vec<ByteRange>>);
     impl BlockSource for Holes {
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-            self.0.read_exact_at(offset, buf)
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+            self.0.read_exact_at(offset, buf, ctx)
         }
         fn size(&self) -> u64 {
             self.0.size()
@@ -416,7 +418,7 @@ mod tests {
         assert_eq!(s.allocated_in(ByteRange::new(0, 64)).unwrap(), None);
         assert!(!s.patches().is_empty());
         // An empty read past every patch; patches past a shorter source are refused.
-        s.read_exact_at(5, &mut []).unwrap();
+        s.read_exact_at(5, &mut [], NO_CONTEXT).unwrap();
         let short: DynSource = Arc::new(MemSource::new(vec![0u8; 20]));
         assert!(PatchSource::new(short, Arc::new(two_patches())).unwrap_err().to_string().contains("past the volume"));
         assert!(PatchTable::default().is_empty());
@@ -431,8 +433,8 @@ mod tests {
         let (a, b) =
             (PatchSource::new(source(), Arc::new(first)).unwrap(), PatchSource::new(source(), Arc::new(t)).unwrap());
         let (mut x, mut y) = (vec![0u8; 64], vec![0u8; 64]);
-        a.read_exact_at(0, &mut x).unwrap();
-        b.read_exact_at(0, &mut y).unwrap();
+        a.read_exact_at(0, &mut x, NO_CONTEXT).unwrap();
+        b.read_exact_at(0, &mut y, NO_CONTEXT).unwrap();
         assert_eq!(x, y);
         assert_eq!(&y[8..12], &[1, 2, 3, 4]);
     }

@@ -2,6 +2,7 @@
 //! the file system's size.
 
 use crate::error::{Error, Result, ResultExt};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{ByteRange, DynSource};
 
 /// Reads blocks `0..count` of `block_size` bytes from a volume. A block number at or past
@@ -47,7 +48,7 @@ impl BlockReader {
     /// Read block `n` into `buf` (one block long).
     pub fn read_into(&self, n: u64, buf: &mut [u8], what: &'static str) -> Result<()> {
         let off = self.offset(n, what)?;
-        self.src.read_exact_at(off, buf).at(what, off)
+        self.src.read_exact_at(off, buf, NO_CONTEXT).at(what, off)
     }
 
     /// Block `n` in a new buffer.
@@ -70,7 +71,7 @@ impl BlockReader {
         self.offset(last, what)?;
         let off = self.offset(first, what)?;
         buf.resize(n as usize * self.block_size as usize, 0);
-        self.src.read_exact_at(off, buf).at(what, off)
+        self.src.read_exact_at(off, buf, NO_CONTEXT).at(what, off)
     }
 }
 

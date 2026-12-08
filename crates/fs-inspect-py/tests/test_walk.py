@@ -46,8 +46,15 @@ def test_a_walk_stops_at_its_depth_and_reads_info_when_asked(ntfs: fi.Fs) -> Non
     # max_depth counts levels: 1 is the top directory's entries.
     shallow = walk(ntfs, top, max_depth=1, want=fi.Want.STAT)
     assert shallow and all(w.depth == 0 for w in shallow)
-    assert all(isinstance(w.info, fi.NodeInfo) and w.failed is None for w in shallow)
-    assert all(w.info is None for w in walk(ntfs, top))
+    assert all(isinstance(w.listed.info, fi.NodeInfo) and w.failed is None for w in shallow)
+    assert all(w.listed.info is None and w.listed.entry_stat is None for w in walk(ntfs, top))
+    copied = walk(ntfs, top, max_depth=1, entry_stat=True)
+    assert [w.path for w in copied] == [w.path for w in shallow]
+    assert all(isinstance(w.listed.entry_stat, fi.EntryStat) and w.listed.info is None for w in copied)
+    # Each walked entry is its directory's listing's.
+    listed = ntfs.dir(top, fi.DirOptions(entry_stat=True)).collect()
+    assert [w.listed for w in copied] == [listed[i] for i in range(len(listed))]
+    assert [w.path for w in copied] == ["/" + listed[i].id for i in range(len(listed))]
 
 
 def test_small_batches_hand_the_same_entries(ntfs: fi.Fs) -> None:
@@ -67,7 +74,7 @@ def test_a_skipped_directory_is_not_entered(ntfs: fi.Fs) -> None:
     for e in w:
         paths.append(e.path)
         if e.path == "/deep":
-            w.skip(e.entry.node)
+            w.skip(e.listed.entry.node)
     assert "/deep" in paths and not any(p.startswith("/deep/") for p in paths)
 
 
@@ -116,11 +123,7 @@ def test_restore_metadata_writes_onto_a_file_written_apart(ntfs: fi.Fs, tmp_path
     dest = tmp_path / "ads.bin"
     dest.write_bytes(b"mine")
     # The DACL is left out on Windows: it may take away this test's access to its own file.
-    facets = (
-        fi.MetaFacets.ALL.without(fi.MetaFacets.ACL)
-        if sys.platform == "win32"
-        else fi.MetaFacets.ALL
-    )
+    facets = fi.MetaFacets.ALL.without(fi.MetaFacets.ACL) if sys.platform == "win32" else fi.MetaFacets.ALL
     rep = ntfs.restore_metadata(ads, dest, facets)
     for s in rep.skipped:
         assert isinstance(s.reason, fi.FsInspectError)
@@ -131,8 +134,7 @@ def test_restore_metadata_writes_onto_a_file_written_apart(ntfs: fi.Fs, tmp_path
     if sys.platform == "win32":
         # Another owner needs a privilege a test may not have.
         assert all(
-            s.facet == fi.MetaFacets.OWNER and isinstance(s.reason, fi.PermissionDeniedError)
-            for s in rep.skipped
+            s.facet == fi.MetaFacets.OWNER and isinstance(s.reason, fi.PermissionDeniedError) for s in rep.skipped
         )
         meta = Path(f"{dest}:meta").read_bytes()
         assert hashlib.sha256(meta).hexdigest() == ADS_META_SHA
@@ -160,9 +162,7 @@ def test_restore_metadata_writes_the_facets_asked(ntfs: fi.Fs, tmp_path: Path) -
         assert mode == []
     else:
         # Windows attributes on a Unix host.
-        assert [(s.facet, type(s.reason)) for s in mode] == [
-            (fi.MetaFacets.MODE, fi.UnsupportedError)
-        ]
+        assert [(s.facet, type(s.reason)) for s in mode] == [(fi.MetaFacets.MODE, fi.UnsupportedError)]
     assert dest.stat().st_mtime_ns == before
     assert ntfs.restore_metadata(ads, str(dest), fi.MetaFacets.TIMES).skipped == []
     assert dest.stat().st_mtime_ns == ADS_MTIME_NS

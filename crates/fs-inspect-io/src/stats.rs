@@ -1,5 +1,6 @@
 //! Counting the reads that reach a source, and (when asked) timing each one.
 
+use crate::ReadContext;
 use crate::SourceError;
 use crate::{BlockSource, ByteRange, DynSource};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -190,12 +191,12 @@ impl CountingSource {
 }
 
 impl BlockSource for CountingSource {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         let len = buf.len() as u64;
         self.stats.read(len);
-        let Some(trace) = &self.stats.trace else { return self.inner.read_exact_at(offset, buf) };
+        let Some(trace) = &self.stats.trace else { return self.inner.read_exact_at(offset, buf, ctx) };
         let begun = Instant::now();
-        let r = self.inner.read_exact_at(offset, buf);
+        let r = self.inner.read_exact_at(offset, buf, ctx);
         let took = begun.elapsed();
         let phase = phase();
         let event = ReadEvent {
@@ -225,26 +226,27 @@ impl BlockSource for CountingSource {
     fn allocated_in(&self, range: ByteRange) -> Result<Option<Vec<ByteRange>>, SourceError> {
         self.inner.allocated_in(range)
     }
-    /// One read of the run's span, as most sources read it (one that reads the parts alone
-    /// reads fewer bytes than counted).
-    fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[std::ops::Range<usize>]) -> Result<(), SourceError> {
-        let len = buf.len() as u64;
-        self.stats.read(len);
-        let Some(trace) = &self.stats.trace else { return self.inner.read_parts(offset, buf, parts) };
+    /// One read of each run's span, as most sources read it (one that reads the parts alone
+    /// reads fewer bytes than counted). Traced, each run is an event spanning the batch.
+    fn read_batch(&self, runs: &mut [crate::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+        for r in runs.iter() {
+            self.stats.read(r.buf.len() as u64);
+        }
+        let Some(trace) = &self.stats.trace else { return self.inner.read_batch(runs, ctx) };
         let begun = Instant::now();
-        let r = self.inner.read_parts(offset, buf, parts);
+        let r = self.inner.read_batch(runs, ctx);
         let took = begun.elapsed();
-        let phase = phase();
-        let event = ReadEvent {
+        let (phase, thread) = (phase(), thread_slot());
+        let mut reads = trace.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.extend(runs.iter().map(|run| ReadEvent {
             start: begun.saturating_duration_since(trace.epoch),
             took,
-            offset,
-            length: len,
-            thread: thread_slot(),
+            offset: run.offset,
+            length: run.buf.len() as u64,
+            thread,
             phase,
             ok: r.is_ok(),
-        };
-        trace.reads.lock().unwrap_or_else(PoisonError::into_inner).push(event);
+        }));
         r
     }
 }
@@ -254,14 +256,15 @@ impl BlockSource for CountingSource {
 mod tests {
     use super::*;
     use crate::MemSource;
+    use crate::NO_CONTEXT;
 
     #[test]
     fn traced_reads_are_kept_with_their_span() {
         let stats = IoStats::traced();
         let src = CountingSource::with_stats(Arc::new(MemSource::new(vec![0; 4096])), stats.clone());
         let mut buf = [0u8; 512];
-        src.read_exact_at(0, &mut buf).unwrap();
-        assert!(src.read_exact_at(4000, &mut buf).is_err());
+        src.read_exact_at(0, &mut buf, NO_CONTEXT).unwrap();
+        assert!(src.read_exact_at(4000, &mut buf, NO_CONTEXT).is_err());
         let reads = stats.reads_traced();
         assert_eq!(reads.len(), 2);
         assert_eq!((reads[0].offset, reads[0].length, reads[0].ok), (0, 512, true));
@@ -274,7 +277,7 @@ mod tests {
     fn untraced_stats_keep_no_reads() {
         let stats = IoStats::new();
         let src = CountingSource::with_stats(Arc::new(MemSource::new(vec![0; 512])), stats.clone());
-        src.read_exact_at(0, &mut [0u8; 512]).unwrap();
+        src.read_exact_at(0, &mut [0u8; 512], NO_CONTEXT).unwrap();
         assert!(stats.reads_traced().is_empty() && stats.epoch().is_none());
     }
 }

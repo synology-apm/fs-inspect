@@ -39,4 +39,4 @@ the locked `Vault` passes `fsck_apfs -n`. Stored as the image's non-zero 4 KiB r
 - `crates/fs-inspect/tests/guest.rs` (`macos_volume_group`): the System volume mounts at `/`
   and the Data volume of its group at `/System/Volumes/Data`.
 - `crates/fs-inspect/tests/catalog.rs`, `crates/fs-inspect-py/tests/test_catalog.py`: the
-  catalog names each volume as the guest does.
+  catalog names each volume, `mounts` the mount it is shown at.

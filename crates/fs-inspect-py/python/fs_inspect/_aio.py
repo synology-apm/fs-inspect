@@ -10,14 +10,22 @@ from collections.abc import Buffer, Callable, Sequence
 from typing import ClassVar, Self, cast
 
 from fs_inspect._file import File, Writable
-from fs_inspect._kinds import DiskProblem, MetaFacets, Projection, SetDiskKind, VolumeTail, Want
+from fs_inspect._kinds import (
+    DiskProblem,
+    FsKind,
+    MetaFacets,
+    Projection,
+    SetDiskKind,
+    VolumeTail,
+    Want,
+)
 from fs_inspect._native import (
-    Answer,
     BlockSource,
     BrowseOptions,
     ByteRange,
     CancelToken,
     Catalog,
+    CatalogMounts,
     CatalogRoot,
     ContainerInfo,
     Device,
@@ -144,9 +152,15 @@ class AsyncDiskSet:
         return await self.runner.run_cancellable(self.sync.guest)
 
     async def catalog(self) -> Catalog:
-        """The volumes in groups, named as the guest systems know them. A source that fails
-        raises; calling again reads again."""
+        """The volumes in groups, named from what the disks hold; no guest system's
+        configuration is read. A source that fails raises; calling again reads again."""
         return await self.runner.run_cancellable(self.sync.catalog)
+
+    async def mounts(self) -> CatalogMounts:
+        """Where the guest systems mount the catalog volumes, each at the one mount it is shown
+        at. It reads their configuration (a Windows SYSTEM hive, an fstab), once per set. A
+        source that fails raises."""
+        return await self.runner.run_cancellable(self.sync.mounts)
 
     async def browse(self, id: str, options: BrowseOptions | None = None, /) -> AsyncCatalogRoot:
         """The file system of the catalog volume ``id`` names, opened to browse (the one the
@@ -386,10 +400,10 @@ class AsyncFs:
         """The entry at ``path`` in root ``root``: ``/``-separated escaped names."""
         return await self.runner.run_cancellable(self.sync.resolve, root, path)
 
-    async def lookup(self, dir: NodeId, name: Name | str, /) -> DirEntry | None:
-        """Entry ``name`` (a ``Name``, or a ``str`` as it is) of directory ``dir``; ``stat`` or
-        ``info`` read its node."""
-        return await self.runner.run_cancellable(self.sync.lookup, dir, name)
+    async def lookup(self, dir: NodeId, name: Name | str, options: DirOptions | None = None, /) -> Listed | None:
+        """Entry ``name`` (a ``Name``, or a ``str`` as it is) of directory ``dir``, exactly as a
+        listing with ``options`` (``None``: names only) gives it."""
+        return await self.runner.run_cancellable(self.sync.lookup, dir, name, options)
 
     async def stat(self, node: NodeId, /) -> Stat:
         return await self.runner.run_cancellable(self.sync.stat, node)
@@ -399,7 +413,8 @@ class AsyncFs:
         return await self.runner.run_cancellable(self.sync.info, node, want)
 
     async def open(self, node: NodeId, stream: int = 0, /) -> AsyncFile:
-        """Stream ``stream`` (0: the main one) of ``node``, to read."""
+        """Stream ``stream`` (0: the main one) of ``node``, to read. Its reads carry no read
+        context; ``File.with_read_context`` makes a handle whose reads do."""
         got = await self.runner.run_cancellable(self.sync.open, node, stream)
         return AsyncFile(got, self.runner)
 
@@ -498,7 +513,7 @@ class AsyncFs:
                 return
             try:
                 progress(p)
-            except BaseException as e:
+            except BaseException as e:  # noqa: BLE001 - raised again by hook(), on the export's thread
                 failed.append(e)
 
         def hook(p: Progress) -> None:
@@ -625,32 +640,32 @@ class AsyncReadAhead:
         self.sync = sync
         self.runner = runner or default_runner()
 
-    async def read(self, listing: Listing, index: int, /) -> bytes | None:
-        """The content of file ``index`` of ``listing``, which is being opened. ``listing`` is
-        a whole directory listed with its stats. The content is the kept copy, or is read now
-        with the next batch. ``None`` means: read the file yourself. A cancelled batch raises
-        ``CancelledError``."""
-        return await self.runner.run_cancellable(self.sync.read, listing, index)
-
-    def try_open(self, listing: Listing, index: int, /) -> Answer:
-        """Opens file ``index`` of ``listing`` without reading, and says what ``read`` would
-        do. ``Answer.Kept`` hands over the content read ahead, which is then dropped from the
-        read-ahead. ``Answer.Alone``: read the file yourself. ``Answer.Batch``: call ``read``,
-        which reads the file with the next batch; it is the only answer to call ``read``
-        after."""
-        return self.sync.try_open(listing, index)
+    async def open(self, listing: Listing, index: int, /) -> AsyncFile:
+        """File ``index`` of ``listing``, which is being opened, as a ``File`` of its main stream
+        whose reads carry the read-ahead's ``read_context``. A file a batch already read comes
+        with those bytes and the ``Stat`` that batch read. A small file that is not the first
+        of its directory opened comes with its stat (its listing's, or read from its record when
+        the listing holds only entry stats); its first read reads it with the next batch of the
+        directory's small files. A handle from ``File.with_read_context`` starts no batch and
+        takes only bytes a batch already read, unless both its context and the read-ahead's are
+        ``None``: a context object given there is a new context, never the read-ahead's. Any
+        other file is opened as ``Fs.open`` opens it. Only a listing read with stats or entry
+        stats has files read ahead. An index past the listing raises
+        ``InvalidArgumentError``; a node that is not a file raises as ``Fs.open`` does."""
+        got = await self.runner.run_cancellable(self.sync.open, listing, index)
+        return AsyncFile(got, self.runner)
 
     def is_kept(self, node: NodeId, /) -> bool:
         return self.sync.is_kept(node)
 
-    async def forget(self, dir: NodeId, /) -> None:
+    def forget(self, dir: NodeId, /) -> None:
         """Forgets how directory ``dir`` is being opened: its next opening counts as a first one
         again. Its kept files stay until opened or dropped."""
-        return await self.runner.run(self.sync.forget, dir)
+        return self.sync.forget(dir)
 
-    async def clear(self) -> None:
+    def clear(self) -> None:
         """Forgets every directory and drops everything kept."""
-        return await self.runner.run(self.sync.clear)
+        return self.sync.clear()
 
     @property
     def stats(self) -> ReadAheadStats:
@@ -753,6 +768,11 @@ class AsyncCatalogRoot:
         """The root's directory (its root: ``NodeId.root``)."""
         return self.sync.node
 
+    @property
+    def fs_kind(self) -> FsKind:
+        """The file system the set's probe recognized (``CatalogVolume.fs_kind``)."""
+        return self.sync.fs_kind
+
     def __eq__(self, other: object) -> bool:
         return isinstance(other, AsyncCatalogRoot) and self.sync == other.sync
 
@@ -787,6 +807,10 @@ class AsyncFile:
         """The file's metadata."""
         return self.sync.stat
 
+    def with_read_context(self, context: object, /) -> AsyncFile:
+        """``File.with_read_context``, on the same runner: it reads nothing."""
+        return AsyncFile(self.sync.with_read_context(context), self.runner)
+
     async def read(self, size: int = -1, /) -> bytes:
         """Up to ``size`` bytes from the position (``-1``: the rest, read at once)."""
         left = max(self.sync.size - self.sync.tell(), 0)
@@ -817,6 +841,10 @@ class AsyncFile:
         """Reads into ``buf`` from byte ``offset`` and returns how many bytes it read (fewer
         only at the end). The position does not move."""
         return await self.runner.run_cancellable(self.sync.read_at, offset, buf)
+
+    async def read_ranges(self, reads: Sequence[tuple[int, Buffer]], /) -> None:
+        """``File.read_ranges`` on the runner."""
+        await self.runner.run_cancellable(self.sync.read_ranges, reads)
 
     async def extents(self) -> list[FileExtent]:
         """Where the stream's bytes are, in order, covering it."""

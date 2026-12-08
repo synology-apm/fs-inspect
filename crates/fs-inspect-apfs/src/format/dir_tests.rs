@@ -7,10 +7,12 @@ use crate::format::checksum::seal;
 use crate::format::fs::ApfsFs;
 use crate::format::lookup::{Entry, ascii_hash};
 use crate::format::records::OBJECT_TYPE_BTREE_NODE;
+use fs_inspect_core::InfoSink;
 use fs_inspect_core::WantExt;
 use fs_inspect_core::{DiagCode, DriverContext, Name, Namespace, NodeId, NodeKind, VolumePath, ns};
 use fs_inspect_io::SourceError;
 use fs_inspect_io::{BlockSource, CountingSource, DynSource, OffsetSource};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use fs_inspect_testkit::SparseSource;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -43,7 +45,7 @@ fn open(src: DynSource) -> (Arc<ApfsFs>, DriverContext) {
 
 fn names(fs: &ApfsFs, dir: NodeId) -> Vec<(Name, NodeId, Option<NodeKind>)> {
     let mut out = Vec::new();
-    fs.read_dir(dir, &mut |e| {
+    fs.read_dir(dir, &mut |e, _| {
         out.push((e.name, e.node, e.kind));
         ControlFlow::Continue(())
     })
@@ -96,7 +98,7 @@ fn hashed_lookup_equals_linear() {
                     assert_eq!(key(indexed), key(linear), "{image} {dir} {n:?}");
                 }
                 for (n, node, _) in &listed {
-                    assert_eq!(fs.lookup(dir, n).unwrap().unwrap().node, *node, "{image} {dir} {n:?}");
+                    assert_eq!(fs.lookup(dir, n).unwrap().unwrap().0.node, *node, "{image} {dir} {n:?}");
                 }
             }
         }
@@ -114,8 +116,8 @@ struct Patched {
 }
 
 impl BlockSource for Patched {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-        self.inner.read_exact_at(offset, buf)?;
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+        self.inner.read_exact_at(offset, buf, ctx)?;
         let (lo, hi) = (offset.max(self.at), (offset + buf.len() as u64).min(self.at + self.block.len() as u64));
         if lo < hi {
             buf[(lo - offset) as usize..(hi - offset) as usize]
@@ -151,7 +153,7 @@ fn damaged_hash_falls_back() {
         .iter()
         .filter(|o| o.kind == OBJECT_TYPE_BTREE_NODE && o.level == Some(0))
         .find_map(|o| {
-            let b = r.blocks.source().read_vec(o.paddr * bs, bs as usize).unwrap();
+            let b = r.blocks.source().read_vec(o.paddr * bs, bs as usize, NO_CONTEXT).unwrap();
             let pos = b.windows(key.len()).position(|w| w == key)?;
             Some((o.paddr * bs, b, pos))
         })
@@ -162,7 +164,7 @@ fn damaged_hash_falls_back() {
 
     let src: DynSource = Arc::new(Patched { inner: lookup_fsbs(), at: at_block, block });
     let (fs, ctx) = open(src);
-    let e = fs.lookup(dir, &Name::new("small.txt")).unwrap().expect("found through the fallback");
+    let (e, _) = fs.lookup(dir, &Name::new("small.txt")).unwrap().expect("found through the fallback");
     assert_eq!(e.node, at(&fs, root, "/hardlink.txt"));
     let d = ctx.diagnostics.all();
     assert!(d.iter().any(|d| d.code == DiagCode::Fallback), "{d:?}");
@@ -184,7 +186,7 @@ fn big_reads(f: impl FnOnce(&ApfsFs, NodeId)) -> u64 {
 fn read_dir_stops_reading_at_a_break() {
     let mut first = None;
     let one = big_reads(|fs, big| {
-        fs.read_dir(big, &mut |e| {
+        fs.read_dir(big, &mut |e, _| {
             first = Some(e.name);
             ControlFlow::Break(())
         })
@@ -239,16 +241,20 @@ fn node_infos_equal_node_info() {
             let mut got = vec![None; nodes.len()];
             let mut contents = vec![None; nodes.len()];
             fs.clone()
-                .node_infos(&nodes, want | Want::OPEN, &mut |i, info| {
-                    let info = info.map(|mut info| {
-                        let readers = std::mem::take(&mut info.readers);
-                        contents[i] =
-                            Some(readers.into_iter().map(|(s, r)| (s, r.map(|r| r.len()))).collect::<Vec<_>>());
-                        info
-                    });
-                    got[i] = Some(format!("{info:?}"));
-                    ControlFlow::Continue(())
-                })
+                .node_infos(
+                    &nodes,
+                    want | Want::OPEN,
+                    &mut InfoSink::new(&mut |i, info| {
+                        let info = info.map(|mut info| {
+                            let readers = std::mem::take(&mut info.readers);
+                            contents[i] =
+                                Some(readers.into_iter().map(|(s, r)| (s, r.map(|r| r.len()))).collect::<Vec<_>>());
+                            info
+                        });
+                        got[i] = Some(format!("{info:?}"));
+                        ControlFlow::Continue(())
+                    }),
+                )
                 .unwrap();
             let together = counting.stats().reads - before;
             eprintln!("{image} {}: {} nodes, {alone_reads} reads alone, {together} together", root.name, nodes.len());

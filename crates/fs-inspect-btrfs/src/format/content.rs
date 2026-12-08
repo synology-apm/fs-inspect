@@ -1,22 +1,20 @@
-//! Reading a file with compressed extents ([`CompressedReader`]).
+//! How a file is stored when it is not plain extents of one copy (its pieces, laid out by
+//! `BtrfsFs::laid_out`), and btrfs's codecs.
 //!
 //! Each piece of the file is a hole or a preallocated extent (zeros), a plain extent (read
-//! where it lies), the inline extent (its data, decoded) or a compressed extent: the whole disk
-//! extent decodes to `ram_bytes`, and the file's range is `num_bytes` from `offset` in that.
-//! Decoded extents are kept in a memo of 1 MiB. A range no item covers (`NO_HOLES`) and the
-//! decoded bytes past what an extent produced read as zeros.
+//! where it lies, from either copy of a DUP profile), the inline extent (its data, decoded) or
+//! part of a compressed extent: the whole disk extent decodes to `ram_bytes`, and the piece is
+//! `num_bytes` from `offset` in that. Every piece of one disk extent shares its unit, so a read
+//! reads and decodes it once. A range no item covers (`NO_HOLES`) and the decoded bytes past
+//! what an extent produced read as zeros.
 //!
 //! The codecs: `zlib` (a zlib stream), `zstd` (a frame) and `lzo`, framed by btrfs: the total
 //! length (`u32`, little-endian, itself included), then segments of a length (`u32`) and an
 //! LZO1X stream of at most one sector; a segment length never straddles a sector, so when less
-//! than 4 bytes are left in one, the next length starts in the next sector. A file with two
-//! copies (DUP) reads from the first.
+//! than 4 bytes are left in one, the next length starts in the next sector.
 
-use fs_inspect_core::memo::Lru;
-use fs_inspect_core::read::{FileReader, Segment, SegmentKind};
-use fs_inspect_core::{ByteRange, Error, Result};
-use fs_inspect_io::DynSource;
-use std::sync::{Arc, Mutex};
+use fs_inspect_core::read::Codec;
+use fs_inspect_core::{Error, Result};
 
 /// `BTRFS_COMPRESS_*`.
 pub(crate) mod compression {
@@ -27,80 +25,52 @@ pub(crate) mod compression {
 
 /// `BTRFS_MAX_UNCOMPRESSED`: the most one compressed extent decodes to.
 pub(crate) const MAX_UNCOMPRESSED: u64 = 128 << 10;
-/// The decoded extents kept, in bytes.
-const MEMO: usize = 1 << 20;
 
-/// What a piece of a file holds.
-#[derive(Debug, Clone)]
-pub(crate) enum Piece {
-    /// Reads as zeros: a hole (`None`) or a preallocated extent at device offset `Some`.
-    Zero(Option<u64>),
-    /// Plain data at this device offset.
-    Plain(u64),
-    /// Decoded inline data (from the piece's start).
-    Inline(Arc<Vec<u8>>),
-    /// A compressed extent of `disk_len` bytes at device offset `physical`, decoding to `ram`
-    /// bytes, the piece `offset` bytes into them.
-    Compressed { physical: u64, disk_len: u64, ram: u64, offset: u64, alg: u8 },
+/// A compressed extent's codec: `alg` (its LZO segments framed in `sector`s), decoding to `ram`
+/// bytes; the rest of the unit zeros.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Compressed {
+    pub alg: u8,
+    pub ram: u64,
+    pub sector: usize,
 }
 
-/// One piece of a file: `len` bytes from `logical`.
-#[derive(Debug, Clone)]
-pub(crate) struct Part {
-    pub logical: u64,
-    pub len: u64,
-    pub piece: Piece,
-}
-
-/// A reader of a file holding compressed extents.
-#[derive(Debug)]
-pub(crate) struct CompressedReader {
-    src: DynSource,
-    len: u64,
-    /// By logical offset, without overlap.
-    parts: Vec<Part>,
-    sector: usize,
-    memo: Mutex<Lru<usize, Arc<Vec<u8>>>>,
-}
-
-impl CompressedReader {
-    pub(crate) fn new(src: DynSource, len: u64, mut parts: Vec<Part>, sector: u32) -> Self {
-        parts.sort_by_key(|p| p.logical);
-        CompressedReader { src, len, parts, sector: sector.max(512) as usize, memo: Mutex::new(Lru::new(MEMO)) }
-    }
-
-    /// The decoded bytes of compressed part `i`.
-    fn decoded(&self, i: usize, physical: u64, disk_len: u64, ram: u64, alg: u8) -> Result<Arc<Vec<u8>>> {
-        if let Some(d) = self.memo.lock().map_err(|_| Error::corrupt("btrfs memo poisoned"))?.get(&i) {
-            return Ok(d);
-        }
-        let mut raw = vec![0u8; disk_len as usize];
-        self.src.read_exact_at(physical, &mut raw)?;
-        let d = Arc::new(decode(alg, &raw, ram, self.sector)?);
-        self.memo.lock().map_err(|_| Error::corrupt("btrfs memo poisoned"))?.insert(i, d.clone(), d.len());
-        Ok(d)
+impl Codec for Compressed {
+    fn decode(&self, _: u64, stored: &[u8], out: &mut [u8]) -> Result<()> {
+        let ram = (self.ram as usize).min(out.len());
+        let (head, tail) = out.split_at_mut(ram);
+        tail.fill(0);
+        decode_into(self.alg, stored, self.ram, head, self.sector)
     }
 }
 
 /// `src` compressed with `alg`, decoded to `ram` bytes (the bytes it does not produce are
 /// zeros).
 pub(crate) fn decode(alg: u8, src: &[u8], ram: u64, sector: usize) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; ram.min(MAX_UNCOMPRESSED) as usize];
+    decode_into(alg, src, ram, &mut out, sector)?;
+    Ok(out)
+}
+
+/// `src`, an extent compressed with `alg` that decodes to `ram` bytes, decoded into `out`; the
+/// bytes of `out` it does not produce are zeros. Fails when `ram` is over [`MAX_UNCOMPRESSED`].
+fn decode_into(alg: u8, src: &[u8], ram: u64, out: &mut [u8], sector: usize) -> Result<()> {
     if ram > MAX_UNCOMPRESSED {
         return Err(Error::corrupt(format!("btrfs compressed extent of {ram} bytes")));
     }
-    let mut out = vec![0u8; ram as usize];
+    out.fill(0);
     match alg {
         // Decoded until `ram` bytes are out (a frame may hold more).
         compression::ZLIB => {
-            fs_inspect_codec::zlib::decompress_prefix(src, &mut out)?;
+            fs_inspect_codec::zlib::decompress_prefix(src, out)?;
         }
         compression::ZSTD => {
-            fs_inspect_codec::zstd::decompress_prefix(src, &mut out)?;
+            fs_inspect_codec::zstd::decompress_prefix(src, out)?;
         }
-        compression::LZO => lzo(src, &mut out, sector)?,
+        compression::LZO => lzo(src, out, sector)?,
         a => return Err(Error::unsupported(format!("btrfs compression type {a}"))),
     }
-    Ok(out)
+    Ok(())
 }
 
 /// btrfs's LZO framing (see the module documentation).
@@ -138,77 +108,13 @@ fn lzo(src: &[u8], out: &mut [u8], sector: usize) -> Result<()> {
     Ok(())
 }
 
-impl fs_inspect_core::sealed::Reader for CompressedReader {}
-
-impl FileReader for CompressedReader {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let n = self.len.saturating_sub(offset).min(buf.len() as u64) as usize;
-        let out = &mut buf[..n];
-        out.fill(0);
-        let end = offset + n as u64;
-        let first = self.parts.partition_point(|p| p.logical + p.len <= offset);
-        for (i, p) in self.parts.iter().enumerate().skip(first) {
-            if p.logical >= end {
-                break;
-            }
-            let (s, e) = (p.logical.max(offset), (p.logical + p.len).min(end));
-            let dst = &mut out[(s - offset) as usize..(e - offset) as usize];
-            let d = s - p.logical;
-            match &p.piece {
-                Piece::Zero(_) => {}
-                Piece::Plain(phys) => self.src.read_exact_at(phys + d, dst)?,
-                Piece::Inline(data) => copy_from(data, d, dst),
-                &Piece::Compressed { physical, disk_len, ram, offset: at, alg } => {
-                    let data = self.decoded(i, physical, disk_len, ram, alg)?;
-                    copy_from(&data, at + d, dst);
-                }
-            }
-        }
-        Ok(n)
-    }
-
-    fn segments(&self) -> Result<Vec<Segment>> {
-        let mut out = Vec::new();
-        let mut at = 0u64;
-        for p in &self.parts {
-            if p.logical > at {
-                out.push(Segment { logical: at, length: p.logical - at, kind: SegmentKind::Hole });
-            }
-            let kind = match &p.piece {
-                Piece::Zero(None) => SegmentKind::Hole,
-                Piece::Zero(Some(phys)) => SegmentKind::Zero { physical: Some(*phys) },
-                Piece::Plain(phys) => SegmentKind::Data { physical: *phys },
-                Piece::Inline(_) => SegmentKind::Inline,
-                Piece::Compressed { physical, disk_len, .. } => {
-                    SegmentKind::Encoded { physical: vec![ByteRange::new(*physical, *disk_len)] }
-                }
-            };
-            out.push(Segment { logical: p.logical, length: p.len, kind });
-            at = p.logical + p.len;
-        }
-        if self.len > at {
-            out.push(Segment { logical: at, length: self.len - at, kind: SegmentKind::Hole });
-        }
-        Ok(out)
-    }
-}
-
-/// `dst` from `data` at `from`; zeros past its end.
-fn copy_from(data: &[u8], from: u64, dst: &mut [u8]) {
-    let from = from.min(data.len() as u64) as usize;
-    let k = (data.len() - from).min(dst.len());
-    dst[..k].copy_from_slice(&data[from..from + k]);
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use fs_inspect_core::read::{FileReader, Piece, PieceReader, Store};
+    use fs_inspect_io::{DynSource, NO_CONTEXT};
 
     /// One LZO1X literal run of `b` (at most 238 bytes) and the end marker.
     fn lzo_literal(b: &[u8]) -> Vec<u8> {
@@ -251,28 +157,65 @@ mod tests {
         assert_eq!(decode(compression::LZO, &s, 10, 64).unwrap(), vec![b'a'; 10]);
     }
 
+    /// `b` (at most 65535 bytes) as a zlib stream of one stored block.
+    fn zlib_stored(b: &[u8]) -> Vec<u8> {
+        let n = b.len() as u16;
+        let mut z = vec![0x78, 0x01, 0x01];
+        z.extend_from_slice(&n.to_le_bytes());
+        z.extend_from_slice(&(!n).to_le_bytes());
+        z.extend_from_slice(b);
+        let (mut a, mut c) = (1u32, 0u32);
+        for &x in b {
+            a = (a + u32::from(x)) % 65521;
+            c = (c + a) % 65521;
+        }
+        z.extend_from_slice(&((c << 16) | a).to_be_bytes());
+        z
+    }
+
     #[test]
     fn pieces_read_and_map() {
-        let src: DynSource = Arc::new(fs_inspect_io::MemSource::new((0..=255u8).cycle().take(8192).collect()));
-        let r = CompressedReader::new(
-            src,
+        use fs_inspect_core::read::{Segment, SegmentKind, Unit};
+        use std::sync::Arc;
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(8192).collect();
+        // A zlib extent at 200 decoding to 64 bytes, its two parts sharing the unit.
+        let z = zlib_stored(&[7u8; 64]);
+        let mut with = bytes.clone();
+        with[200..200 + z.len()].copy_from_slice(&z);
+        let src_z: DynSource = Arc::new(fs_inspect_io::MemSource::new(with));
+        let unit = Arc::new(Unit {
+            key: 200,
+            len: 64,
+            stored: fs_inspect_core::read::Stored::Ranges(vec![fs_inspect_core::ByteRange::new(200, z.len() as u64)]),
+            codec: Arc::new(Compressed { alg: compression::ZLIB, ram: 64, sector: 4096 }),
+        });
+        let held: Arc<[u8]> = Arc::from(&b"0123456789"[..]);
+        let r = PieceReader::new(
+            Some(src_z),
             9000,
             vec![
-                Part { logical: 0, len: 10, piece: Piece::Inline(Arc::new(b"0123456789".to_vec())) },
-                Part { logical: 4096, len: 16, piece: Piece::Plain(100) },
+                Piece { logical: 0, length: 10, store: Store::Held { bytes: held, at: 0 } },
+                Piece { logical: 4096, length: 16, store: Store::Data { physical: 100 } },
+                Piece { logical: 4200, length: 8, store: Store::Unit { unit: unit.clone(), at: 0 } },
+                Piece { logical: 4300, length: 8, store: Store::Unit { unit, at: 56 } },
             ],
-            4096,
         );
+        let r: &dyn FileReader = &r;
         let mut b = vec![9u8; 20];
-        assert_eq!(r.read_at(4090, &mut b).unwrap(), 20);
+        assert_eq!(r.read_at(4090, &mut b, NO_CONTEXT).unwrap(), 20);
         assert_eq!(&b[..6], &[0; 6]);
         assert_eq!(&b[6..], &(100..114u8).collect::<Vec<_>>()[..]);
-        let mut h = [0u8; 4];
-        r.read_at(8, &mut h).unwrap();
+        let mut h = [9u8; 4];
+        r.read_at(8, &mut h, NO_CONTEXT).unwrap();
         assert_eq!(&h, b"89\0\0");
-        let segs = r.segments().unwrap();
-        assert_eq!(segs.len(), 4);
+        let mut u = vec![0u8; 108];
+        r.read_at(4200, &mut u, NO_CONTEXT).unwrap();
+        assert_eq!(&u[..8], &[7; 8]);
+        assert_eq!(&u[8..100], &[0; 92][..]);
+        assert_eq!(&u[100..], &[7; 8]);
+        let segs = r.segments(NO_CONTEXT).unwrap();
+        assert_eq!(segs[0].kind, SegmentKind::Inline);
         assert_eq!(segs[2].kind, SegmentKind::Data { physical: 100 });
-        assert_eq!(segs[3], Segment { logical: 4112, length: 9000 - 4112, kind: SegmentKind::Hole });
+        assert_eq!(segs.last().unwrap(), &Segment { logical: 4308, length: 9000 - 4308, kind: SegmentKind::Hole });
     }
 }

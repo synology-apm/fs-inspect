@@ -30,8 +30,8 @@
 //!   form. Symlink targets are in the SA (`ZPL_SYMLINK`), after a legacy znode, or in the data
 //!   blocks; device numbers are `ZPL_RDEV`.
 //! - [`node_infos`](Namespace::node_infos) goes in object order, the dnode blocks of a batch's
-//!   nodes read together first (8 MiB at a time, through the block cache); spill blocks and
-//!   xattr directories are read per node.
+//!   nodes read together first (the indirect blocks above them a level at a time), each node's
+//!   dnode taken from them; spill blocks and xattr directories are read per node.
 //! - Intent logs: over a replay ([`ZfsFs::overlay`]) a file system dataset reads as its log
 //!   leaves it (`format::replay`): the objects and entries the log changes from the overlay,
 //!   the rest from disk; an object a record not replayed changes is refused. Read on disk, an
@@ -52,16 +52,18 @@ use crate::format::zap;
 use crate::format::zpl::{DT_DIR, Extra, Znode, Zpl, open_zpl};
 use fs_inspect_core::RootId;
 use fs_inspect_core::Scope;
-use fs_inspect_core::ns::{NodeInfo, Want, Xattr, kit};
-use fs_inspect_core::read::{ChunkedReader, Chunks, FileReader, Segment, SegmentKind};
+use fs_inspect_core::ahead_infos::{InfosAhead, node_infos_ahead};
+use fs_inspect_core::ns::{NodeInfo, OpenReaders, Want, Xattr, kit};
+use fs_inspect_core::read::{Codec, Fetch, FileReader, Layout, Piece, Plain, SegmentKind, Store, Stored, Unit};
 use fs_inspect_core::{
-    ByteRange, DirEntry, Error, LinkTarget, Name, NameMatch, Namespace, NodeFlags, NodeId, NodeKind, Result,
-    RootAccess, RootInfo, RootKind, Stat, StreamId, Times, Timestamp, UnixMode,
+    ByteRange, DirEntry, EntryStat, Error, InfoSink, LinkTarget, Name, NameMatch, Namespace, NodeFlags, NodeId,
+    NodeKind, Result, RootAccess, RootInfo, RootKind, Stat, StreamId, Times, Timestamp, UnixMode,
 };
 use fs_inspect_core::{DirEntryExt, NodeInfoExt, RootInfoExt, StatExt, WantExt, XattrExt};
 use fs_inspect_core::{TimesExt, UnixModeExt};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use std::collections::HashMap;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 /// The datasets of the namespace and where the children are mounted.
@@ -82,9 +84,6 @@ const ZFS_APPENDONLY: u64 = 1 << 38;
 const USED_BYTES: u8 = 1 << 0;
 /// The largest symlink target read.
 const PATH_MAX: u64 = 4096;
-/// Bytes of dnode blocks [`node_infos`](Namespace::node_infos) reads together (a quarter of
-/// the block cache).
-const DNODE_BATCH_BYTES: u64 = 8 << 20;
 
 /// A file or directory as the namespace reads it.
 enum Found<'a> {
@@ -179,7 +178,7 @@ fn entry(name: Name, root: u64, v: u64) -> DirEntry {
 impl ZfsFs {
     /// The namespace's datasets and mounts (read once).
     fn mounts(&self) -> Result<Arc<Mounts>> {
-        self.ns.get_or_init(|| self.read_mounts().map(Arc::new)).clone()
+        self.ns.get_or_try_init(|| self.read_mounts().map(Arc::new)).cloned()
     }
 
     fn read_mounts(&self) -> Result<Mounts> {
@@ -354,10 +353,10 @@ impl ZfsFs {
 }
 
 impl Mounts {
-    /// The dataset of `node`'s root.
-    fn set(&self, node: NodeId) -> Result<&Zpl> {
+    /// The index of the dataset of `node`'s root.
+    fn index(&self, node: NodeId) -> Result<usize> {
         if let Some(&i) = self.by_root.get(&node.root.0) {
-            return Ok(&self.sets[i]);
+            return Ok(i);
         }
         if self.roots.iter().any(|r| r.root == node.root && r.access == RootAccess::Encrypted) {
             return Err(Error::unsupported(format!("zfs node {node}: its dataset is encrypted")));
@@ -385,9 +384,19 @@ impl ZfsFs {
     /// log leaves of it; read on disk, refused when the log changes it.
     fn object(&self, node: NodeId) -> Result<(Arc<Mounts>, usize, Found<'_>)> {
         let m = self.mounts()?;
-        let z = m.set(node)?;
-        let i = m.by_root[&node.root.0];
+        let i = m.index(node)?;
+        let f = self.found(&m.sets[i], node, None)?;
+        Ok((m, i, f))
+    }
+
+    /// Node `node` of dataset `z`, as [`object`](Self::object) finds it, its dnode taken from
+    /// `block` (the block holding it) when given.
+    fn found(&self, z: &Zpl, node: NodeId, block: Option<&[u8]>) -> Result<Found<'_>> {
         let r = self.reader();
+        let dnode = |obj| match block {
+            Some(b) => z.objset.dnode_in(obj, b),
+            None => z.objset.dnode(r, obj),
+        };
         if !z.dataset.is_snapshot() {
             if let Some(set) = self.log_set(z) {
                 if let Some(why) = set.refused(node.id) {
@@ -396,8 +405,8 @@ impl ZfsFs {
                 match set.object(node.id) {
                     Some(Obj::Freed) => return Err(Error::not_found(format!("zfs node {node}"))),
                     Some(Obj::Live(s)) => {
-                        let d = if s.new { None } else { z.objset.dnode(r, node.id)? };
-                        return Ok((m, i, Found::Log(s, d)));
+                        let d = if s.new { None } else { dnode(node.id)? };
+                        return Ok(Found::Log(s, d));
                     }
                     None => {}
                 }
@@ -407,12 +416,10 @@ impl ZfsFs {
                 )));
             }
         }
-        let d = z
-            .objset
-            .dnode(r, node.id)?
+        let d = dnode(node.id)?
             .filter(|d| d.ty == ot::PLAIN_FILE_CONTENTS || d.ty == ot::DIRECTORY_CONTENTS)
             .ok_or_else(|| Error::not_found(format!("zfs node {node}")))?;
-        Ok((m, i, Found::Disk(d)))
+        Ok(Found::Disk(d))
     }
 
     /// Over a replay, what head dataset `z`'s intent log changes.
@@ -426,11 +433,11 @@ impl ZfsFs {
     /// Read on disk: the objects the intent logs change (read once).
     fn touched(&self) -> Result<Arc<Touched>> {
         self.touched
-            .get_or_init(|| {
+            .get_or_try_init(|| {
                 let m = self.mounts()?;
                 crate::format::replay::touched(self, &m.sets).map(Arc::new)
             })
-            .clone()
+            .cloned()
     }
 
     /// The attributes of `f` (of dataset `z`), what the namespace reads beyond them, and the
@@ -457,254 +464,10 @@ impl ZfsFs {
         }
     }
 
-    /// How block `bp` of a file is stored.
-    /// How file `node` (its dnode `d`, `size` bytes) is stored, from a walk of its block tree;
-    /// refused when a block's data is encrypted.
-    fn file_segments(&self, node: NodeId, d: &Dnode, size: u64) -> Result<Vec<Segment>> {
-        let blocks = self.file_blocks(d)?;
-        if blocks.iter().any(|(_, b)| encrypted_data(b)) {
-            return Err(Error::unsupported(format!("zfs node {node} is encrypted")));
-        }
-        let mut segments: Vec<Segment> = Vec::new();
-        let mut at = 0u64;
-        for (off, bp) in &blocks {
-            if bp.is_hole() || *off >= size {
-                continue;
-            }
-            if *off > at {
-                segments.push(Segment { logical: at, length: off - at, kind: SegmentKind::Hole });
-            }
-            let length = d.datablksz.min(size - off);
-            segments.push(Segment { logical: *off, length, kind: self.block_kind(bp) });
-            at = off + length;
-        }
-        if at < size {
-            segments.push(Segment { logical: at, length: size - at, kind: SegmentKind::Hole });
-        }
-        Ok(segments)
-    }
-
-    fn block_kind(&self, bp: &BlkPtr) -> SegmentKind {
-        if bp.embedded {
-            return SegmentKind::Inline;
-        }
-        let mut ranges = Vec::new();
-        self.bp_ranges(bp, &mut ranges);
-        let unit = 1u64 << self.pool().ashift;
-        let d = &bp.dvas[0];
-        let plain = bp.comp == comp::OFF
-            && bp.psize == bp.lsize
-            && d.asize == bp.lsize
-            && !d.gang
-            && bp.lsize.is_multiple_of(unit)
-            && bp.copies().count() == 1
-            && d.vdev == self.pool().top_id
-            && self.pool().raidz.is_none();
-        match ranges.first() {
-            Some(r) if plain && ranges.len() == 1 => SegmentKind::Data { physical: r.offset },
-            _ => SegmentKind::Encoded { physical: ranges },
-        }
-    }
-}
-
-/// A file's data as chunks of its block size ([`ChunkedReader`]): the whole blocks a read covers
-/// are read together ([`BlockReader::read_batch`](crate::format::reader::BlockReader::read_batch)),
-/// each verified and decoded once; a block read in part is kept decoded for the reads after.
-/// Opened without walking the file's block tree: a read finds its blocks' pointers through
-/// the indirect blocks above them only, and [`segments`](Chunks::segments) walks the tree the
-/// first time it is asked for (a large file opened to read a little reads only that).
-struct ZplChunks {
-    fs: Arc<ZfsFs>,
-    node: NodeId,
-    dnode: Dnode,
-    size: u64,
-    segments: std::sync::OnceLock<Result<Vec<Segment>>>,
-}
-
-impl ZplChunks {
-    /// The pointer of block `index`, refused when its data is encrypted.
-    fn pointer(&self, index: u64) -> Result<BlkPtr> {
-        let bp = block_pointer(self.fs.reader(), &self.dnode, index)?;
-        if encrypted_data(&bp) {
-            return Err(Error::unsupported(format!("zfs node {} is encrypted", self.node)));
-        }
-        Ok(bp)
-    }
-
-    /// Copy decoded block `b` (of `out`'s chunk) into `out`.
-    fn put(b: &[u8], out: &mut [u8]) -> Result<()> {
-        let b = b.get(..out.len()).ok_or_else(|| Error::corrupt("object block shorter than its block size"))?;
-        out.copy_from_slice(b);
-        Ok(())
-    }
-}
-
-impl Chunks for ZplChunks {
-    fn len(&self) -> u64 {
-        self.size
-    }
-
-    fn chunk_size(&self) -> u64 {
-        self.dnode.datablksz
-    }
-
-    fn decode(&self, index: u64, out: &mut [u8]) -> Result<()> {
-        let bp = self.pointer(index)?;
-        if bp.is_hole() {
-            out.fill(0);
-            return Ok(());
-        }
-        Self::put(&self.fs.reader().read(&bp)?, out)
-    }
-
-    fn decode_many(&self, first: u64, out: &mut [u8]) -> Result<()> {
-        let r = self.fs.reader();
-        let size = usize::try_from(self.dnode.datablksz).map_err(|_| Error::limit("a block size"))?;
-        let mut pieces: Vec<&mut [u8]> = out.chunks_mut(size).collect();
-        let (mut bps, mut at) = (Vec::new(), Vec::new());
-        for (i, piece) in pieces.iter_mut().enumerate() {
-            let bp = self.pointer(first + i as u64)?;
-            if bp.is_hole() {
-                piece.fill(0);
-            } else {
-                bps.push(bp);
-                at.push(i);
-            }
-        }
-        r.read_batch(&bps, &mut |k, b| Self::put(&b?, pieces[at[k]]))
-    }
-
-    fn segments(&self) -> Result<Vec<Segment>> {
-        self.segments.get_or_init(|| self.fs.file_segments(self.node, &self.dnode, self.size)).clone()
-    }
-
-    /// Each block's checksum over its bytes in `data` (the stored block: the part past the
-    /// end of the file zeros), as a read verifies it.
-    fn check(&self, data: &[u8]) -> Result<()> {
-        let r = self.fs.reader();
-        let size = usize::try_from(self.dnode.datablksz).map_err(|_| Error::limit("a block size"))?;
-        for (i, b) in data.chunks(size).enumerate() {
-            let bp = block_pointer(r, &self.dnode, i as u64)?;
-            if bp.is_hole() {
-                continue;
-            }
-            let stored = usize::try_from(bp.psize).map_err(|_| Error::limit("a block size"))?;
-            let mut block = b.get(..stored.min(b.len())).unwrap_or(b).to_vec();
-            block.resize(stored, 0);
-            r.verify(&bp, block)?;
-        }
-        Ok(())
-    }
-}
-
-/// The chunk size of a file the intent log made (any size reads the same).
-const LOG_CHUNK: u64 = 128 << 10;
-
-/// A file's data as its intent log leaves it: its blocks on disk (`base`; none for a file the
-/// log made, zeros past the size it had on disk), then the log's changes in order (copied data
-/// from the replay's arena, blocks written in place, ranges freed). No mapping: its segment is
-/// [`SegmentKind::Inline`] (held in the log). No checksum covers it as a whole: each piece is
-/// verified as it is read.
-struct LogChunks {
-    fs: Arc<ZfsFs>,
-    node: NodeId,
-    base: Option<Dnode>,
-    state: State,
-    chunk: u64,
-}
-
-impl Chunks for LogChunks {
-    fn len(&self) -> u64 {
-        self.state.znode.size
-    }
-
-    fn chunk_size(&self) -> u64 {
-        self.chunk
-    }
-
-    fn decode(&self, index: u64, out: &mut [u8]) -> Result<()> {
-        let r = self.fs.reader();
-        let start = index.checked_mul(self.chunk).ok_or_else(|| Error::corrupt("a block index past the file"))?;
-        let end = start.saturating_add(out.len() as u64);
-        out.fill(0);
-        if let Some(d) = &self.base
-            && start < self.state.base_size
-        {
-            let bp = block_pointer(r, d, index)?;
-            if encrypted_data(&bp) {
-                return Err(Error::unsupported(format!("zfs node {} is encrypted", self.node)));
-            }
-            if !bp.is_hole() {
-                let b = r.read(&bp)?;
-                let n = b.len().min(out.len());
-                out[..n].copy_from_slice(&b[..n]);
-            }
-            let keep = (self.state.base_size - start).min(out.len() as u64) as usize;
-            out[keep..].fill(0);
-        }
-        // `[lo, hi)` of the file in `out`.
-        let span = |lo: u64, hi: u64| (lo.max(start), hi.min(end));
-        for op in &self.state.data {
-            match *op {
-                DataOp::Stored { offset, len, at } => {
-                    let (lo, hi) = span(offset, offset.saturating_add(len));
-                    if lo < hi {
-                        let overlay = self.fs.overlay.as_ref().ok_or_else(|| Error::corrupt("no replay"))?;
-                        let b = overlay.stored(at + (lo - offset), (hi - lo) as usize)?;
-                        out[(lo - start) as usize..(hi - start) as usize].copy_from_slice(&b);
-                    }
-                }
-                DataOp::Block { offset, len, ref bp } => {
-                    let (lo, hi) = span(offset, offset.saturating_add(len));
-                    if lo < hi {
-                        let piece = &mut out[(lo - start) as usize..(hi - start) as usize];
-                        piece.fill(0);
-                        if !bp.is_hole() {
-                            if encrypted_data(bp) {
-                                return Err(Error::unsupported(format!("zfs node {} is encrypted", self.node)));
-                            }
-                            let b = r.read(bp)?;
-                            let from = (lo - offset) as usize;
-                            if let Some(src) = b.get(from..) {
-                                let n = src.len().min(piece.len());
-                                piece[..n].copy_from_slice(&src[..n]);
-                            }
-                        }
-                    }
-                }
-                DataOp::Zero { start: s, end: e } => {
-                    let (lo, hi) = span(s, e);
-                    if lo < hi {
-                        out[(lo - start) as usize..(hi - start) as usize].fill(0);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn segments(&self) -> Result<Vec<Segment>> {
-        let size = self.len();
-        Ok(if size == 0 { Vec::new() } else { vec![Segment { logical: 0, length: size, kind: SegmentKind::Inline }] })
-    }
-
-    fn check(&self, _data: &[u8]) -> Result<()> {
-        Ok(())
-    }
-}
-
-impl fs_inspect_core::sealed::Ns for ZfsFs {}
-
-impl Namespace for ZfsFs {
-    fn roots(&self) -> Result<Vec<RootInfo>> {
-        Ok(self.mounts()?.roots.clone())
-    }
-
-    fn node_info(&self, node: NodeId, want: Want) -> Result<NodeInfo> {
-        let (m, i, f) = self.object(node)?;
-        let z = &m.sets[i];
+    /// [`Namespace::node_info`] of `node`, found as `f` in dataset `z`.
+    fn info_of(&self, node: NodeId, z: &Zpl, f: &Found<'_>, want: Want) -> Result<NodeInfo> {
         let r = self.reader();
-        let (zn, x, allocated) = self.attributes(z, &f)?;
+        let (zn, x, allocated) = self.attributes(z, f)?;
         let kind = kit::kind_of_mode(zn.mode as u32);
         let mut st = Stat::new(node, kind, zn.size);
         st.nlink = Some(u32::try_from(zn.links).unwrap_or(u32::MAX));
@@ -768,61 +531,410 @@ impl Namespace for ZfsFs {
         Ok(info)
     }
 
-    /// In object order within each dataset, the dnode blocks holding a batch's nodes read
-    /// together first (up to 8 MiB at a time, the datasets' blocks with one another), so each
-    /// [`node_info`](Self::node_info) finds its dnode cached.
-    fn node_infos(
-        self: Arc<Self>,
-        nodes: &[NodeId],
-        want: Want,
-        f: &mut dyn FnMut(usize, Result<NodeInfo>) -> ControlFlow<()>,
-    ) -> Result<()> {
-        let mut order: Vec<usize> = (0..nodes.len()).collect();
-        order.sort_by_key(|&i| nodes[i]);
-        let m = self.mounts().ok();
-        let r = self.reader();
-        let mut at = 0;
-        while at < order.len() {
-            // The nodes `at..end` whose dnode blocks fit, those blocks read together.
-            let (mut bps, mut bytes, mut end) = (Vec::new(), 0, at);
-            while end < order.len() {
-                let root = nodes[order[end]].root;
-                let same = order[end..].iter().take_while(|&&i| nodes[i].root == root).count();
-                let covered = match m.as_ref().and_then(|m| m.set(nodes[order[end]]).ok()) {
-                    Some(z) => {
-                        let objs: Vec<u64> = order[end..end + same].iter().map(|&i| nodes[i].id).collect();
-                        z.objset.dnode_blocks(r, &objs, &mut bps, &mut bytes, DNODE_BATCH_BYTES)
+    /// [`Namespace::open`] of `node`, found as `f` in dataset `z`.
+    fn open_found(
+        self: &Arc<Self>,
+        node: NodeId,
+        z: &Zpl,
+        f: &Found<'_>,
+        stream: StreamId,
+    ) -> Result<Box<dyn FileReader>> {
+        let d = match f {
+            Found::Disk(d) => d.clone(),
+            Found::Log(s, base) => {
+                let (state, base) = ((*s).clone(), base.clone());
+                if state.znode.mode & S_IFMT != S_IFREG {
+                    return Err(Error::invalid_argument(format!("zfs node {node} is not a regular file")));
+                }
+                if stream != StreamId::MAIN {
+                    return Err(Error::not_found(format!("zfs node {node} has no stream {}", stream.get())));
+                }
+                let chunk = match &base {
+                    Some(d) if d.datablksz == 0 => {
+                        return Err(Error::corrupt(format!("zfs node {node}: a block size of 0")));
                     }
-                    None => same,
+                    Some(d) => d.datablksz,
+                    None => LOG_CHUNK,
                 };
-                end += covered;
-                if covered < same {
-                    break;
+                let chunks = Arc::new(LogChunks { fs: self.clone(), node, base, state, chunk });
+                return Ok(Box::new(LogFile { chunks }));
+            }
+        };
+        let zn = z.attrs(self.reader(), &d)?;
+        if d.ty != ot::PLAIN_FILE_CONTENTS || kit::kind_of_mode(zn.mode as u32) != NodeKind::File {
+            return Err(Error::invalid_argument(format!("zfs node {node} is not a regular file")));
+        }
+        if stream != StreamId::MAIN {
+            return Err(Error::not_found(format!("zfs node {node} has no stream {}", stream.get())));
+        }
+        if d.datablksz == 0 {
+            return Err(Error::corrupt(format!("zfs node {node}: a block size of 0")));
+        }
+        Ok(Box::new(ZplFile {
+            blocks: Arc::new(ZplBlocks { fs: self.clone(), node, dnode: d }),
+            size: zn.size,
+            walked: fs_inspect_core::settled::Settled::new(),
+        }))
+    }
+
+    /// How block `bp` of a file is reported in its segments.
+    fn block_kind(&self, bp: &BlkPtr) -> SegmentKind {
+        if bp.embedded {
+            return SegmentKind::Inline;
+        }
+        let mut ranges = Vec::new();
+        self.bp_ranges(bp, &mut ranges);
+        let unit = 1u64 << self.pool().ashift;
+        let d = &bp.dvas[0];
+        let plain = bp.comp == comp::OFF
+            && bp.psize == bp.lsize
+            && d.asize == bp.lsize
+            && !d.gang
+            && bp.lsize.is_multiple_of(unit)
+            && bp.copies().count() == 1
+            && d.vdev == self.pool().top_id
+            && self.pool().raidz.is_none();
+        match ranges.first() {
+            Some(r) if plain && ranges.len() == 1 => SegmentKind::Data { physical: r.offset },
+            _ => SegmentKind::Encoded { physical: ranges },
+        }
+    }
+}
+
+/// A file's data, a unit per block ([`ZplBlocks`] reads them). Opened without walking the
+/// file's block tree: a read finds its blocks' pointers through the indirect blocks above them
+/// only; the layout of the whole file walks the tree, once (a large file opened to read a
+/// little reads only that).
+struct ZplFile {
+    blocks: Arc<ZplBlocks>,
+    size: u64,
+    /// The file's blocks, by offset: the walk of its tree.
+    walked: fs_inspect_core::settled::Settled<Vec<(u64, BlkPtr)>>,
+}
+
+/// The blocks of a file, key `k` block `k`: each read, verified and decoded, those of one read
+/// together ([`BlockReader::read_batch`](crate::format::reader::BlockReader::read_batch)).
+struct ZplBlocks {
+    fs: Arc<ZfsFs>,
+    node: NodeId,
+    dnode: Dnode,
+}
+
+impl ZplBlocks {
+    /// The pointer of block `index`, refused when its data is encrypted.
+    fn pointer(&self, index: u64, ctx: &ReadContext) -> Result<BlkPtr> {
+        let bp = block_pointer(self.fs.reader(), &self.dnode, index, ctx)?;
+        if encrypted_data(&bp) {
+            return Err(self.encrypted());
+        }
+        Ok(bp)
+    }
+
+    fn encrypted(&self) -> Error {
+        Error::unsupported(format!("zfs node {} is encrypted", self.node))
+    }
+}
+
+impl Fetch for ZplBlocks {
+    fn fetch(
+        &self,
+        keys: &[u64],
+        ctx: &ReadContext,
+        f: &mut dyn FnMut(usize, Result<Arc<Vec<u8>>>) -> Result<()>,
+    ) -> Result<()> {
+        let (mut bps, mut at) = (Vec::with_capacity(keys.len()), Vec::with_capacity(keys.len()));
+        for (i, &k) in keys.iter().enumerate() {
+            match self.pointer(k, ctx) {
+                Ok(bp) => {
+                    bps.push(bp);
+                    at.push(i);
                 }
+                Err(e) => f(i, Err(e))?,
             }
-            if bps.len() > 1 {
-                let _ = r.read_batch(&bps, &mut |_, _| Ok(()));
-            }
-            for &i in &order[at..end] {
-                let node = nodes[i];
-                let info = self.node_info(node, want).map(|mut info| {
-                    if want.contains(Want::OPEN) {
-                        info.readers =
-                            info.streams_to_open().into_iter().map(|s| (s, self.clone().open(node, s))).collect();
-                    }
-                    info
-                });
-                if f(i, info).is_break() {
-                    return Ok(());
+        }
+        self.fs.reader().read_batch(&bps, &mut |k, b| f(at[k], b), ctx)
+    }
+}
+
+/// The [`Codec`] of a block read whole: its first bytes, as many as its unit holds.
+struct Whole;
+
+impl Codec for Whole {
+    fn decode(&self, _: u64, stored: &[u8], out: &mut [u8]) -> Result<()> {
+        let b = stored.get(..out.len()).ok_or_else(|| Error::corrupt("object block shorter than its block size"))?;
+        out.copy_from_slice(b);
+        Ok(())
+    }
+}
+
+impl fs_inspect_core::sealed::Reader for ZplFile {}
+
+impl FileReader for ZplFile {
+    fn len(&self) -> u64 {
+        self.size
+    }
+
+    fn layout(&self, range: Range<u64>, ctx: &ReadContext) -> Result<Layout> {
+        let b = &self.blocks;
+        let bs = b.dnode.datablksz;
+        let whole = range.start == 0 && range.end >= self.size;
+        let blocks: Vec<(u64, BlkPtr)> = if whole {
+            let walked = self.walked.get_or_try_init(|| {
+                let blocks = b.fs.file_blocks(&b.dnode, ctx)?;
+                if blocks.iter().any(|(_, bp)| encrypted_data(bp)) {
+                    return Err(b.encrypted());
                 }
+                Ok(blocks)
+            })?;
+            walked.clone()
+        } else {
+            let (first, last) = (range.start / bs, (range.end - 1) / bs);
+            (first..=last).map(|i| Ok((i * bs, b.pointer(i, ctx)?))).collect::<Result<_>>()?
+        };
+        let by: Arc<dyn Fetch> = b.clone();
+        let mut pieces = Vec::with_capacity(blocks.len() + 1);
+        let mut at = range.start - range.start % bs;
+        for (off, bp) in blocks {
+            if bp.is_hole() || off >= self.size || off + bs <= at {
+                continue;
             }
-            at = end;
+            if off > at {
+                pieces.push(Piece { logical: at, length: off - at, store: Store::Hole });
+            }
+            let shown = b.fs.block_kind(&bp);
+            let stored = Stored::Fetched { by: by.clone(), key: off / bs, shown };
+            let unit = Arc::new(Unit { key: off / bs, len: bs as usize, stored, codec: Arc::new(Whole) });
+            let length = bs.min(self.size - off);
+            pieces.push(Piece { logical: off, length, store: Store::Unit { unit, at: 0 } });
+            at = off + length;
+        }
+        let end = range.end.max(at);
+        if end > at {
+            pieces.push(Piece { logical: at, length: end - at, store: Store::Hole });
+        }
+        Ok(Layout { source: None, pieces })
+    }
+}
+
+/// The chunk size of a file the intent log made (any size reads the same).
+const LOG_CHUNK: u64 = 128 << 10;
+
+/// A file's data as its intent log leaves it, a unit per chunk ([`LogChunks`] builds them).
+/// No mapping: it is reported [`SegmentKind::Inline`] (held in the log).
+struct LogFile {
+    chunks: Arc<LogChunks>,
+}
+
+/// The chunks of a file as its intent log leaves it: its blocks on disk (`base`; none for a
+/// file the log made, zeros past the size it had on disk), then the log's changes in order
+/// (copied data from the replay's arena, blocks written in place, ranges freed). No checksum
+/// covers a chunk as a whole: each piece is verified as it is read.
+struct LogChunks {
+    fs: Arc<ZfsFs>,
+    node: NodeId,
+    base: Option<Dnode>,
+    state: State,
+    chunk: u64,
+}
+
+impl fs_inspect_core::sealed::Reader for LogFile {}
+
+impl FileReader for LogFile {
+    fn len(&self) -> u64 {
+        self.chunks.state.znode.size
+    }
+
+    fn layout(&self, range: Range<u64>, _: &ReadContext) -> Result<Layout> {
+        let (size, chunk) = (self.len(), self.chunks.chunk);
+        let by: Arc<dyn Fetch> = self.chunks.clone();
+        let mut pieces = Vec::new();
+        let mut at = range.start - range.start % chunk;
+        while at < range.end && at < size {
+            let length = chunk.min(size - at);
+            let key = at / chunk;
+            let stored = Stored::Fetched { by: by.clone(), key, shown: SegmentKind::Inline };
+            let unit = Arc::new(Unit { key, len: length as usize, stored, codec: Arc::new(Plain) });
+            pieces.push(Piece { logical: at, length, store: Store::Unit { unit, at: 0 } });
+            at += length;
+        }
+        Ok(Layout { source: None, pieces })
+    }
+}
+
+impl Fetch for LogChunks {
+    fn fetch(
+        &self,
+        keys: &[u64],
+        ctx: &ReadContext,
+        f: &mut dyn FnMut(usize, Result<Arc<Vec<u8>>>) -> Result<()>,
+    ) -> Result<()> {
+        let size = self.state.znode.size;
+        for (i, &k) in keys.iter().enumerate() {
+            let start = k.saturating_mul(self.chunk);
+            let mut out = vec![0u8; self.chunk.min(size.saturating_sub(start)) as usize];
+            let got = self.build(k, &mut out, ctx).map(|()| Arc::new(out));
+            f(i, got)?;
         }
         Ok(())
     }
+}
+
+impl LogChunks {
+    /// Chunk `index` into `out`, which is as long as the chunk.
+    fn build(&self, index: u64, out: &mut [u8], ctx: &ReadContext) -> Result<()> {
+        let r = self.fs.reader();
+        let start = index.checked_mul(self.chunk).ok_or_else(|| Error::corrupt("a block index past the file"))?;
+        let end = start.saturating_add(out.len() as u64);
+        out.fill(0);
+        if let Some(d) = &self.base
+            && start < self.state.base_size
+        {
+            let bp = block_pointer(r, d, index, ctx)?;
+            if encrypted_data(&bp) {
+                return Err(Error::unsupported(format!("zfs node {} is encrypted", self.node)));
+            }
+            if !bp.is_hole() {
+                let b = r.read(&bp, ctx)?;
+                let n = b.len().min(out.len());
+                out[..n].copy_from_slice(&b[..n]);
+            }
+            let keep = (self.state.base_size - start).min(out.len() as u64) as usize;
+            out[keep..].fill(0);
+        }
+        // `[lo, hi)` of the file in `out`.
+        let span = |lo: u64, hi: u64| (lo.max(start), hi.min(end));
+        for op in &self.state.data {
+            match *op {
+                DataOp::Stored { offset, len, at } => {
+                    let (lo, hi) = span(offset, offset.saturating_add(len));
+                    if lo < hi {
+                        let overlay = self.fs.overlay.as_ref().ok_or_else(|| Error::corrupt("no replay"))?;
+                        let b = overlay.stored(at + (lo - offset), (hi - lo) as usize)?;
+                        out[(lo - start) as usize..(hi - start) as usize].copy_from_slice(&b);
+                    }
+                }
+                DataOp::Block { offset, len, ref bp } => {
+                    let (lo, hi) = span(offset, offset.saturating_add(len));
+                    if lo < hi {
+                        let piece = &mut out[(lo - start) as usize..(hi - start) as usize];
+                        piece.fill(0);
+                        if !bp.is_hole() {
+                            if encrypted_data(bp) {
+                                return Err(Error::unsupported(format!("zfs node {} is encrypted", self.node)));
+                            }
+                            let b = r.read(bp, ctx)?;
+                            let from = (lo - offset) as usize;
+                            if let Some(src) = b.get(from..) {
+                                let n = src.len().min(piece.len());
+                                piece[..n].copy_from_slice(&src[..n]);
+                            }
+                        }
+                    }
+                }
+                DataOp::Zero { start: s, end: e } => {
+                    let (lo, hi) = span(s, e);
+                    if lo < hi {
+                        out[(lo - start) as usize..(hi - start) as usize].fill(0);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fs_inspect_core::sealed::Ns for ZfsFs {}
+
+/// The read-ahead of [`Namespace::node_infos`]: the dnode blocks holding a dataset's nodes, by
+/// block id.
+struct Ahead<'n>(&'n Arc<ZfsFs>);
+
+impl fs_inspect_core::sealed::Ahead for Ahead<'_> {}
+
+impl InfosAhead for Ahead<'_> {
+    type Ns = ZfsFs;
+    /// The datasets and the index of the root's.
+    type Root<'a>
+        = (Arc<Mounts>, usize)
+    where
+        Self: 'a;
+    /// A dnode block's id and pointer.
+    type Block = (u64, BlkPtr);
+    type Batch<'a>
+        = HashMap<u64, Arc<Vec<u8>>>
+    where
+        Self: 'a;
+
+    fn ns(&self) -> &Arc<ZfsFs> {
+        self.0
+    }
+
+    fn root(&self, root: RootId) -> Result<(Arc<Mounts>, usize)> {
+        let m = self.0.mounts()?;
+        let i = m.index(NodeId { root, id: 0 })?;
+        Ok((m, i))
+    }
+
+    /// One dnode block per object, those of neighbouring objects the same.
+    fn blocks(&self, (m, i): &(Arc<Mounts>, usize), objs: &[u64], _: Want) -> Result<Vec<Vec<((u64, BlkPtr), u64)>>> {
+        let found = m.sets[*i].objset.dnode_blocks(self.0.reader(), objs)?;
+        Ok(found.into_iter().map(|b| b.map(|(id, bp)| vec![((id, bp), bp.lsize)]).unwrap_or_default()).collect())
+    }
+
+    /// The blocks read together; those the block reader caches taken from it.
+    fn read(&self, _: &(Arc<Mounts>, usize), blocks: &[(u64, BlkPtr)]) -> Result<HashMap<u64, Arc<Vec<u8>>>> {
+        let bps: Vec<BlkPtr> = blocks.iter().map(|&(_, bp)| bp).collect();
+        let mut got = HashMap::with_capacity(blocks.len());
+        self.0.reader().read_batch(
+            &bps,
+            &mut |k, b| match b {
+                Ok(b) => {
+                    got.insert(blocks[k].0, b);
+                    Ok(())
+                }
+                Err(e) if e.is_cancelled() => Err(e),
+                // Its node's own read meets the error.
+                Err(_) => Ok(()),
+            },
+            NO_CONTEXT,
+        )?;
+        Ok(got)
+    }
+
+    fn info(
+        &self,
+        (m, i): &(Arc<Mounts>, usize),
+        batch: &HashMap<u64, Arc<Vec<u8>>>,
+        node: NodeId,
+        want: Want,
+    ) -> Result<NodeInfo> {
+        let (fs, z) = (self.0, &m.sets[*i]);
+        let block = z.objset.dnode_block_id(node.id).and_then(|id| batch.get(&id));
+        let f = fs.found(z, node, block.map(|b| b.as_slice()))?;
+        let mut info = fs.info_of(node, z, &f, want)?;
+        info.open_readers(want, |s| fs.open_found(node, z, &f, s));
+        Ok(info)
+    }
+}
+
+impl Namespace for ZfsFs {
+    fn roots(&self) -> Result<Vec<RootInfo>> {
+        Ok(self.mounts()?.roots.clone())
+    }
+
+    fn node_info(&self, node: NodeId, want: Want) -> Result<NodeInfo> {
+        let (m, i, f) = self.object(node)?;
+        self.info_of(node, &m.sets[i], &f, want)
+    }
+
+    /// In object order within each dataset, the dnode blocks holding a batch's nodes read
+    /// together ([`InfosAhead`]), each node's dnode taken from them.
+    fn node_infos(self: Arc<Self>, nodes: &[NodeId], want: Want, sink: &mut InfoSink<'_>) -> Result<()> {
+        node_infos_ahead(&Ahead(&self), nodes, want, sink)
+    }
 
     /// Over a replay, the entries on disk the intent log does not change, then those it adds.
-    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()> {
         let (m, i, found) = self.object(dir)?;
         if !found.is_dir() {
             return Err(Error::invalid_argument(format!("zfs node {dir} is not a directory")));
@@ -841,7 +953,7 @@ impl Namespace for ZfsFs {
                 }
                 None => entry(Name::Bytes(name), root, value),
             };
-            f(out).is_break()
+            f(out, None).is_break()
         };
         if let Some(d) = found.disk() {
             zap::for_each(self.reader(), d, self.limits().max_dir_entries, &mut |e| {
@@ -866,14 +978,14 @@ impl Namespace for ZfsFs {
             return Ok(());
         }
         for (k, (n, c)) in mounted.iter().enumerate() {
-            if !used[k] && f(m.mount_entry(n, *c)).is_break() {
+            if !used[k] && f(m.mount_entry(n, *c), None).is_break() {
                 break;
             }
         }
         Ok(())
     }
 
-    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<fs_inspect_core::Found>> {
         let (m, i, found) = self.object(dir)?;
         if !found.is_dir() {
             return Ok(None);
@@ -881,16 +993,16 @@ impl Namespace for ZfsFs {
         let z = &m.sets[i];
         // A dataset mounted there wins over a real entry.
         if let Some(e) = m.mounted(dir, name, z.name_match()) {
-            return Ok(Some(e));
+            return Ok(Some((e, None)));
         }
         let Some(want) = kit::name_bytes(name) else { return Ok(None) };
         // The intent log's word, then the directory on disk.
         if let Some(v) = self.log_set(z).and_then(|l| l.entry(dir.id, &want, z.name_match())) {
-            return Ok(v.map(|v| entry(name.clone(), root_id(z), v)));
+            return Ok(v.map(|v| (entry(name.clone(), root_id(z), v), None)));
         }
         let Some(d) = found.disk() else { return Ok(None) };
         let v = z.child(self.reader(), d, &want, self.limits().max_dir_entries)?;
-        Ok(v.map(|v| entry(name.clone(), root_id(z), v)))
+        Ok(v.map(|v| (entry(name.clone(), root_id(z), v), None)))
     }
 
     fn read_xattr(&self, node: NodeId, name: &Name) -> Result<Option<Vec<u8>>> {
@@ -904,38 +1016,7 @@ impl Namespace for ZfsFs {
 
     fn open(self: Arc<Self>, node: NodeId, stream: StreamId) -> Result<Box<dyn FileReader>> {
         let (m, i, f) = self.object(node)?;
-        let d = match f {
-            Found::Disk(d) => d,
-            Found::Log(s, base) => {
-                let state = s.clone();
-                if state.znode.mode & S_IFMT != S_IFREG {
-                    return Err(Error::invalid_argument(format!("zfs node {node} is not a regular file")));
-                }
-                if stream != StreamId::MAIN {
-                    return Err(Error::not_found(format!("zfs node {node} has no stream {}", stream.get())));
-                }
-                let chunk = match &base {
-                    Some(d) if d.datablksz == 0 => {
-                        return Err(Error::corrupt(format!("zfs node {node}: a block size of 0")));
-                    }
-                    Some(d) => d.datablksz,
-                    None => LOG_CHUNK,
-                };
-                return Ok(Box::new(ChunkedReader::new(LogChunks { fs: self, node, base, state, chunk })));
-            }
-        };
-        let z = m.sets[i].attrs(self.reader(), &d)?;
-        if d.ty != ot::PLAIN_FILE_CONTENTS || kit::kind_of_mode(z.mode as u32) != NodeKind::File {
-            return Err(Error::invalid_argument(format!("zfs node {node} is not a regular file")));
-        }
-        if stream != StreamId::MAIN {
-            return Err(Error::not_found(format!("zfs node {node} has no stream {}", stream.get())));
-        }
-        if d.datablksz == 0 {
-            return Err(Error::corrupt(format!("zfs node {node}: a block size of 0")));
-        }
-        let segments = std::sync::OnceLock::new();
-        Ok(Box::new(ChunkedReader::new(ZplChunks { fs: self, node, dnode: d, size: z.size, segments })))
+        self.open_found(node, &m.sets[i], &f, stream)
     }
 
     fn case_insensitive(&self, root: u64) -> bool {
@@ -975,7 +1056,7 @@ mod tests {
         let m = fs.mounts().unwrap();
         fs.reader().forget();
         for z in &m.sets {
-            crate::format::objset::block_pointer(fs.reader(), &z.objset.meta, 0).unwrap();
+            crate::format::objset::block_pointer(fs.reader(), &z.objset.meta, 0, NO_CONTEXT).unwrap();
         }
         (Arc::new(fs), counting)
     }
@@ -997,15 +1078,19 @@ mod tests {
         let mut got: Vec<Option<String>> = vec![None; nodes.len()];
         let mut readers = 0;
         fs.clone()
-            .node_infos(nodes, Want::ALL | Want::OPEN, &mut |i, info| {
-                let info = info.map(|mut info| {
-                    readers += info.readers.iter().filter(|(_, r)| r.is_ok()).count();
-                    info.readers.clear();
-                    info
-                });
-                assert!(got[i].replace(format!("{info:?}")).is_none(), "node {i} given twice");
-                ControlFlow::Continue(())
-            })
+            .node_infos(
+                nodes,
+                Want::ALL | Want::OPEN,
+                &mut InfoSink::new(&mut |i, info| {
+                    let info = info.map(|mut info| {
+                        readers += info.readers.iter().filter(|(_, r)| r.is_ok()).count();
+                        info.readers.clear();
+                        info
+                    });
+                    assert!(got[i].replace(format!("{info:?}")).is_none(), "node {i} given twice");
+                    ControlFlow::Continue(())
+                }),
+            )
             .unwrap();
         let together = counting.stats().reads - before;
         let got: Vec<String> = got.into_iter().map(|g| g.expect("every node given")).collect();
@@ -1042,21 +1127,26 @@ mod tests {
             }
             let before = counting.stats();
             let mut whole = vec![0u8; r.len() as usize];
-            r.read_exact_at(0, &mut whole).unwrap();
+            r.read_exact_at(0, &mut whole, NO_CONTEXT).unwrap();
             let whole_reads = counting.stats().since(&before).reads;
+            // Small reads of one open stream share its memo: each block is read once.
             let before = counting.stats();
+            let memo = fs_inspect_core::read::UnitMemo::new();
             let mut pieces = Vec::new();
             let mut buf = vec![0u8; 3000];
             let mut at = 0;
             while at < r.len() {
-                let n = r.read_at(at, &mut buf).unwrap();
+                let n = buf.len().min((r.len() - at) as usize);
+                let mut reads = [(at, &mut buf[..n])];
+                let job = fs_inspect_core::read::Job::of(&*r, &mut reads).memo(&memo);
+                fs_inspect_core::read::read_files(&mut [job], 1, NO_CONTEXT).unwrap();
                 pieces.extend_from_slice(&buf[..n]);
                 at += n as u64;
             }
             let small_reads = counting.stats().since(&before).reads;
             assert_eq!(pieces, whole, "node {node}");
             let mut odd = vec![0u8; whole.len() - 777];
-            r.read_exact_at(777, &mut odd).unwrap();
+            r.read_exact_at(777, &mut odd, NO_CONTEXT).unwrap();
             assert_eq!(odd, whole[777..], "node {node}");
             eprintln!("node {node}: {blocks} blocks, {whole_reads} reads whole, {small_reads} in 3000-byte reads");
             assert!(small_reads <= blocks, "node {node}: {small_reads} reads of {blocks} blocks");
@@ -1098,7 +1188,7 @@ mod tests {
             let r = fs.clone().open(node, StreamId::MAIN).unwrap();
             assert_eq!(counting.stats().since(&before).reads, attrs, "node {node}: opened");
             let before = counting.stats();
-            let segs = r.segments().unwrap();
+            let segs = r.segments(NO_CONTEXT).unwrap();
             assert!(counting.stats().since(&before).reads > 0, "node {node}: segments walk the tree");
             assert_eq!(segs.iter().map(|s| s.length).sum::<u64>(), r.len());
             tested += 1;
@@ -1106,10 +1196,10 @@ mod tests {
         assert!(tested > 0, "no file with indirect blocks");
     }
 
-    /// A file's bytes read straight from where its data segments map it check as a read
-    /// verifies them; a byte changed does not.
+    /// A file's bytes read straight from where its data segments map it are what reading it
+    /// gives.
     #[test]
-    fn raw_data_checks_as_a_read_does() {
+    fn data_segments_map_what_a_read_gives() {
         let (fs, src) = open_fixture("variety");
         let mut checked = 0;
         let mut dirs: Vec<NodeId> = fs.roots().unwrap().iter().map(|r| r.node).collect();
@@ -1120,7 +1210,7 @@ mod tests {
                     continue;
                 }
                 let Ok(r) = fs.clone().open(e.node, StreamId::MAIN) else { continue };
-                let segs = r.segments().unwrap();
+                let segs = r.segments(NO_CONTEXT).unwrap();
                 if r.is_empty() || !segs.iter().all(|s| matches!(s.kind, SegmentKind::Data { .. } | SegmentKind::Hole))
                 {
                     continue;
@@ -1129,17 +1219,18 @@ mod tests {
                 for s in &segs {
                     if let SegmentKind::Data { physical } = s.kind {
                         let end = s.end().min(r.len()) as usize;
-                        fs_inspect_io::BlockSource::read_exact_at(&*src, physical, &mut raw[s.logical as usize..end])
-                            .unwrap();
+                        fs_inspect_io::BlockSource::read_exact_at(
+                            &*src,
+                            physical,
+                            &mut raw[s.logical as usize..end],
+                            NO_CONTEXT,
+                        )
+                        .unwrap();
                     }
                 }
                 let mut read = vec![0u8; raw.len()];
-                r.read_exact_at(0, &mut read).unwrap();
+                r.read_exact_at(0, &mut read, NO_CONTEXT).unwrap();
                 assert_eq!(raw, read, "node {}", e.node);
-                r.check(&raw).unwrap();
-                let i = raw.iter().position(|&b| b != 0).unwrap_or(0);
-                raw[i] ^= 1;
-                assert!(r.check(&raw).is_err(), "node {}: a changed byte checks", e.node);
                 checked += 1;
             }
         }
@@ -1169,6 +1260,43 @@ mod tests {
         all.push(NodeId::new(999_999, 5));
         let (alone, together) = alone_and_together("variety", &all);
         assert!(together < alone, "{alone} reads alone, {together} together");
+    }
+
+    /// A cancelled first read of the mounts is not kept: the next call reads them.
+    #[test]
+    fn a_cancelled_first_read_of_the_mounts_is_read_again() {
+        use fs_inspect_io::cancel::{CancelSource, CancelToken, with_bound};
+        let src = fs_inspect_testkit::SparseSource::open(fs_inspect_testkit::fixture("zfs/linux").join("variety.fsbs"));
+        let fs =
+            ZfsFs::open(Arc::new(CancelSource::new(src, CancelToken::new())) as DynSource, &DriverContext::default())
+                .unwrap();
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert!(with_bound(Some(&cancelled), || fs.mounts()).unwrap_err().is_cancelled());
+        assert!(!fs.mounts().unwrap().sets.is_empty());
+    }
+
+    /// A cancel while the dnode blocks are read ahead ends the call.
+    #[test]
+    fn a_cancel_ends_node_infos() {
+        use fs_inspect_io::cancel::{CancelSource, CancelToken};
+        let src = fs_inspect_testkit::SparseSource::open(fs_inspect_testkit::fixture("zfs/linux").join("variety.fsbs"));
+        let token = CancelToken::new();
+        let fs = ZfsFs::open(Arc::new(CancelSource::new(src, token.clone())) as DynSource, &DriverContext::default())
+            .unwrap();
+        let m = fs.mounts().unwrap();
+        let nodes = slots(&m.sets[0]);
+        fs.reader().forget();
+        token.cancel();
+        let got = Arc::new(fs).node_infos(
+            &nodes,
+            Want::ALL,
+            &mut InfoSink::new(&mut |_, info| {
+                assert!(!info.is_err_and(|e| e.is_cancelled()), "a cancel handed as a node's error");
+                ControlFlow::Continue(())
+            }),
+        );
+        assert!(got.unwrap_err().is_cancelled());
     }
 
     /// Attribute names keep their namespace; one without (the Solaris and legacy Linux form)
@@ -1203,7 +1331,7 @@ mod tests {
         assert_eq!(kind(fs.clone().open(file, StreamId::new(1)).err().unwrap()), ErrorKind::NotFound);
         assert!(fs.clone().open(file, StreamId::MAIN).is_ok());
         assert_eq!(
-            kind(fs.read_dir(file, &mut |_| ControlFlow::Continue(())).unwrap_err()),
+            kind(fs.read_dir(file, &mut |_, _| ControlFlow::Continue(())).unwrap_err()),
             ErrorKind::InvalidArgument
         );
         assert_eq!(fs.lookup(file, &Name::Bytes(b"x".to_vec())).unwrap(), None);
@@ -1213,7 +1341,7 @@ mod tests {
         assert_eq!(fs.read_xattr(file, &Name::Bytes(b"user.absent".to_vec())).unwrap(), None);
         // The listing stops where the caller breaks.
         let mut n = 0;
-        fs.read_dir(root.node, &mut |_| {
+        fs.read_dir(root.node, &mut |_, _| {
             n += 1;
             ControlFlow::Break(())
         })

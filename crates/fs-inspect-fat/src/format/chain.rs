@@ -6,6 +6,7 @@ use fs_inspect_core::bytes::{u16_at, u32_at};
 use fs_inspect_core::{ByteRange, Error, Result};
 use fs_inspect_core::{DiagCode, Diagnostics};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, ItemWindow, plan, read_runs};
 use std::collections::BTreeMap;
 
@@ -146,7 +147,7 @@ impl FatTable {
             return Err(Error::corrupt("FAT read beyond the FAT"));
         }
         let abs = self.offset.checked_add(pos).ok_or_else(|| Error::corrupt("FAT offset overflows"))?;
-        self.src.read_exact_at(abs, buf)?;
+        self.src.read_exact_at(abs, buf, NO_CONTEXT)?;
         Ok(())
     }
 
@@ -351,7 +352,7 @@ impl ClusterStream {
             }
             let nu = n as usize;
             let dst = buf.get_mut(done..done + nu).ok_or_else(|| Error::corrupt("buffer"))?;
-            self.fat.src.read_exact_at(at, dst)?;
+            self.fat.src.read_exact_at(at, dst, NO_CONTEXT)?;
             done += nu;
         }
         Ok(done)
@@ -568,7 +569,7 @@ impl DirReader {
         }
         let (buf, pieces) = (&mut self.buf, &self.pieces);
         let mut alone = Vec::new();
-        read_runs::<_, Error>(&*self.src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |k, b| {
+        read_runs::<_, Error>(&*self.src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |k, b| {
             match b {
                 Some(b) => buf[pieces[k].0..pieces[k].0 + b.len()].copy_from_slice(b),
                 None => alone.push(k),
@@ -578,7 +579,7 @@ impl DirReader {
         alone.sort_unstable();
         for k in alone {
             let (s, n) = (self.pieces[k].0, want[k].1 as usize);
-            if let Err(e) = self.src.read_exact_at(want[k].0, &mut self.buf[s..s + n]) {
+            if let Err(e) = self.src.read_exact_at(want[k].0, &mut self.buf[s..s + n], NO_CONTEXT) {
                 let e = Error::from(e);
                 if s == 0 || e.is_cancelled() {
                     return Err(e);

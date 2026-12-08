@@ -1,15 +1,15 @@
 //! Small files' content read together ([`Prefetch`]): a walk hands the exporter a batch of
-//! entries, their streams opened; the streams small and mapped one to one onto the volume are
-//! read a window at a time, their pieces sorted by volume offset and merged ([`plan`],
-//! [`read_runs`]), instead of one file after the other.
+//! entries, their streams opened; the small streams stored on the volume are read a window at
+//! a time, all of a window's reads planned together ([`read_files`]): their volume bytes
+//! handed to the volume as one batch, close ones merged, encoded ones decoded once, instead of
+//! one file after the other.
 
-use fs_inspect_core::ns::{DirEntry, NodeId, NodeInfo, NodeKind, StreamId};
-use fs_inspect_core::read::{FileReader, SegmentKind};
+use fs_inspect_core::Result;
+use fs_inspect_core::ns::{NodeId, NodeInfo, NodeKind, StreamId};
+use fs_inspect_core::read::{FileReader, Job, Layout, Store, read_files};
 #[cfg(test)]
-use fs_inspect_core::{DirEntryExt, NodeInfoExt, StatExt};
-use fs_inspect_core::{Error, Result};
-use fs_inspect_io::DynSource;
-use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
+use fs_inspect_core::{NodeInfoExt, StatExt};
+use fs_inspect_io::{DynSource, ReadContext};
 use std::collections::{HashMap, VecDeque};
 
 /// A stream's key: its file and which stream.
@@ -18,19 +18,23 @@ type Key = (NodeId, StreamId);
 /// Streams of a batch read together, a window at a time.
 #[derive(Default)]
 pub(crate) struct Prefetch {
-    /// The volume the segments point into (`None`: nothing is read ahead).
+    /// The volume the streams are stored on (`None`: nothing is read ahead).
     src: Option<DynSource>,
+    /// Units decoded at once.
+    depth: usize,
     /// The batch's streams that read together, in list order, not fetched yet.
     queue: VecDeque<Planned>,
     /// Streams fetched, not taken yet: each one's bytes.
     got: HashMap<Key, Vec<u8>>,
+    /// The context each read of the streams' bytes carries.
+    ctx: ReadContext,
 }
 
-/// A stream to fetch: its length and its data pieces (stream offset, length, volume offset).
+/// A stream to fetch: its length and how it is stored.
 struct Planned {
     key: Key,
     len: u64,
-    pieces: Vec<(u64, u64, u64)>,
+    layout: Layout,
 }
 
 impl Prefetch {
@@ -39,19 +43,24 @@ impl Prefetch {
     /// Most bytes of streams read in one window.
     pub(super) const WINDOW: u64 = 8 << 20;
 
-    pub(crate) fn new(src: Option<DynSource>) -> Prefetch {
-        Prefetch { src, ..Prefetch::default() }
+    /// Reads of `src`, each carrying `ctx`, `depth` units decoded at once.
+    pub(crate) fn new(src: Option<DynSource>, depth: usize, ctx: &ReadContext) -> Prefetch {
+        Prefetch { src, depth, ctx: ctx.clone(), ..Prefetch::default() }
     }
 
-    /// Plan the streams of `batch` to read together (those of the entries `keep` passes), in
-    /// its order; what the batch before left is dropped.
-    pub(crate) fn batch(&mut self, batch: &[(DirEntry, Option<Result<NodeInfo>>)], keep: impl Fn(&NodeInfo) -> bool) {
+    /// Plan the streams of a batch's `infos` to read together (those of the nodes `keep`
+    /// passes), in their order; what the batch before left is dropped.
+    pub(crate) fn batch<'a>(
+        &mut self,
+        infos: impl IntoIterator<Item = &'a Option<Result<NodeInfo>>>,
+        keep: impl Fn(&NodeInfo) -> bool,
+    ) {
         self.queue.clear();
         self.got.clear();
         if self.src.is_none() {
             return;
         }
-        for info in batch.iter().filter_map(|(_, i)| i.as_ref()?.as_ref().ok()) {
+        for info in infos.into_iter().filter_map(|i| i.as_ref()?.as_ref().ok()) {
             if info.stat.kind != NodeKind::File || !keep(info) {
                 continue;
             }
@@ -62,8 +71,8 @@ impl Prefetch {
                     // Another name of a file listed already.
                     continue;
                 }
-                if let Some(pieces) = pieces(&**reader) {
-                    self.queue.push_back(Planned { key, len: reader.len(), pieces });
+                if let Some(layout) = planned(&**reader, &self.ctx) {
+                    self.queue.push_back(Planned { key, len: reader.len(), layout });
                 }
             }
         }
@@ -71,15 +80,13 @@ impl Prefetch {
 
     /// The bytes of stream `key` when it reads with others: fetched with those after it in
     /// the batch, up to [`WINDOW`](Self::WINDOW) bytes (the window before dropped). `None`:
-    /// not planned, or a piece of it did not read (read it as any other). Only a cancel is
-    /// an error.
+    /// not planned, or the window did not read (read it as any other). Only a cancel is an
+    /// error.
     pub(crate) fn take(&mut self, key: Key) -> Result<Option<Vec<u8>>> {
         if let Some(b) = self.got.remove(&key) {
             return Ok(Some(b));
         }
-        let (Some(src), Some(at)) = (&self.src, self.queue.iter().position(|p| p.key == key)) else {
-            return Ok(None);
-        };
+        let Some(at) = self.queue.iter().position(|p| p.key == key) else { return Ok(None) };
         self.got.clear();
         self.queue.drain(..at);
         let mut window = Vec::new();
@@ -90,56 +97,35 @@ impl Prefetch {
             bytes += p.len;
             window.extend(self.queue.pop_front());
         }
-        let mut bufs: Vec<Option<Vec<u8>>> = window.iter().map(|p| Some(vec![0; p.len as usize])).collect();
-        let items = window
-            .iter()
-            .enumerate()
-            .flat_map(|(i, p)| p.pieces.iter().map(move |&(at, len, phys)| (phys, len, (i, at as usize, len as usize))))
-            .collect();
-        read_runs::<_, Error>(&**src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |(i, at, len), b| {
-            match (b, &mut bufs[i]) {
-                (Some(b), Some(buf)) => buf[at..at + len].copy_from_slice(b),
-                // Not read: that stream is read as any other.
-                _ => bufs[i] = None,
-            }
-            Ok(())
-        })?;
+        let mut bufs: Vec<Vec<u8>> = window.iter().map(|p| vec![0; p.len as usize]).collect();
+        let mut reads: Vec<[(u64, &mut [u8]); 1]> = bufs.iter_mut().map(|b| [(0, &mut b[..])]).collect();
+        let mut jobs: Vec<Job<'_, '_>> =
+            window.iter().zip(&mut reads).map(|(p, r)| Job::laid_out(&p.layout, &mut r[..])).collect();
+        match read_files(&mut jobs, self.depth, &self.ctx) {
+            Ok(()) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            // Not read: each stream is read as any other.
+            Err(_) => return Ok(None),
+        }
+        drop(jobs);
         for (p, buf) in window.into_iter().zip(bufs) {
-            if let Some(buf) = buf {
-                self.got.insert(p.key, buf);
-            }
+            self.got.insert(p.key, buf);
         }
         Ok(self.got.remove(&key))
     }
 }
 
-/// The data pieces of `reader` (stream offset, length, volume offset) when it reads with
-/// others: at most [`Prefetch::MAX_LEN`] bytes, all of them data mapped one to one onto the
-/// volume, holes or zeros (`None` else, or when nothing is data).
-fn pieces(reader: &dyn FileReader) -> Option<Vec<(u64, u64, u64)>> {
+/// How `reader` is stored when it reads with others: at most [`Prefetch::MAX_LEN`] bytes,
+/// some of them on the volume, none absent (`None` else).
+fn planned(reader: &dyn FileReader, ctx: &ReadContext) -> Option<Layout> {
     let len = reader.len();
     if len == 0 || len > Prefetch::MAX_LEN {
         return None;
     }
-    let mut pieces = Vec::new();
-    let mut covered = 0;
-    for s in reader.segments().ok()? {
-        if s.logical >= len {
-            break;
-        }
-        if s.logical != covered {
-            // A gap the segments do not describe.
-            return None;
-        }
-        let end = s.end().min(len);
-        match s.kind {
-            SegmentKind::Data { physical } if end > s.logical => pieces.push((s.logical, end - s.logical, physical)),
-            SegmentKind::Data { .. } | SegmentKind::Hole | SegmentKind::Zero { .. } => {}
-            _ => return None,
-        }
-        covered = end;
-    }
-    (covered == len && !pieces.is_empty()).then_some(pieces)
+    let layout = reader.layout(0..len, ctx).ok()?;
+    let stores = || layout.pieces.iter().map(|p| &p.store);
+    let read = stores().any(|s| matches!(s, Store::Data { .. } | Store::Copies { .. } | Store::Unit { .. }));
+    (read && !stores().any(|s| matches!(s, Store::Absent))).then_some(layout)
 }
 
 #[cfg(test)]
@@ -149,6 +135,7 @@ mod tests {
     use fs_inspect_core::files::FileExtent;
     use fs_inspect_core::ns::Stat;
     use fs_inspect_core::read::{ExtentReader, MemReader};
+    use fs_inspect_io::NO_CONTEXT;
     use fs_inspect_io::{CountingSource, MemSource};
     use std::sync::Arc;
 
@@ -156,14 +143,14 @@ mod tests {
         Arc::new(MemSource::new((0..64u64 << 20).map(|i| (i * 31 % 253) as u8).collect()))
     }
 
-    /// A batch of one entry per reader, file `10 + i` each.
-    fn batch(readers: Vec<Box<dyn FileReader>>) -> Vec<(DirEntry, Option<Result<NodeInfo>>)> {
+    /// The infos of a batch of one file per reader, file `10 + i` each.
+    fn batch(readers: Vec<Box<dyn FileReader>>) -> Vec<Option<Result<NodeInfo>>> {
         let mut out = Vec::new();
         for (i, r) in readers.into_iter().enumerate() {
             let node = NodeId::new(0, 10 + i as u64);
             let mut info = NodeInfo::new(Stat::new(node, NodeKind::File, r.len()));
             info.readers = vec![(StreamId::MAIN, Ok(r))];
-            out.push((DirEntry::new(fs_inspect_core::Name::new("f"), node, Some(NodeKind::File)), Some(Ok(info))));
+            out.push(Some(Ok(info)));
         }
         out
     }
@@ -183,9 +170,8 @@ mod tests {
         ];
         let r = ExtentReader::new(src.clone(), 17288, &extents, 1).unwrap();
         let mut want = vec![0; 17288];
-        r.read_exact_at(0, &mut want).unwrap();
-        assert_eq!(pieces(&r).unwrap(), [(0, 4096, 8192), (12288, 5000, 40960)]);
-        let mut p = Prefetch::new(Some(src));
+        (&r as &dyn FileReader).read_exact_at(0, &mut want, NO_CONTEXT).unwrap();
+        let mut p = Prefetch::new(Some(src), 1, NO_CONTEXT);
         p.batch(&batch(vec![Box::new(r)]), |_| true);
         assert_eq!(p.take(key(0)).unwrap().unwrap(), want);
         // Taken once.
@@ -193,16 +179,16 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_mapped_one_to_one_or_is_large_is_left_out() {
+    fn what_is_large_or_not_on_the_volume_is_left_out() {
         let src = volume();
         let inline: Box<dyn FileReader> = Box::new(MemReader::new(vec![1; 100]));
         let large = ExtentReader::new(src.clone(), Prefetch::MAX_LEN + 1, &[FileExtent::mapped(0, 0, 1 << 20)], 0);
         let holes = ExtentReader::new(src.clone(), 4096, &[], 0);
-        let mut p = Prefetch::new(Some(src.clone()));
+        let mut p = Prefetch::new(Some(src.clone()), 1, NO_CONTEXT);
         p.batch(&batch(vec![inline, Box::new(large.unwrap()), Box::new(holes.unwrap())]), |_| true);
         assert!(p.queue.is_empty());
         // Without a volume, nothing is planned.
-        let mut p = Prefetch::new(None);
+        let mut p = Prefetch::new(None, 1, NO_CONTEXT);
         let r = ExtentReader::new(src, 10, &[FileExtent::mapped(0, 0, 10)], 0).unwrap();
         p.batch(&batch(vec![Box::new(r)]), |_| true);
         assert!(p.queue.is_empty());
@@ -220,7 +206,7 @@ mod tests {
                 Box::new(r.unwrap()) as Box<dyn FileReader>
             })
             .collect();
-        let mut p = Prefetch::new(Some(src));
+        let mut p = Prefetch::new(Some(src), 1, NO_CONTEXT);
         p.batch(&batch(readers), |_| true);
         let per = (Prefetch::WINDOW / size) as usize;
         for i in 0..100 {
@@ -234,5 +220,46 @@ mod tests {
         }
         // Each stream read once (none merged: too far apart).
         assert_eq!(counting.stats().reads, 100);
+    }
+
+    /// A stream compressed with a codec that reverses its bytes.
+    struct Reversed;
+
+    impl fs_inspect_core::read::Codec for Reversed {
+        fn decode(&self, _: u64, stored: &[u8], out: &mut [u8]) -> Result<()> {
+            out.iter_mut().zip(stored.iter().rev()).for_each(|(o, s)| *o = *s);
+            Ok(())
+        }
+    }
+
+    /// Small encoded streams stored close together read as one volume read, each decoded.
+    #[test]
+    fn encoded_streams_read_together() {
+        use fs_inspect_core::ByteRange;
+        use fs_inspect_core::read::{Piece, PieceReader, Stored, Unit};
+        let counting = CountingSource::new(volume());
+        let src: DynSource = counting.clone();
+        let whole = |at: u64, n: u64| {
+            let mut b = vec![0u8; n as usize];
+            src.read_exact_at(at, &mut b, NO_CONTEXT).unwrap();
+            b
+        };
+        // 20 streams of 3000 bytes, each stored as one unit, 1000 bytes apart.
+        let readers: Vec<Box<dyn FileReader>> = (0..20u64)
+            .map(|i| {
+                let stored = Stored::Ranges(vec![ByteRange::new(i * 4000, 3000)]);
+                let unit = Arc::new(Unit { key: 0, len: 3000, stored, codec: Arc::new(Reversed) });
+                let piece = Piece { logical: 0, length: 3000, store: Store::Unit { unit, at: 0 } };
+                Box::new(PieceReader::new(Some(src.clone()), 3000, vec![piece])) as Box<dyn FileReader>
+            })
+            .collect();
+        let mut p = Prefetch::new(Some(src.clone()), 4, NO_CONTEXT);
+        p.batch(&batch(readers), |_| true);
+        let wants: Vec<Vec<u8>> = (0..20u64).map(|i| whole(i * 4000, 3000).into_iter().rev().collect()).collect();
+        let before = counting.stats().reads;
+        for (i, want) in wants.iter().enumerate() {
+            assert_eq!(&p.take(key(i as u64)).unwrap().unwrap(), want, "stream {i}");
+        }
+        assert_eq!(counting.stats().reads - before, 1);
     }
 }

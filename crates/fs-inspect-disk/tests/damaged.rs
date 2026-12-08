@@ -7,6 +7,7 @@
 
 use fs_inspect_core::{ByteRange, ErrorKind, FindingKind, Outcome, Result, StructureKind};
 use fs_inspect_disk::{ContainerFormat, Disk, PartitionScheme, Table, open_container, open_disk, open_raw_files, scan};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{BlockSource, DynSource, MemSource, SourceErrorKind};
 use fs_inspect_testkit::disk::{self, DiskPart, TableKind, VhdxOptions};
 use std::num::NonZeroUsize;
@@ -129,16 +130,22 @@ fn a_clear_sector_bit_reads_as_zeros() {
     v[block_at] = 0b0111_1111; // sector 0 clear, sectors 1.. set
     let disk = container(v).unwrap();
     let mut b = vec![0xEEu8; 1024];
-    disk.source.read_exact_at(0, &mut b).unwrap();
+    disk.source.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
     assert!(b[..512].iter().all(|&x| x == 0), "sector 0 reads as zeros");
     assert_eq!(b[512..], d[512..1024]);
     // A read starting inside the clear sector and ending in the next one.
     let mut b = vec![0xEEu8; 512];
-    disk.source.read_exact_at(256, &mut b).unwrap();
+    disk.source.read_exact_at(256, &mut b, NO_CONTEXT).unwrap();
     assert!(b[..256].iter().all(|&x| x == 0));
     assert_eq!(b[256..], d[512..768]);
+    // So does a batch: its run read in one piece, the clear sector zeroed after.
+    let mut b = vec![0xEEu8; 1024];
+    let parts = [std::ops::Range { start: 0, end: 1024 }];
+    disk.source.read_batch(&mut [fs_inspect_io::RunBuf { offset: 0, buf: &mut b, parts: &parts }], NO_CONTEXT).unwrap();
+    assert!(b[..512].iter().all(|&x| x == 0));
+    assert_eq!(b[512..], d[512..1024]);
     // Past the end of the disk: out of range, not zeros.
-    let e = disk.source.read_exact_at(d.len() as u64 - 100, &mut b).unwrap_err();
+    let e = disk.source.read_exact_at(d.len() as u64 - 100, &mut b, NO_CONTEXT).unwrap_err();
     assert_eq!(e.kind(), SourceErrorKind::Corrupt, "{e}");
     assert!(format!("{:?}", disk.source).contains("block_size"));
 }
@@ -262,7 +269,7 @@ fn vhdx_fields_that_do_not_fit_are_refused() {
             Ok(disk) => {
                 assert!(opens);
                 let mut b = vec![0u8; d.len()];
-                disk.source.read_exact_at(0, &mut b).unwrap();
+                disk.source.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
                 assert_eq!(b, d);
             }
             Err(e) => assert!(!opens && e.kind() == ErrorKind::Unsupported, "{e}"),
@@ -315,7 +322,7 @@ fn vhdx_regions_sizes_and_items_out_of_range() {
     });
     let disk = container(v).unwrap();
     let mut b = vec![0u8; d.len()];
-    disk.source.read_exact_at(0, &mut b).unwrap();
+    disk.source.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
     assert_eq!(b, d);
 
     let tiny = container(vec![1, 2, 3, 4]).unwrap();
@@ -373,23 +380,23 @@ fn vhdx_block_states() {
     let mut b = vec![0xEEu8; 4096];
     for s in [2u64, 3] {
         let disk = state(s);
-        disk.source.read_exact_at(0, &mut b).unwrap();
+        disk.source.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         assert!(b.iter().all(|&x| x == 0), "state {s}");
         let hint = disk.source.allocated_in(ByteRange::new(0, d.len() as u64)).unwrap().unwrap();
         assert_eq!(hint, [ByteRange::new(MIB as u64, MIB as u64)], "state {s}");
     }
-    let e = state(7).source.read_exact_at(0, &mut b).unwrap_err();
+    let e = state(7).source.read_exact_at(0, &mut b, NO_CONTEXT).unwrap_err();
     assert_eq!(e.kind(), SourceErrorKind::Corrupt, "{e}");
     assert!(e.to_string().contains("state 7"), "{e}");
     // A payload offset of 0 (inside the header section).
     let mut v = good.clone();
     le64(&mut v, BAT, 6);
     let disk = container(v).unwrap();
-    let e = disk.source.read_exact_at(0, &mut b).unwrap_err();
+    let e = disk.source.read_exact_at(0, &mut b, NO_CONTEXT).unwrap_err();
     assert_eq!(e.kind(), SourceErrorKind::Corrupt, "{e}");
     assert!(e.to_string().contains("outside the payload"), "{e}");
     // Past the end of the disk.
-    let e = disk.source.read_exact_at(d.len() as u64 - 100, &mut b).unwrap_err();
+    let e = disk.source.read_exact_at(d.len() as u64 - 100, &mut b, NO_CONTEXT).unwrap_err();
     assert_eq!(e.kind(), SourceErrorKind::Corrupt, "{e}");
     assert!(format!("{:?}", disk.source).contains("block_size"));
 }
@@ -437,7 +444,7 @@ fn image_files_by_path() {
     let disk = open_disk(&[&a, &b], qd).unwrap();
     assert_eq!((disk.format, disk.source.size()), (ContainerFormat::Split, 8192));
     let mut buf = vec![0u8; 2];
-    disk.source.read_exact_at(4095, &mut buf).unwrap();
+    disk.source.read_exact_at(4095, &mut buf, NO_CONTEXT).unwrap();
     assert_eq!(buf, [1, 2]);
     assert!(format!("{disk:?}").contains("Split"));
 

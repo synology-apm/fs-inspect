@@ -21,6 +21,7 @@
 
 use crate::SourceError;
 use crate::{BlockSource, DynSource, Error, FileSource, MemSource, check_range};
+use crate::{NO_CONTEXT, ReadContext};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -82,7 +83,7 @@ impl Chunks {
         let n = (self.total - k as u64 * self.size).min(self.size) as usize;
         let (s, e) = (self.starts[k], self.starts[k + 1]);
         let mut stored = vec![0u8; (e - s) as usize];
-        self.file.read_exact_at(s, &mut stored)?;
+        self.file.read_exact_at(s, &mut stored, NO_CONTEXT)?;
         let data: Arc<[u8]> = if stored.len() == n {
             stored.into()
         } else {
@@ -135,7 +136,7 @@ impl SparseFile {
         if size < HEAD {
             return Err(bad("too short"));
         }
-        let head = file.read_vec(0, HEAD as usize)?;
+        let head = file.read_vec(0, HEAD as usize, NO_CONTEXT)?;
         if !has_magic(&head) {
             return Err(bad("magic"));
         }
@@ -147,7 +148,7 @@ impl SparseFile {
         }
         let table_len = n.checked_mul(16).filter(|t| table_at.checked_add(*t).is_some_and(|e| e <= size));
         let table_len = table_len.ok_or_else(|| bad("run table"))?;
-        let table = file.read_vec(table_at, usize::try_from(table_len).map_err(|_| bad("run table"))?)?;
+        let table = file.read_vec(table_at, usize::try_from(table_len).map_err(|_| bad("run table"))?, NO_CONTEXT)?;
         let (mut pos, mut end) = (0u64, 0u64);
         let mut runs = Vec::with_capacity(table.len() / 16);
         for k in 0..table.len() / 16 {
@@ -167,7 +168,7 @@ impl SparseFile {
         if m.checked_mul(8).and_then(|t| t.checked_add(ends_at)) != Some(size) {
             return Err(bad("chunk table does not end the file"));
         }
-        let ends = file.read_vec(ends_at, (8 * m) as usize)?;
+        let ends = file.read_vec(ends_at, (8 * m) as usize, NO_CONTEXT)?;
         let mut starts = Vec::with_capacity(m as usize + 1);
         starts.push(HEAD);
         for k in 0..m as usize {
@@ -225,7 +226,7 @@ impl SparseFile {
 }
 
 impl BlockSource for SparseFile {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], _: &ReadContext) -> Result<(), SourceError> {
         check_range(offset, buf.len(), self.len)?;
         buf.fill(0);
         let end = offset + buf.len() as u64;
@@ -395,10 +396,10 @@ mod tests {
     fn reads_runs_and_zeros() {
         let s = SparseFile::parse(file(32, &[(4, b"abcd"), (10, b"xy")])).unwrap();
         assert_eq!(s.size(), 32);
-        assert_eq!(s.read_vec(0, 16).unwrap(), b"\0\0\0\0abcd\0\0xy\0\0\0\0");
-        assert_eq!(s.read_vec(5, 6).unwrap(), b"bcd\0\0x");
-        assert_eq!(s.read_vec(20, 12).unwrap(), [0u8; 12]);
-        assert!(s.read_vec(30, 4).is_err());
+        assert_eq!(s.read_vec(0, 16, NO_CONTEXT).unwrap(), b"\0\0\0\0abcd\0\0xy\0\0\0\0");
+        assert_eq!(s.read_vec(5, 6, NO_CONTEXT).unwrap(), b"bcd\0\0x");
+        assert_eq!(s.read_vec(20, 12, NO_CONTEXT).unwrap(), [0u8; 12]);
+        assert!(s.read_vec(30, 4, NO_CONTEXT).is_err());
     }
 
     #[test]
@@ -419,10 +420,16 @@ mod tests {
         assert!(f.len() < a.len() + b.len(), "the first run compresses");
         let s = SparseFile::parse(f).unwrap();
         assert_eq!(s.runs().collect::<Vec<_>>(), [(4096, a.len() as u64 + 10), (1 << 23, b.len() as u64)]);
-        assert_eq!(s.read_vec(4096, a.len()).unwrap(), a);
-        assert_eq!(s.read_vec((1 << 23) - 5, b.len() + 10).unwrap(), [&[0u8; 5][..], &b, &[0u8; 5]].concat());
+        assert_eq!(s.read_vec(4096, a.len(), NO_CONTEXT).unwrap(), a);
+        assert_eq!(
+            s.read_vec((1 << 23) - 5, b.len() + 10, NO_CONTEXT).unwrap(),
+            [&[0u8; 5][..], &b, &[0u8; 5]].concat()
+        );
         // Across the chunk boundary, from the cache and not.
-        assert_eq!(s.read_vec(4096 + CHUNK as u64 - 3, 6).unwrap(), &a[CHUNK as usize - 3..CHUNK as usize + 3]);
+        assert_eq!(
+            s.read_vec(4096 + CHUNK as u64 - 3, 6, NO_CONTEXT).unwrap(),
+            &a[CHUNK as usize - 3..CHUNK as usize + 3]
+        );
     }
 
     #[test]
@@ -435,7 +442,7 @@ mod tests {
         let mut bad = good.clone();
         bad[48] ^= 0xff; // the zlib stream
         let s = SparseFile::parse(bad).unwrap();
-        assert!(s.read_vec(0, 10).is_err());
+        assert!(s.read_vec(0, 10, NO_CONTEXT).is_err());
         assert!(SparseFile::parse(b"FSBSPRS2".repeat(8)).is_err());
         let mut huge = good.clone();
         huge[32..36].copy_from_slice(&u32::MAX.to_le_bytes()); // a chunk size past MAX_CHUNK
@@ -456,7 +463,7 @@ mod tests {
         assert!(is_sparse(&sparse) && !is_sparse(&raw));
         let s = SparseFile::open(&sparse).unwrap();
         assert_eq!(s.runs().collect::<Vec<_>>(), [(0, 4096), (2 * 4096, 4096), (5 * 4096, 100)]);
-        assert_eq!(s.read_vec(0, img.len()).unwrap(), img);
+        assert_eq!(s.read_vec(0, img.len(), NO_CONTEXT).unwrap(), img);
         let back = tmp.path().join("back.raw");
         s.expand(&back).unwrap();
         assert_eq!(std::fs::read(&back).unwrap(), img);

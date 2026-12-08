@@ -19,6 +19,7 @@ mod vhd;
 mod vhdx;
 
 use fs_inspect_core::{Diagnostic, Error, Finding, FindingKind, Integrity, Outcome, Result, Site, StructureKind};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{BlockSource, DynSource, FileSource, SplitFileSource};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -148,7 +149,7 @@ pub fn open_container(file: DynSource) -> Result<Disk> {
         return Ok(Disk { source, format, sector_size: None, warnings: f.warnings, file: Some(file) });
     }
     let mut head = vec![0u8; file.size().min(32) as usize];
-    file.read_exact_at(0, &mut head)?;
+    file.read_exact_at(0, &mut head, NO_CONTEXT)?;
     if let Some(msg) = unsupported_format(&head) {
         return Err(Error::unsupported(msg));
     }

@@ -10,6 +10,7 @@ use crate::format::files::{FileEntry, Stream};
 use fs_inspect_change::tail::Tail;
 use fs_inspect_core::windows::usn;
 use fs_inspect_io::BlockSource;
+use fs_inspect_io::NO_CONTEXT;
 use serde::{Deserialize, Serialize};
 
 /// The change journal's data stream at a snapshot.
@@ -53,7 +54,7 @@ impl JournalState {
                 return Err(fs_inspect_core::Error::corrupt(format!("refs journal: stream offset {p} is not mapped")));
             };
             let n = (cluster - p % cluster).min(end - p);
-            out.extend(src.read_vec(phys, n as usize)?);
+            out.extend(src.read_vec(phys, n as usize, NO_CONTEXT)?);
             p += n;
         }
         Ok(out)
@@ -137,7 +138,7 @@ pub fn journal_end(src: &dyn BlockSource, cluster: u64, j: &JournalState) -> fs_
     let holds_records = |i: u64| -> fs_inspect_change::Result<bool> {
         let (vcn, lcn) = nth(i);
         let mut b = [0u8; usn::HEAD_BYTES];
-        src.read_exact_at(lcn * cluster, &mut b)?;
+        src.read_exact_at(lcn * cluster, &mut b, NO_CONTEXT)?;
         Ok(usn::head(&b).is_some_and(|h| h.usn == (vcn * cluster) as i64))
     };
     if total == 0 {

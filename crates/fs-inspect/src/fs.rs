@@ -14,6 +14,11 @@
 //! | `lseek(SEEK_DATA)`         | [`File::extents`]                                          |
 //! | `statfs`                   | [`usage`](FsHandle::usage)                                 |
 //!
+//! A client opening a folder's files one by one (`cp -r`, a file manager) opens them through a
+//! [`ReadAhead`] instead ([`read_ahead`](FsHandle::read_ahead)): [`ReadAhead::open`] hands each
+//! as a [`File`], the folder's small files read together in volume order by the first read that
+//! needs them.
+//!
 //! Nodes are named by [`NodeId`]s (`ROOT:ID` as text): stable while the volume is open, so a
 //! front end can keep them instead of handles. Names are text by one rule both ways: a
 //! listing gives each name [escaped](Name::escape) (what is not Unicode as `\xHH` or
@@ -40,7 +45,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-pub use crate::ahead::{Answer, AnswerKind, ReadAhead, ReadAheadOptions, ReadAheadStats, Sibling};
+pub use crate::ahead::{ReadAhead, ReadAheadOptions, ReadAheadStats, Sibling};
 pub use crate::listing::{DirOrder, Listing};
 use crate::map::VolumeMapOptions;
 use crate::volume::Volume;
@@ -52,21 +57,22 @@ use fs_inspect_core::RootInfoExt;
 pub use fs_inspect_core::acl;
 pub use fs_inspect_core::name::{EntryId, Name};
 pub use fs_inspect_core::ns::{
-    CloudInfo, CloudProvider, CloudProviderKind, DirEntry, Hydration, LinkTarget, LinkTargetKind, NodeFlags, NodeId,
-    NodeInfo, NodeKind, PinState, Presence, RecallFlags, RootAccess, RootAccessKind, RootId, RootInfo, RootKind,
-    Security, SecurityKind, Stat, StreamId, StreamInfo, Times, Timestamp, UnixMode, VolumeRole, Want, WinAttrs, Xattr,
-    XattrNs,
+    CloudInfo, CloudProvider, CloudProviderKind, DirEntry, EntryStat, Hydration, LinkTarget, LinkTargetKind, NodeFlags,
+    NodeId, NodeInfo, NodeKind, PinState, Presence, RecallFlags, RootAccess, RootAccessKind, RootId, RootInfo,
+    RootKind, Security, SecurityKind, Stat, StreamId, StreamInfo, Times, Timestamp, UnixMode, VolumeRole, Want,
+    WinAttrs, Xattr, XattrNs,
 };
-use fs_inspect_core::read::{FileReader, SegmentKind};
+use fs_inspect_core::ns::{Found, InfoSink};
+use fs_inspect_core::read::{FileReader, Job, SegmentKind, UnitMemo, read_files};
 use fs_inspect_core::{ByteRange, Error, Namespace, Result, ns};
 use fs_inspect_core::{DirEntryExt, WantExt};
 use fs_inspect_io::ahead::Pipeline;
 use fs_inspect_io::cancel::with_bound;
-use fs_inspect_io::{CancelToken, DynSource};
+use fs_inspect_io::{CancelToken, DynSource, ReadContext};
 use std::collections::VecDeque;
 use std::io;
 use std::ops::ControlFlow;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Batches a pipelined read ([`DirCursor::batches`], [`FsHandle::read_many`]) has in flight:
 /// while one is handed, the next ones are read.
@@ -164,12 +170,21 @@ pub struct Usage {
 #[non_exhaustive]
 pub struct DirOptions {
     /// Each entry's [`NodeInfo`] read too, with these facets ([`Listed::info`]; [`Want::STAT`]:
-    /// the stat alone); [`Want::NONE`] (the default): names only.
+    /// the stat alone); [`Want::NONE`] (the default): no info.
     pub want: Want,
+    /// Each entry's [`EntryStat`] too ([`Listed::entry_stat`]): its record's stat where the
+    /// entry's record is read (for `want`, or because its directory keeps no copy of it),
+    /// else the copy its directory keeps. FAT, exFAT and NTFS keep copies, so a listing reads
+    /// almost nothing more (an NTFS cloud file's record, for its presence); ReFS, ext, XFS,
+    /// APFS, btrfs and ZFS keep none, so each entry's record is read, in batches, as with
+    /// [`Want::STAT`]. `false` (the default): none. With neither this nor `want`, a listing
+    /// reads names only.
+    pub entry_stat: bool,
 }
 
 fs_inspect_core::with_setters! { DirOptions {
     want / with_want: Want,
+    entry_stat / with_entry_stat: bool,
 } }
 
 impl FsHandle {
@@ -246,6 +261,7 @@ impl FsHandle {
             ns: self.ns.clone(),
             dir,
             want: opts.want.without(Want::OPEN),
+            entry_stat: opts.entry_stat,
             entries: Vec::new(),
             complete: false,
             next: 0,
@@ -255,38 +271,54 @@ impl FsHandle {
         })
     }
 
-    /// The main stream of each of `files`, read whole, as `(index, content)` pairs in the order
-    /// given: what [`ReadAhead`] reads a batch of small files with, read as
-    /// [`export`](crate::fs::FsHandle::export) reads them. Their records are read a batch of up to
-    /// 4096 at a time in volume order, the next batch's on a helper thread while this one's content
-    /// is handed; the small streams mapped one to one onto the volume (up to 256 KiB each) are read
-    /// together, a window of up to 8 MiB at a time, their pieces merged; any other stream is read
-    /// on its own when its turn comes. A file that cannot be read, or is not a regular file, has
-    /// its error at its index, the others going on; a stream longer than 1 GiB is a
-    /// [`Limit`](crate::ErrorKind::Limit) error there. A failure of the whole call (a cancel) is
-    /// the error of every file not handed yet, nothing more being read. Dropping the iterator stops
-    /// it. `cancel` is the iterator's token: it covers every read of it, beside the handle's.
-    pub(crate) fn read_many(&self, files: &[NodeId], cancel: Option<&CancelToken>) -> ReadMany {
+    /// The main stream of each of `files`, read whole, with the [`Stat`] of the same read of
+    /// its record, as `(index, (stat, content))` pairs in the order given: what [`ReadAhead`]
+    /// reads a batch of small files with, read as [`export`](crate::fs::FsHandle::export) reads
+    /// them. Their records are read a batch of up to 4096 at a time in volume order, the next
+    /// batch's on a helper thread while this one's content is handed; the small streams stored
+    /// on the volume (up to 256 KiB each, encoded or not) are read together, a window of up to
+    /// 8 MiB at a time, their volume bytes merged; any other stream is read on its own when its
+    /// turn comes. Each read of a file's bytes carries `ctx`. A file that cannot be read, or is
+    /// not a regular file, has its error at its index, the others going on; a stream longer
+    /// than 1 GiB is a [`Limit`](crate::ErrorKind::Limit) error there. A failure of the whole
+    /// call (a cancel) is the error of every file not handed yet, nothing more being read.
+    /// Dropping the iterator stops it. `cancel` is the iterator's token: it covers every read
+    /// of it, beside the handle's.
+    pub(crate) fn read_many(&self, files: &[NodeId], ctx: &ReadContext, cancel: Option<&CancelToken>) -> ReadMany {
         fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || ReadMany {
             batches: NodeBatches::new(self, files),
             current: VecDeque::new(),
-            prefetch: crate::export::prefetch::Prefetch::new(self.source.clone()),
+            prefetch: crate::export::prefetch::Prefetch::new(self.source.clone(), self.queue_depth(), ctx),
+            ctx: ctx.clone(),
         })
     }
 
     /// The entry `name` of directory `dir` (`None`: none), compared the way the file system
-    /// does (without case where it does). For a name a listing gave as text, look up
-    /// [`Name::unescape`] of it. Its node's metadata is [`stat`](Self::stat) or
-    /// [`info`](Self::info) of [`DirEntry::node`].
-    pub fn lookup(&self, dir: NodeId, name: &Name, cancel: Option<&CancelToken>) -> Result<Option<DirEntry>> {
-        fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || self.ns.lookup(dir, name))
+    /// does (without case where it does), exactly as a listing of `dir` with `opts` gives it:
+    /// the same info and entry stat, read the same way. For a name a listing gave as text,
+    /// look up [`Name::unescape`] of it. Its [`occurrence`](Listed::occurrence) is 1: of a name
+    /// a damaged directory repeats, the file system's own lookup picks one
+    /// ([`DirCursor::find`] finds each by its occurrence).
+    pub fn lookup(
+        &self,
+        dir: NodeId,
+        name: &Name,
+        opts: &DirOptions,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<Listed>> {
+        fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || {
+            let Some(found) = self.ns.lookup(dir, name)? else { return Ok(None) };
+            let want = opts.want.without(Want::OPEN);
+            Ok(listed(&self.ns, want, opts.entry_stat, vec![(found, 1)])?.pop())
+        })
     }
 
     /// The node at `path` in root `root`: an absolute path of names as a listing gives them
     /// ([escaped](Name::escape)), separated by `/` (empty and `.` components dropped, `..`
     /// refused). [`ErrorKind::NotFound`](crate::ErrorKind) when nothing is there. It takes a
     /// path only: a node id's text (`5:123`) is a name like any other (a [`NodeId`] parses
-    /// from it with `str::parse`).
+    /// from it with `str::parse`). The entry alone: [`lookup`](Self::lookup) gives one with
+    /// its info and entry stat.
     pub fn resolve(&self, root: RootId, path: &str, cancel: Option<&CancelToken>) -> Result<DirEntry> {
         fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || {
             let r = self
@@ -311,7 +343,7 @@ impl FsHandle {
                 if cur.kind.is_some_and(|k| k != NodeKind::Dir) {
                     return Err(Error::not_found(format!("{path} in root {root}")));
                 }
-                cur = self.ns.lookup(cur.node, n)?.ok_or_else(|| Error::not_found(format!("{path} in root {root}")))?;
+                cur = self.ns.lookup(cur.node, n)?.ok_or_else(|| Error::not_found(format!("{path} in root {root}")))?.0;
             }
             Ok(cur)
         })
@@ -322,25 +354,40 @@ impl FsHandle {
     /// length and times for the headers, then the content).
     /// [`ErrorKind::IsADirectory`](crate::ErrorKind) on a directory,
     /// [`ErrorKind::Unsupported`](crate::ErrorKind) on another node that is not a regular
-    /// file.
+    /// file. What opening reads (the record, a compressed file's chunk table) carries no
+    /// [`ReadContext`], and neither do the reads of the handle; [`File::with_read_context`]
+    /// makes a handle of it whose reads do.
     pub fn open(&self, node: NodeId, stream: StreamId, cancel: Option<&CancelToken>) -> Result<File> {
         fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || {
-            let mut got = None;
-            self.ns.clone().node_infos(&[node], Want::OPEN, &mut |_, r| {
+            let opened = self.open_stream(node, stream)?;
+            let _ = opened.data.set(None);
+            Ok(File::of(self, opened, ReadContext::default()))
+        })
+    }
+
+    /// Stream `stream` of regular file `node`: its record read and its reader opened, under the
+    /// calls' tokens. Whether a batch reads its bytes is left unsettled.
+    fn open_stream(&self, node: NodeId, stream: StreamId) -> Result<Opened> {
+        let mut got = None;
+        self.ns.clone().node_infos(
+            &[node],
+            Want::OPEN,
+            &mut InfoSink::new(&mut |_, r| {
                 got = Some(r);
                 ControlFlow::Break(())
-            })?;
-            let mut info = got.ok_or_else(|| Error::corrupt(format!("node {node} not read")))??;
-            if info.stat.kind != NodeKind::File {
-                return Err(not_a_file(node, info.stat.kind));
-            }
-            let reader = match info.readers.iter().position(|(s, _)| *s == stream) {
-                Some(i) => info.readers.swap_remove(i).1?,
-                None => self.ns.clone().open(node, stream)?,
-            };
-            let cancel = fs_inspect_io::cancel::call_token();
-            Ok(File { reader, stat: info.stat, pos: 0, ahead: self.queue_depth(), cancel })
-        })
+            }),
+        )?;
+        let mut info = got.ok_or_else(|| Error::corrupt(format!("node {node} not read")))??;
+        if info.stat.kind != NodeKind::File {
+            return Err(not_a_file(node, info.stat.kind));
+        }
+        let reader = match info.readers.iter().position(|(s, _)| *s == stream) {
+            Some(i) => info.readers.swap_remove(i).1?,
+            None => self.ns.clone().open(node, stream)?,
+        };
+        let opened = Opened::new(self, node, stream, info.stat);
+        let _ = opened.reader.set(reader);
+        Ok(opened)
     }
 
     /// The value of extended attribute `name` of `node`, whatever its size.
@@ -363,11 +410,12 @@ impl FsHandle {
         })
     }
 
-    /// Whether `e` is a directory (stated when its directory does not record its kind).
-    pub(crate) fn is_dir(&self, e: &DirEntry, info: Option<&Result<NodeInfo>>) -> Result<bool> {
-        Ok(match e.kind.or_else(|| info.and_then(|i| i.as_ref().ok()).map(|i| i.stat.kind)) {
+    /// Whether `l` is a directory, its kind as [`Listed::kind`] tells it (stated when none
+    /// does).
+    pub(crate) fn is_dir(&self, l: &Listed) -> Result<bool> {
+        Ok(match l.kind() {
             Some(k) => k == NodeKind::Dir,
-            None => self.stat(e.node, None)?.kind == NodeKind::Dir,
+            None => self.stat(l.entry.node, None)?.kind == NodeKind::Dir,
         })
     }
 }
@@ -377,12 +425,14 @@ pub(crate) struct Parent {
     pub(crate) path: String,
     pub(crate) depth: usize,
     pub(crate) entry: DirEntry,
+    pub(crate) occurrence: u32,
 }
 
 impl Parent {
     /// The top directory `dir` of a walk.
     pub(crate) fn top(dir: NodeId) -> Parent {
-        Parent { path: String::new(), depth: 0, entry: DirEntry::new(Name::new(""), dir, Some(NodeKind::Dir)) }
+        let entry = DirEntry::new(Name::new(""), dir, Some(NodeKind::Dir));
+        Parent { path: String::new(), depth: 0, entry, occurrence: 1 }
     }
 }
 
@@ -431,12 +481,16 @@ impl NodeBatches {
                 fs_inspect_io::cancel::check_call()?;
                 let batch = nodes.get(from..to).unwrap_or_default();
                 let mut out: Batch = batch.iter().map(|_| None).collect();
-                ns.node_infos(batch, Want::OPEN, &mut |i, info| {
-                    if let Some(slot) = out.get_mut(i) {
-                        *slot = Some(info);
-                    }
-                    ControlFlow::Continue(())
-                })?;
+                ns.node_infos(
+                    batch,
+                    Want::OPEN,
+                    &mut InfoSink::new(&mut |i, info| {
+                        if let Some(slot) = out.get_mut(i) {
+                            *slot = Some(info);
+                        }
+                        ControlFlow::Continue(())
+                    }),
+                )?;
                 Ok(out)
             });
         }
@@ -459,8 +513,12 @@ impl NodeBatches {
     }
 }
 
-/// The content of many files ([`FsHandle::read_many`]): `(index, content)` pairs in the order
-/// given.
+/// A file read whole ([`FsHandle::read_many`]): the [`Stat`] of the read of its record, and its
+/// main stream.
+pub(crate) type Whole = (Stat, Vec<u8>);
+
+/// The content of many files ([`FsHandle::read_many`]): `(index, (stat, content))` pairs in the
+/// order given.
 pub(crate) struct ReadMany {
     batches: NodeBatches,
     /// The batch being read: each file's index, node and info (`None`: not handed by the
@@ -468,6 +526,8 @@ pub(crate) struct ReadMany {
     current: VecDeque<(usize, NodeId, Option<Result<NodeInfo>>)>,
     /// The batch's small files read together.
     prefetch: crate::export::prefetch::Prefetch,
+    /// The context each read of the files' bytes carries.
+    ctx: ReadContext,
 }
 
 impl std::fmt::Debug for ReadMany {
@@ -483,20 +543,18 @@ impl ReadMany {
     /// Longest stream [`FsHandle::read_many`] reads (it holds each one whole).
     const MAX: u64 = 1 << 30;
 
-    /// The next file's index and content, under the calls' tokens.
-    fn next_here(&mut self) -> Option<(usize, Result<Vec<u8>>)> {
+    /// The next file's index, stat and content, under the calls' tokens.
+    fn next_here(&mut self) -> Option<(usize, Result<Whole>)> {
         if self.current.is_empty() {
             let (from, got) = self.batches.next()?;
             match got {
                 Ok(infos) => {
-                    let listed: Vec<(DirEntry, Option<Result<NodeInfo>>)> = infos
+                    self.prefetch.batch(&infos, |_| true);
+                    self.current = infos
                         .into_iter()
                         .enumerate()
-                        .map(|(i, info)| (DirEntry::new(Name::new(""), self.batches.node(from + i), None), info))
+                        .map(|(i, info)| (from + i, self.batches.node(from + i), info))
                         .collect();
-                    self.prefetch.batch(&listed, |_| true);
-                    self.current =
-                        listed.into_iter().enumerate().map(|(i, (e, info))| (from + i, e.node, info)).collect();
                 }
                 Err(e) => self.fail(from, e),
             }
@@ -504,7 +562,7 @@ impl ReadMany {
         let (i, node, info) = self.current.pop_front()?;
         let content = match info {
             None => Err(Error::corrupt(format!("node {node} not read"))),
-            Some(info) => Self::content_of(node, info, &mut self.prefetch),
+            Some(info) => Self::content_of(node, info, &mut self.prefetch, &self.ctx),
         };
         if let Err(e) = &content
             && e.is_cancelled()
@@ -525,19 +583,20 @@ impl ReadMany {
         self.batches.pipeline = Pipeline::new(IN_FLIGHT);
     }
 
-    /// The main stream of `node` (its info `info`, opened), from `prefetch` when it was read
-    /// with others.
+    /// The stat and main stream of `node` (its info `info`, opened), from `prefetch` when it
+    /// was read with others.
     fn content_of(
         node: NodeId,
         info: Result<NodeInfo>,
         prefetch: &mut crate::export::prefetch::Prefetch,
-    ) -> Result<Vec<u8>> {
+        ctx: &ReadContext,
+    ) -> Result<Whole> {
         let mut info = info?;
         if info.stat.kind != NodeKind::File {
             return Err(not_a_file(node, info.stat.kind));
         }
         if let Some(b) = prefetch.take((node, StreamId::MAIN))? {
-            return Ok(b);
+            return Ok((info.stat, b));
         }
         let at = info.readers.iter().position(|(s, _)| *s == StreamId::MAIN);
         let reader = at.ok_or_else(|| Error::corrupt(format!("node {node}: no main stream")))?;
@@ -547,13 +606,13 @@ impl ReadMany {
             return Err(Error::limit(format!("node {node}: {len} bytes, past {}", Self::MAX)));
         }
         let mut buf = vec![0; usize::try_from(len).map_err(|_| Error::limit(format!("node {node}: {len} bytes")))?];
-        reader.read_exact_at(0, &mut buf)?;
-        Ok(buf)
+        reader.read_exact_at(0, &mut buf, ctx)?;
+        Ok((info.stat, buf))
     }
 }
 
 impl Iterator for ReadMany {
-    type Item = (usize, Result<Vec<u8>>);
+    type Item = (usize, Result<Whole>);
 
     fn next(&mut self) -> Option<Self::Item> {
         let call = self.batches.call.clone();
@@ -561,14 +620,19 @@ impl Iterator for ReadMany {
     }
 }
 
-/// An entry of a directory ([`DirCursor`]) and, when asked for, its [`NodeInfo`].
+/// An entry of a directory ([`DirCursor`]) and, when asked for, its [`NodeInfo`] and
+/// [`EntryStat`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Listed {
     pub entry: DirEntry,
-    /// The node's info ([`DirOptions::want`]); `None` when not asked for. An entry whose node
-    /// cannot be read has its error here, the listing going on.
+    /// The node's info ([`DirOptions::want`]); `None` when not asked for, or when nothing asked
+    /// applies to the entry ([`Want::LINK`] alone of an entry its directory records as no
+    /// link). An entry whose node cannot be read has its error here, the listing going on.
     pub info: Option<Result<NodeInfo>>,
+    /// Its [`EntryStat`] with [`DirOptions::entry_stat`] (which says where it comes from),
+    /// else `None`. An entry whose record had to be read and cannot be has its error here.
+    pub entry_stat: Option<Result<EntryStat>>,
     /// Which of the directory's names exactly alike it is, in the listing's order: 1, the
     /// first (every name of a sound file system); 2, 3, ... repeats on a damaged one.
     pub occurrence: u32,
@@ -581,10 +645,19 @@ impl Listed {
         EntryId::new(self.entry.name.clone(), self.occurrence)
     }
 
-    /// Its kind: as the directory records it, else as its info's stat says.
+    /// Its kind: as the directory records it, else as its info's stat or its entry stat says.
     pub fn kind(&self) -> Option<NodeKind> {
-        self.entry.kind.or_else(|| self.info.as_ref()?.as_ref().ok().map(|i| i.stat.kind))
+        entry_kind(&self.entry, self.info.as_ref(), self.entry_stat.as_ref())
     }
+}
+
+/// The kind of `e`: as its directory records it, else as `info`'s stat or `entry_stat` says.
+pub(crate) fn entry_kind(
+    e: &DirEntry,
+    info: Option<&Result<NodeInfo>>,
+    entry_stat: Option<&Result<EntryStat>>,
+) -> Option<NodeKind> {
+    e.kind.or_else(|| info?.as_ref().ok().map(|i| i.stat.kind)).or_else(|| entry_stat?.as_ref().ok().map(|s| s.kind))
 }
 
 /// A directory's entries ([`FsHandle::dir`]), read a batch at a time on the caller's thread:
@@ -597,22 +670,24 @@ impl Listed {
 /// of a listing. The first read lists the directory's names (the cheap part: its index, not its
 /// entries' records), kept while the cursor lives, so seeking on the same cursor costs nothing; a
 /// new cursor [seeked](Self::seek) past the first entry lists the names before it again (not their
-/// infos). Each batch then reads its own entries' infos together, in the order their records are on
+/// infos). Each batch then reads its own entries' records together, in the order they are on
 /// the volume. Records the batches share are held while the cursor lives.
 ///
 /// On ReFS, which starts a listing past an entry, each batch lists only its own entries
 /// instead, from where the one before ended: the first batch does not wait for the whole
-/// directory, and the records the listing reads are at hand for the batch's infos. On ext and
+/// directory, and the records the listing reads are at hand for the batch's own. On ext and
 /// XFS, whose ids order their records, the entries are handed in id order, not as the
 /// directory lists them: each batch's records are then one stretch of the volume, read once,
 /// where hash order would spread every batch over all of them. The order does not depend on
-/// the options: a position is the same entry with infos asked for or not.
+/// the options: a position is the same entry whatever is asked of it.
 pub struct DirCursor {
     ns: Arc<dyn Namespace>,
     dir: NodeId,
     want: Want,
-    /// The directory's entries listed so far, in the order handed.
-    entries: Vec<DirEntry>,
+    entry_stat: bool,
+    /// The directory's entries listed so far, in the order handed, with the copies of their
+    /// stats their driver gave.
+    entries: Vec<Found>,
     /// Whether they are all of them.
     complete: bool,
     /// The position of the next one handed.
@@ -640,13 +715,13 @@ struct Alike {
 
 impl Alike {
     /// Count `entries[from..]`, those before counted already.
-    fn count(&mut self, entries: &[DirEntry], from: usize) {
+    fn count(&mut self, entries: &[Found], from: usize) {
         use std::hash::BuildHasher;
-        for (i, e) in entries.iter().enumerate().skip(from) {
+        for (i, (e, _)) in entries.iter().enumerate().skip(from) {
             let seen = self.seen.entry(self.hasher.hash_one(&e.name)).or_insert(0);
             *seen += 1;
             if *seen > 1
-                && let Some(last) = entries.get(..i).unwrap_or_default().iter().rposition(|b| b.name == e.name)
+                && let Some(last) = entries.get(..i).unwrap_or_default().iter().rposition(|(b, _)| b.name == e.name)
             {
                 self.repeats.insert(i, self.of(last).saturating_add(1));
             }
@@ -679,17 +754,17 @@ impl DirCursor {
         // listing, so what it reads is kept for the infos, and a listing taken up goes on
         // from where the one before stopped.
         let in_order = !resumes && self.ns.ids_in_record_order();
-        if (self.want.info().is_some() || resumes) && !in_order && self.hold.is_none() {
+        if (crate::walk::reads_records(self.want, self.entry_stat) || resumes) && !in_order && self.hold.is_none() {
             self.hold = Some(self.ns.hold());
         }
         if !resumes {
             let mut entries = Vec::new();
-            self.ns.read_dir(self.dir, &mut |e| {
-                entries.push(e);
+            self.ns.read_dir(self.dir, &mut |e, copy| {
+                entries.push((e, copy));
                 ControlFlow::Continue(())
             })?;
             if in_order {
-                entries.sort_by_key(|e| e.node);
+                entries.sort_by_key(|(e, _)| e.node);
             }
             (self.entries, self.complete) = (entries, true);
             self.alike = Alike::default();
@@ -701,13 +776,13 @@ impl DirCursor {
         // 16,384 entries listed for their infos.
         let room = (upto - self.entries.len()).max(Self::RESUMED);
         let mut got = Vec::new();
-        let mut take = |e| {
-            got.push(e);
+        let mut take = |e, copy| {
+            got.push((e, copy));
             if got.len() >= room { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         };
         match self.entries.last() {
             None => self.ns.read_dir(self.dir, &mut take)?,
-            Some(last) => self.ns.read_dir_after(self.dir, &last.name, &mut take)?,
+            Some((last, _)) => self.ns.read_dir_after(self.dir, &last.name, &mut take)?,
         }
         self.complete = got.len() < room;
         let from = self.entries.len();
@@ -717,7 +792,7 @@ impl DirCursor {
     }
 
     /// Entries `from..to` (as far as listed) with their occurrences.
-    fn batch(&self, from: usize, to: usize) -> Vec<(DirEntry, u32)> {
+    fn batch(&self, from: usize, to: usize) -> Vec<(Found, u32)> {
         let to = to.min(self.entries.len());
         let from = from.min(to);
         let batch = self.entries.get(from..to).unwrap_or_default();
@@ -730,7 +805,7 @@ impl DirCursor {
         let call = self.call.clone();
         fs_inspect_io::cancel::with_handle(call.as_ref(), cancel, || self.fill(usize::MAX))?;
         let mut alike = 0;
-        for (i, e) in self.entries.iter().enumerate() {
+        for (i, (e, _)) in self.entries.iter().enumerate() {
             if id.is(&e.name, id.occurrence) {
                 alike += 1;
                 if alike == id.occurrence {
@@ -756,9 +831,9 @@ impl DirCursor {
         self.next = usize::try_from(pos).unwrap_or(usize::MAX);
     }
 
-    /// The next entries, at most `max` (none: the end), each with its info when asked for:
-    /// an entry whose node cannot be read has its error there, the batch going on. An error
-    /// returned is the listing's (or a cancel's); the cursor stays where it was.
+    /// The next entries, at most `max` (none: the end), each with its info and entry stat when
+    /// asked for: an entry whose node cannot be read has its error there, the batch going on.
+    /// An error returned is the listing's (or a cancel's); the cursor stays where it was.
     pub fn read(&mut self, max: usize, cancel: Option<&CancelToken>) -> Result<Vec<Listed>> {
         let call = self.call.clone();
         fs_inspect_io::cancel::with_handle(call.as_ref(), cancel, || self.read_here(max))
@@ -784,24 +859,24 @@ impl DirCursor {
         self.fill(end)?;
         let start = next.min(self.entries.len());
         let batch = self.batch(start, end);
-        let out = listed(&self.ns, self.want, batch)?;
+        let out = listed(&self.ns, self.want, self.entry_stat, batch)?;
         self.next = start + out.len();
         Ok(out)
     }
 
     /// The entries from where the cursor is to the end, a batch of at most `max` at a time:
     /// the batches [`read`](Self::read) hands, with two of them read at once. While one batch
-    /// is handed, the infos of the next ones are read (each on a helper thread from the
+    /// is handed, the records of the next ones are read (each on a helper thread from the
     /// process's budget, reading at the volume's queue depth), and a listing read a part at
     /// a time (on ReFS) goes on on the thread pulling: over a store far away, the round trips
-    /// of two batches wait together. With no helper free, or no infos asked for, the batches
-    /// are read one after the other on the thread pulling. An error is the listing's (or a
-    /// cancel's), handed after the batches before it, and ends the batches. The cursor is
-    /// past the batches handed; dropping the iterator stops the reads of those in flight
-    /// (cancelled, not waited for).
+    /// of two batches wait together. With no helper free, or nothing asked that reads
+    /// records, the batches are read one after the other on the thread pulling. An error is
+    /// the listing's (or a cancel's), handed after the batches before it, and ends the
+    /// batches. The cursor is past the batches handed; dropping the iterator stops the reads
+    /// of those in flight (cancelled, not waited for).
     pub fn batches(&mut self, max: usize, cancel: Option<&CancelToken>) -> Batches<'_> {
         let call = fs_inspect_io::cancel::bind(self.call.as_ref(), cancel);
-        let depth = if self.want.info().is_some() { IN_FLIGHT } else { 1 };
+        let depth = if crate::walk::reads_records(self.want, self.entry_stat) { IN_FLIGHT } else { 1 };
         let at = self.next;
         Batches {
             cursor: self,
@@ -863,9 +938,9 @@ impl Batches<'_> {
             }
             let batch = c.batch(from, to);
             self.at = to;
-            let (ns, want) = (c.ns.clone(), c.want);
+            let (ns, want, entry_stat) = (c.ns.clone(), c.want, c.entry_stat);
             self.starts.push_back(from);
-            self.pipeline.push(move || listed(&ns, want, batch));
+            self.pipeline.push(move || listed(&ns, want, entry_stat, batch));
         }
     }
 
@@ -912,79 +987,229 @@ fn not_a_file(node: NodeId, kind: NodeKind) -> Error {
     }
 }
 
-/// `batch` (entries and their occurrences) as handed, each entry with its info when `want`
-/// asks for them.
-fn listed(ns: &Arc<dyn Namespace>, want: Want, batch: Vec<(DirEntry, u32)>) -> Result<Vec<Listed>> {
-    let mut out: Vec<Listed> =
-        batch.into_iter().map(|(entry, occurrence)| Listed { entry, info: None, occurrence }).collect();
-    if let Some(want) = want.info()
-        && !out.is_empty()
-    {
-        let nodes: Vec<NodeId> = out.iter().map(|l| l.entry.node).collect();
-        ns.clone().node_infos(&nodes, want, &mut |i, info| {
-            if let Some(l) = out.get_mut(i) {
-                l.info = Some(info);
-            }
-            ControlFlow::Continue(())
-        })?;
-        for l in &mut out {
-            if l.info.is_none() {
-                l.info = Some(Err(Error::corrupt(format!("node {} not read", l.entry.node))));
-            }
-        }
-    }
-    Ok(out)
+/// `batch` (entries with their copies and occurrences) as handed, each entry with what `want`
+/// and `entry_stat` ask ([`read_entries`](crate::walk::read_entries)).
+fn listed(ns: &Arc<dyn Namespace>, want: Want, entry_stat: bool, batch: Vec<(Found, u32)>) -> Result<Vec<Listed>> {
+    let (listed, done) = crate::walk::read_entries(ns, want, entry_stat, batch);
+    done?;
+    Ok(listed)
 }
 
-/// An open stream of a file ([`FsHandle::open`]): [`io::Read`] and [`io::Seek`] from its own
-/// position, [`read_at`](File::read_at) at any offset (from any thread), and
-/// [`copy_range`](File::copy_range) to hand a whole range on with reads ahead.
+/// A handle of an open stream of a file ([`FsHandle::open`], [`ReadAhead::open`]):
+/// [`io::Read`] and [`io::Seek`] from its own position, [`read_at`](File::read_at) at any
+/// offset (from any thread), and [`copy_range`](File::copy_range) to hand a whole range on with
+/// reads ahead. Every read of its bytes carries its [`ReadContext`];
+/// [`with_read_context`](File::with_read_context) makes another handle of the same opened
+/// stream with another.
+///
+/// Every read of a handle follows one rule. Bytes a read-ahead's batch read of the stream are
+/// served from memory, to any handle. Else, when the stream's bytes are left to a batch
+/// ([`ReadAhead::open`]) and the handle carries the read-ahead's
+/// [`read_context`](ReadAheadOptions::read_context), the read runs that batch first. Else the
+/// stream is read from the volume, through its reader, opened (one read of its record) the
+/// first time it is needed when [`ReadAhead::open`] handed the file without one.
 pub struct File {
-    reader: Box<dyn FileReader>,
-    stat: Stat,
+    /// What opening found, shared by every handle of the stream.
+    opened: Arc<Opened>,
     pos: u64,
     /// Pieces [`copy_range`](File::copy_range) reads at once: the volume's queue depth.
     ahead: usize,
+    /// What every read of the handle's bytes carries.
+    ctx: ReadContext,
     /// The file's token: [`open`](FsHandle::open)'s `cancel` with its handle's. Every read runs
     /// under it and the call's own; [`io::Read`] under it alone.
     cancel: Option<CancelToken>,
 }
 
+/// An opened stream, shared by its handles: its [`Stat`], its memo, its reader (opened at
+/// once by [`FsHandle::open`], when first needed otherwise), the bytes a batch read of it, and
+/// the batch left to read them.
+struct Opened {
+    /// What its reader is opened from.
+    ns: Arc<dyn Namespace>,
+    node: NodeId,
+    stream: StreamId,
+    stat: Stat,
+    /// Units its reads decoded in part, for its reads after, whichever handle makes them:
+    /// every read through the reader goes through [`File::read_jobs`], which uses it.
+    memo: UnitMemo,
+    reader: OnceLock<Box<dyn FileReader>>,
+    /// The bytes a batch read of the stream (`Some`); `None` once known not to come from one.
+    /// Unset while a batch may still read them.
+    data: OnceLock<Option<Arc<[u8]>>>,
+    /// The batch to read the stream with, not run yet.
+    pending: Mutex<Option<crate::ahead::Pending>>,
+}
+
+impl Opened {
+    /// Stream `stream` of `node` of `fs`, its stat `stat`: nothing opened or read yet.
+    fn new(fs: &FsHandle, node: NodeId, stream: StreamId, stat: Stat) -> Opened {
+        Opened {
+            ns: fs.ns.clone(),
+            node,
+            stream,
+            stat,
+            memo: UnitMemo::new(),
+            reader: OnceLock::new(),
+            data: OnceLock::new(),
+            pending: Mutex::new(None),
+        }
+    }
+}
+
+/// A guest's configuration read at offsets ([`guest`](crate::guest)'s search).
+impl fs_inspect_guest::ConfigFile for File {
+    fn size(&self) -> u64 {
+        File::size(self)
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), None, || self.read_jobs(&mut [(offset, buf)], 1))
+    }
+}
+
 impl std::fmt::Debug for File {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("File").field("size", &self.reader.len()).field("pos", &self.pos).finish()
+        f.debug_struct("File").field("size", &self.size()).field("pos", &self.pos).finish()
     }
 }
 
 impl File {
+    /// A handle of `opened` (a stream of a file of `fs`) whose reads carry `ctx`, under the
+    /// token of the call making it.
+    fn of(fs: &FsHandle, opened: Opened, ctx: ReadContext) -> File {
+        let cancel = fs_inspect_io::cancel::call_token();
+        File { opened: Arc::new(opened), pos: 0, ahead: fs.queue_depth(), ctx, cancel }
+    }
+
+    /// The main stream of `node` of `fs`, `data`, read by a batch with its stat `stat`.
+    pub(crate) fn of_data(fs: &FsHandle, node: NodeId, stat: Stat, data: Arc<[u8]>, ctx: ReadContext) -> File {
+        let opened = Opened::new(fs, node, StreamId::MAIN, stat);
+        let _ = opened.data.set(Some(data));
+        File::of(fs, opened, ctx)
+    }
+
+    /// The main stream of `node` of `fs`, its bytes left to `pending`. Its stat is `stat`, a
+    /// listing's; without one (a listing of entry stats) its record is read now, for its stat.
+    pub(crate) fn of_batch(
+        fs: &FsHandle,
+        node: NodeId,
+        stat: Option<Stat>,
+        pending: crate::ahead::Pending,
+        ctx: ReadContext,
+    ) -> Result<File> {
+        let opened = match stat {
+            Some(stat) => Opened::new(fs, node, StreamId::MAIN, stat),
+            None => fs.open_stream(node, StreamId::MAIN)?,
+        };
+        *crate::ahead::lock(&opened.pending) = Some(pending);
+        Ok(File::of(fs, opened, ctx))
+    }
+
+    /// The bytes a batch read of the stream, the pending batch run first when this handle
+    /// carries its context; `None`: read them through the reader. Under the calls' tokens.
+    fn batch_data(&self) -> Result<Option<&[u8]>> {
+        let o = &*self.opened;
+        if let Some(d) = o.data.get() {
+            return Ok(d.as_deref());
+        }
+        let mut pending = crate::ahead::lock(&o.pending);
+        // Read by a batch this one waited for.
+        if let Some(d) = o.data.get() {
+            return Ok(d.as_deref());
+        }
+        let Some(batch) = pending.take_if(|p| *p.context() == self.ctx) else { return Ok(None) };
+        match batch.run() {
+            Ok(got) => {
+                let _ = o.data.set(got);
+                Ok(o.data.get().and_then(|d| d.as_deref()))
+            }
+            // Cancelled: the next read that may runs it again.
+            Err(e) => {
+                *pending = Some(batch);
+                Err(e)
+            }
+        }
+    }
+
+    /// The stream's reader, opened (a read of the node's record) when it is not yet.
+    fn reader(&self) -> Result<&dyn FileReader> {
+        let o = &*self.opened;
+        if let Some(r) = o.reader.get() {
+            return Ok(&**r);
+        }
+        let r = o.ns.clone().open(o.node, o.stream)?;
+        debug_assert!(o.stream != StreamId::MAIN || r.len() == o.stat.size, "the stat's size is the stream's");
+        // Another handle opening it at once: one of the readers is kept.
+        Ok(&**o.reader.get_or_init(|| r))
+    }
+
+    /// `reads` (not overlapping) filled, units decoding `depth` at once, with the stream's
+    /// memo and the handle's context: the one way the file is read. A read past the end is
+    /// [`ErrorKind::InvalidArgument`](crate::ErrorKind).
+    fn read_jobs(&self, reads: &mut [(u64, &mut [u8])], depth: usize) -> Result<()> {
+        if let Some(data) = self.batch_data()? {
+            for (at, buf) in reads.iter_mut() {
+                let src =
+                    usize::try_from(*at).ok().and_then(|at| data.get(at..at.checked_add(buf.len())?)).ok_or_else(
+                        || Error::invalid_argument(format!("a read at {at} past a {}-byte stream", data.len())),
+                    )?;
+                buf.copy_from_slice(src);
+            }
+            return Ok(());
+        }
+        read_jobs(self.reader()?, &self.opened.memo, reads, depth, &self.ctx)
+    }
+
+    /// Another handle of the same opened stream, whose reads of the bytes carry `ctx`: nothing
+    /// is opened again, and the handles share the stream's decoded units and the bytes a batch
+    /// read of it. It starts at offset 0, under the file's token.
+    pub fn with_read_context(&self, ctx: ReadContext) -> File {
+        File { opened: self.opened.clone(), pos: 0, ahead: self.ahead, ctx, cancel: self.cancel.clone() }
+    }
+
+    /// Up to `buf.len()` bytes from `offset` with the file's memo; how many.
+    fn read_some(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let n = self.size().saturating_sub(offset).min(buf.len() as u64) as usize;
+        if n > 0 {
+            self.read_jobs(&mut [(offset, &mut buf[..n])], 1)?;
+        }
+        Ok(n)
+    }
+
     /// Reads of the stream worth having in flight at once, as
     /// [`copy_range`](Self::copy_range) has: its volume's queue depth (1 without a volume).
     pub fn queue_depth(&self) -> usize {
         self.ahead
     }
 
-    /// The stream's size in bytes.
+    /// The stream's size in bytes: its reader's length, or before a reader is opened, the
+    /// main stream's size its [`stat`](Self::stat) gives.
     pub fn size(&self) -> u64 {
-        self.reader.len()
+        match self.opened.reader.get() {
+            Some(r) => r.len(),
+            None => self.opened.stat.size,
+        }
     }
 
     /// Up to `buf.len()` bytes from `offset`; how many (0 at the end).
     pub fn read_at(&self, offset: u64, buf: &mut [u8], cancel: Option<&CancelToken>) -> Result<usize> {
-        fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || self.reader.read_at(offset, buf))
+        fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || self.read_some(offset, buf))
     }
 
-    /// The file's [`Stat`], read when it was opened.
+    /// The file's [`Stat`]: from the read of its record that opened it, or the one its
+    /// [`ReadAhead::open`]'s listing or batch read.
     pub fn stat(&self) -> &Stat {
-        &self.stat
+        &self.opened.stat
     }
 
     /// Where the stream's bytes are: data, zeros, holes, and ranges held elsewhere, in order,
     /// covering the stream, neighbours of a kind merged (what `lseek(SEEK_DATA)` and a sparse
-    /// copy need).
+    /// copy need). It needs the stream's reader, opened here when it is not yet.
     pub fn extents(&self, cancel: Option<&CancelToken>) -> Result<Vec<FileExtent>> {
         fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || {
             let mut out: Vec<FileExtent> = Vec::new();
-            for s in self.reader.segments()? {
+            for s in self.reader()?.segments(&self.ctx)? {
                 let kind = match s.kind {
                     SegmentKind::Zero { .. } => ExtentKind::Zero,
                     SegmentKind::Hole => ExtentKind::Hole,
@@ -1000,20 +1225,46 @@ impl File {
         })
     }
 
-    /// Bytes [`copy_range`](Self::copy_range) reads in one piece, at most: pieces end on
+    /// Bytes [`copy_range`](Self::copy_range) hands in one piece, at most: pieces end on
     /// multiples of it in the stream, so a compressed unit of a power-of-two size up to it is
     /// decoded by one piece only.
     /// cbindgen:ignore
-    pub const PIECE: u64 = 1 << 20;
-    /// Bytes [`copy_range`](Self::copy_range) has read ahead at most.
+    pub const PIECE: u64 = fs_inspect_core::read::PIECE;
+    /// Bytes [`copy_range`](Self::copy_range) has read ahead at most: two windows of half
+    /// as many, each read as one [`read_ranges`](Self::read_ranges).
     /// cbindgen:ignore
     pub const AHEAD_BYTES: u64 = 16 << 20;
 
+    /// Each of `reads` filled from the stream at its offset, as many `read_at`s reading it
+    /// whole would fill it: a vectored read. The reads may come in any order but must not
+    /// overlap, and each must lie within the stream
+    /// ([`ErrorKind::InvalidArgument`](crate::ErrorKind) otherwise, before anything is read).
+    /// They are planned together from how the stream is stored: holes and zeros are not read,
+    /// and the volume bytes of them all (an encoded unit's stored bytes too) reach the volume's
+    /// source as one [`read_batch`](fs_inspect_io::BlockSource::read_batch) carrying the
+    /// file's context, so a source that plans many reads together sees them at once (a call
+    /// of more than 1 MiB times the queue depth as several batches of about that size). Each
+    /// encoded unit is decoded once, up to [`queue_depth`](Self::queue_depth) at once. Absent
+    /// data fails it, as a read does. On an error, no read's bytes are promised.
+    pub fn read_ranges(&self, reads: &mut [(u64, &mut [u8])], cancel: Option<&CancelToken>) -> Result<()> {
+        fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || {
+            let mut spans: Vec<(u64, u64)> = (reads.iter())
+                .filter(|(_, b)| !b.is_empty())
+                .map(|(at, b)| (*at, at.saturating_add(b.len() as u64)))
+                .collect();
+            spans.sort_unstable();
+            if let Some(w) = spans.windows(2).find(|w| w[1].0 < w[0].1) {
+                return Err(Error::invalid_argument(format!("reads at {} and {} of a stream overlap", w[0].0, w[1].0)));
+            }
+            self.read_jobs(reads, self.ahead)
+        })
+    }
+
     /// Bytes `range` (cut at the end of the stream) through `sink(offset, bytes)`, in order, in
-    /// pieces of at most [`PIECE`](Self::PIECE) bytes, with up to the volume's queue depth of
-    /// pieces read at once (on helper threads) ahead of the one handed: what serving or
-    /// copying a stream reads with, rather than [`read_at`](Self::read_at) a piece at a time.
-    /// Holes are handed as zeros. A piece that cannot be read (a cloud file's range not on the
+    /// pieces of at most [`PIECE`](Self::PIECE) bytes, read a window at a time as one
+    /// [`read_ranges`](Self::read_ranges), the next window read (on a helper thread) while one
+    /// is handed: what serving or copying a stream reads with, rather than
+    /// [`read_at`](Self::read_at) a piece at a time. Holes are handed as zeros. A piece that cannot be read (a cloud file's range not on the
     /// volume: [`available`](Self::available)) ends the copy when its turn comes, the pieces
     /// before it handed; so do a cancel and an error of `sink`. The bytes handed.
     pub fn copy_range(
@@ -1023,10 +1274,21 @@ impl File {
         cancel: Option<&CancelToken>,
     ) -> Result<u64> {
         fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || {
-            let len = self.reader.len();
+            let len = self.size();
             let start = range.offset.min(len);
             let end = range.end().min(len);
-            copy_pieces(&*self.reader, &[ByteRange::new(start, end - start)], self.ahead, sink)
+            let range = ByteRange::new(start, end - start);
+            if let Some(data) = self.batch_data()? {
+                let mut total = 0;
+                for p in pieces(&[range]) {
+                    fs_inspect_io::cancel::check_call()?;
+                    let bytes = data.get(p.offset as usize..p.end() as usize).unwrap_or_default();
+                    sink(p.offset, bytes)?;
+                    total += p.length;
+                }
+                return Ok(total);
+            }
+            copy_pieces(self.reader()?, &self.opened.memo, &[range], self.ahead, &self.ctx, sink)
         })
     }
 
@@ -1035,18 +1297,21 @@ impl File {
     /// a small file read whole in the fewest round trips.
     pub(crate) fn read_whole(&self) -> Result<Vec<u8>> {
         fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), None, || {
-            let len = self.reader.len();
+            if let Some(data) = self.batch_data()? {
+                return Ok(data.to_vec());
+            }
+            let reader = self.reader()?;
+            let len = reader.len();
             let mut buf = vec![0u8; usize::try_from(len).map_err(|_| Error::limit(format!("a {len}-byte stream")))?];
-            let runs: Vec<ByteRange> = self
-                .reader
-                .segments()?
+            let runs: Vec<ByteRange> = reader
+                .segments(&self.ctx)?
                 .iter()
                 .filter(|s| s.logical < len && s.length > 0)
                 .map(|s| ByteRange::new(s.logical, s.length.min(len - s.logical)))
                 .collect();
             let work = |r: ByteRange| {
                 let mut got = vec![0u8; r.length as usize];
-                self.reader.read_exact_at(r.offset, &mut got).map(|()| (r.offset, got))
+                self.read_jobs(&mut [(r.offset, &mut got)], 1).map(|()| (r.offset, got))
             };
             // Unordered: each run fills its own part of `buf`, and a run much larger than the
             // others (most of a hive) does not hold them back.
@@ -1068,10 +1333,14 @@ impl File {
     /// Whether every byte of `range` is on the volume: no part of it is held elsewhere (a
     /// cloud file's dehydrated range, which reads fail with
     /// [`ErrorKind::ContentUnavailable`](crate::ErrorKind)). Checked before a response's
-    /// headers promise the content.
+    /// headers promise the content. Bytes a batch read are all there; otherwise it needs the
+    /// stream's reader, opened here when it is not yet.
     pub fn available(&self, range: ByteRange, cancel: Option<&CancelToken>) -> Result<bool> {
         fs_inspect_io::cancel::with_handle(self.cancel.as_ref(), cancel, || {
-            Ok(!self.reader.segments()?.iter().any(|s| {
+            if self.opened.data.get().is_some_and(Option::is_some) {
+                return Ok(true);
+            }
+            Ok(!self.reader()?.segments(&self.ctx)?.iter().any(|s| {
                 s.kind == SegmentKind::Absent && range.length > 0 && s.logical < range.end() && range.offset < s.end()
             }))
         })
@@ -1118,34 +1387,88 @@ pub(crate) fn pieces(ranges: &[ByteRange]) -> impl Iterator<Item = ByteRange> + 
     })
 }
 
+/// `reads` of the stream `reader` reads (within it, not overlapping) filled with its `memo`,
+/// units decoding `depth` at once.
+pub(crate) fn read_jobs(
+    reader: &dyn FileReader,
+    memo: &UnitMemo,
+    reads: &mut [(u64, &mut [u8])],
+    depth: usize,
+    ctx: &ReadContext,
+) -> Result<()> {
+    read_files(&mut [Job::of(reader, reads).memo(memo)], depth, ctx)
+}
+
 /// `ranges` (sorted, disjoint) of `reader` through `f(offset, bytes)`, in order, in pieces
-/// on the [`File::PIECE`] grid; up to `ahead` pieces (and [`File::AHEAD_BYTES`]) read at once
-/// on helper threads ahead of the one handed. A piece that cannot be read ends it when its
-/// turn comes; so does a cancel. The bytes handed.
+/// on the [`File::PIECE`] grid. They are read a window of half [`File::AHEAD_BYTES`] at a
+/// time, each window one [`read_ranges`](FileReader#method.read_ranges) with `memo` (units
+/// decoding `ahead` at once), on a helper thread with the next window read meanwhile. A window
+/// that does not read is read again a piece at a time, so a piece that cannot be read ends it
+/// when its turn comes, those before it handed; a cancel ends it too. The bytes handed.
 pub(crate) fn copy_pieces(
     reader: &dyn FileReader,
+    memo: &UnitMemo,
     ranges: &[ByteRange],
     ahead: usize,
+    ctx: &ReadContext,
     f: &mut dyn FnMut(u64, &[u8]) -> Result<()>,
 ) -> Result<u64> {
+    const WINDOW: u64 = File::AHEAD_BYTES / 2;
     let free = std::cell::RefCell::new(Vec::<Vec<u8>>::new());
-    let jobs = pieces(ranges).map(|p| (p, free.borrow_mut().pop().unwrap_or_default()));
-    let work = |(p, mut buf): (ByteRange, Vec<u8>)| {
-        buf.resize(p.length as usize, 0);
-        reader.read_exact_at(p.offset, &mut buf).map(|()| (p.offset, buf))
+    let mut all = pieces(ranges).peekable();
+    let windows = std::iter::from_fn(|| {
+        let first = all.next()?;
+        let mut window = vec![first];
+        let mut bytes = first.length;
+        while let Some(p) = all.next_if(|p| bytes + p.length <= WINDOW) {
+            bytes += p.length;
+            window.push(p);
+        }
+        Some((window, free.borrow_mut().pop().unwrap_or_default()))
+    });
+    let work = |(window, mut buf): (Vec<ByteRange>, Vec<u8>)| {
+        buf.resize(window.iter().map(|p| p.length as usize).sum(), 0);
+        // One read per run of touching pieces.
+        let mut runs: Vec<ByteRange> = Vec::new();
+        for p in &window {
+            match runs.last_mut() {
+                Some(r) if r.end() == p.offset => r.length += p.length,
+                _ => runs.push(*p),
+            }
+        }
+        let mut reads: Vec<(u64, &mut [u8])> = Vec::with_capacity(runs.len());
+        let mut rest = &mut buf[..];
+        for r in &runs {
+            let (dst, tail) = std::mem::take(&mut rest).split_at_mut(r.length as usize);
+            rest = tail;
+            reads.push((r.offset, dst));
+        }
+        let got = read_jobs(reader, memo, &mut reads, ahead, ctx);
+        (window, buf, got)
     };
-    let depth = ahead.min((File::AHEAD_BYTES / File::PIECE) as usize);
     let mut total = 0;
     fs_inspect_io::ahead::ordered::<_, _, Error>(
-        depth,
-        fs_inspect_io::ahead::HelperReads::Serial,
-        jobs,
+        2,
+        fs_inspect_io::ahead::HelperReads::Ahead,
+        windows,
         &work,
-        &mut |got: Result<(u64, Vec<u8>)>| {
-            fs_inspect_io::cancel::check_call()?;
-            let (off, buf) = got?;
-            f(off, &buf)?;
-            total += buf.len() as u64;
+        &mut |(window, mut buf, got): (Vec<ByteRange>, Vec<u8>, Result<()>)| {
+            let read = match got {
+                Ok(()) => true,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => false,
+            };
+            let mut at = 0usize;
+            for p in window {
+                fs_inspect_io::cancel::check_call()?;
+                let dst = &mut buf[at..at + p.length as usize];
+                if !read {
+                    read_jobs(reader, memo, &mut [(p.offset, &mut *dst)], 1, ctx)?;
+                }
+                f(p.offset, dst)?;
+                at += p.length as usize;
+                total += p.length;
+            }
             free.borrow_mut().push(buf);
             Ok(())
         },
@@ -1158,7 +1481,7 @@ pub(crate) fn copy_pieces(
 /// readers retry).
 impl io::Read for File {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = with_bound(self.cancel.as_ref(), || self.reader.read_at(self.pos, buf)).map_err(io::Error::from)?;
+        let n = with_bound(self.cancel.as_ref(), || self.read_some(self.pos, buf)).map_err(io::Error::from)?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -1171,7 +1494,7 @@ impl io::Seek for File {
                 self.pos = o;
                 return Ok(o);
             }
-            io::SeekFrom::End(d) => self.reader.len().checked_add_signed(d),
+            io::SeekFrom::End(d) => self.size().checked_add_signed(d),
             io::SeekFrom::Current(d) => self.pos.checked_add_signed(d),
         };
         self.pos = base.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"))?;
@@ -1195,6 +1518,7 @@ mod tests {
     use super::*;
     use crate::testns::MemNs;
     use fs_inspect_io::CancelToken;
+    use fs_inspect_io::NO_CONTEXT;
     use std::sync::atomic::Ordering::SeqCst;
 
     #[test]
@@ -1548,7 +1872,7 @@ mod tests {
         // Names alone: the same order, so a position is the same entry either way.
         assert_eq!(ids(Want::NONE), [11, 12, 15]);
         // A driver that does not resume a listing refuses one from an entry.
-        let fails = ns.handle().ns.read_dir_after(root, &Name::new("a"), &mut |_| ControlFlow::Continue(()));
+        let fails = ns.handle().ns.read_dir_after(root, &Name::new("a"), &mut |_, _| ControlFlow::Continue(()));
         assert_eq!(fails.unwrap_err().kind(), crate::ErrorKind::Unsupported);
     }
 
@@ -1597,13 +1921,17 @@ mod tests {
         // Every file, the directory, a node that is not there.
         let mut nodes: Vec<NodeId> = (0..300).map(|i| NodeId::new(0, 100 + i)).collect();
         nodes.extend([NodeId::new(0, 10), NodeId::new(0, 2), NodeId::new(0, 999)]);
-        let got: Vec<(usize, Result<Vec<u8>>)> = fs.read_many(&nodes, None).collect();
+        let got: Vec<(usize, Result<Whole>)> = fs.read_many(&nodes, NO_CONTEXT, None).collect();
         assert_eq!(got.len(), 303);
         for (k, (i, r)) in got.iter().enumerate() {
             assert_eq!(*i, k);
+            if let Ok((stat, data)) = r {
+                assert_eq!((stat.node, stat.size), (nodes[k], data.len() as u64), "the stat of its record");
+            }
+            let r = r.as_ref().map(|(_, data)| data);
             match k {
-                0..300 => assert_eq!(r.as_ref().unwrap(), &want.nodes[&(100 + k as u64)].data),
-                300 => assert_eq!(r.as_ref().unwrap(), b"held in metadata"),
+                0..300 => assert_eq!(r.unwrap(), &want.nodes[&(100 + k as u64)].data),
+                300 => assert_eq!(r.unwrap(), b"held in metadata"),
                 301 => assert_eq!(r.as_ref().unwrap_err().kind(), crate::ErrorKind::IsADirectory),
                 _ => assert_eq!(r.as_ref().unwrap_err().kind(), crate::ErrorKind::NotFound),
             }
@@ -1613,12 +1941,12 @@ mod tests {
         assert!(reads <= 4, "{reads} reads");
         // Stopping early: dropped after the first.
         let before = counting.get().unwrap().stats().reads;
-        assert_eq!(fs.read_many(&nodes, None).next().unwrap().0, 0);
+        assert_eq!(fs.read_many(&nodes, NO_CONTEXT, None).next().unwrap().0, 0);
         assert!(counting.get().unwrap().stats().reads - before <= 1, "nothing read past the first");
         // A cancel: every file has it, nothing read.
         let token = CancelToken::new();
         token.cancel();
-        let got: Vec<(usize, Result<Vec<u8>>)> = fs.read_many(&nodes, Some(&token)).collect();
+        let got: Vec<(usize, Result<Whole>)> = fs.read_many(&nodes, NO_CONTEXT, Some(&token)).collect();
         assert_eq!(got.len(), 303);
         assert!(got.iter().enumerate().all(|(k, (i, r))| *i == k && r.as_ref().unwrap_err().is_cancelled()));
     }
@@ -1638,20 +1966,21 @@ mod tests {
         let fs = ns.handle();
         let mut nodes: Vec<NodeId> = (0..n).map(|i| NodeId::new(0, 10 + i)).collect();
         nodes.push(NodeId::new(0, 999_999));
-        let got: Vec<(usize, Result<Vec<u8>>)> = fs.read_many(&nodes, None).collect();
+        let got: Vec<(usize, Result<Whole>)> = fs.read_many(&nodes, NO_CONTEXT, None).collect();
         assert_eq!(got.len(), nodes.len());
         for (k, (i, content)) in got.iter().enumerate() {
             assert_eq!(*i, k);
+            let content = content.as_ref().map(|(_, data)| data);
             if k < n as usize {
-                assert_eq!(content.as_ref().unwrap(), &vec![b'x'; k % 9]);
+                assert_eq!(content.unwrap(), &vec![b'x'; k % 9]);
             } else {
-                assert_eq!(content.as_ref().unwrap_err().kind(), crate::ErrorKind::NotFound);
+                assert_eq!(content.unwrap_err().kind(), crate::ErrorKind::NotFound);
             }
         }
         assert_eq!((gauge.calls.load(SeqCst), gauge.most.load(SeqCst)), (3, 2), "three batches, two at once");
         // Dropped after the first item: at most the batches in flight were read.
         gauge.calls.store(0, SeqCst);
-        assert!(fs.read_many(&nodes, None).next().is_some());
+        assert!(fs.read_many(&nodes, NO_CONTEXT, None).next().is_some());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while gauge.running.load(SeqCst) > 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1723,23 +2052,69 @@ mod tests {
         assert_eq!(read(Want::STAT, 5), plain[5..]);
     }
 
+    /// A lookup gives an entry exactly as a listing with the same options does (the copy of
+    /// its stat its directory keeps, its info, occurrence 1), reading the records the listing
+    /// reads for it.
+    #[test]
+    fn a_lookup_gives_the_entry_as_listed() {
+        let mut m = MemNs::new();
+        m.file(1, "copy", 2, b"abc").file(1, "plain", 3, b"abc").file(1, "cloud", 4, b"abc").link(1, "link", 2);
+        m.node(2).dir_size = Some(99);
+        m.node(4).dir_size = Some(99);
+        m.node(4).cloud = true;
+        let read = m.infos_read.clone();
+        let fs = m.handle();
+        let root = NodeId::new(0, 1);
+        let reads = |f: &mut dyn FnMut()| {
+            read.lock().unwrap().clear();
+            f();
+            let mut r = read.lock().unwrap().clone();
+            r.sort_unstable();
+            r
+        };
+        let shown = |l: &Listed| {
+            let stat = l.info.as_ref().map(|i| i.as_ref().unwrap().stat.clone());
+            (l.entry.clone(), l.entry_stat.as_ref().map(|s| s.clone().unwrap()), stat, l.occurrence)
+        };
+        for opts in [
+            DirOptions::default(),
+            DirOptions::default().with_entry_stat(true),
+            DirOptions::default().with_want(Want::LINK).with_entry_stat(true),
+            DirOptions::default().with_want(Want::STAT),
+        ] {
+            let mut listed = Vec::new();
+            let by_listing = reads(&mut || listed = fs.dir(root, &opts, None).read(usize::MAX, None).unwrap());
+            let mut found = Vec::new();
+            let by_lookup = reads(&mut || {
+                for l in &listed {
+                    found.push(fs.lookup(root, &l.entry.name, &opts, None).unwrap().unwrap());
+                }
+            });
+            assert_eq!(listed.iter().map(shown).collect::<Vec<_>>(), found.iter().map(shown).collect::<Vec<_>>());
+            assert_eq!(by_lookup, by_listing, "{opts:?}");
+        }
+        let copy = fs.lookup(root, &Name::new("copy"), &DirOptions::default().with_entry_stat(true), None).unwrap();
+        assert_eq!(copy.unwrap().entry_stat.unwrap().unwrap().size, 99, "the directory's copy");
+    }
+
     #[test]
     fn lookup_and_resolve_take_escaped_names() {
         let mut ns = MemNs::new();
         ns.dir(1, r"a\b", 2).file(2, "x\ny", 3, b"data");
         let fs = ns.handle();
         let root = fs.resolve(RootId(0), "/", None).unwrap().node;
-        let e = fs.lookup(root, &Name::new(r"a\b"), None).unwrap().unwrap();
+        let names_only = DirOptions::default();
+        let e = fs.lookup(root, &Name::new(r"a\b"), &names_only, None).unwrap().unwrap().entry;
         assert_eq!((e.node, fs.stat(e.node, None).unwrap().kind), (NodeId::new(0, 2), NodeKind::Dir));
-        assert!(fs.lookup(root, &Name::new("none"), None).unwrap().is_none());
+        assert!(fs.lookup(root, &Name::new("none"), &names_only, None).unwrap().is_none());
         // A listing's text of each name, joined with `/`, finds the file.
         let dir = &names(&fs, root)[0];
         let file = &names(&fs, e.node)[0];
         let path = format!("/{}/{}", dir.escape(), file.escape());
         assert_eq!(path, r"/a\\b/x\u{000A}y");
         assert_eq!(fs.resolve(RootId(0), &path, None).unwrap().node, NodeId::new(0, 3));
-        let x = fs.lookup(e.node, &Name::unescape(&file.escape()).unwrap(), None).unwrap().unwrap();
-        assert_eq!(fs.stat(x.node, None).unwrap().size, 4);
+        let x = fs.lookup(e.node, &Name::unescape(&file.escape()).unwrap(), &names_only, None).unwrap().unwrap();
+        assert_eq!(fs.stat(x.entry.node, None).unwrap().size, 4);
         // `\` is not a separator; a bad escape is refused.
         assert_eq!(fs.resolve(RootId(0), r"\a", None).unwrap_err().kind(), crate::ErrorKind::InvalidArgument);
         assert_eq!(fs.resolve(RootId(0), r"/a\\b/nope", None).unwrap_err().kind(), crate::ErrorKind::NotFound);

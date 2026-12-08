@@ -61,6 +61,9 @@ const BUILT_BY_CALLERS: &[(&str, &str)] = &[
     ("PrevState", "trackers' contract: a tracker's tests build it"),
     ("SnapshotHints", "input: the caller's facts about a snapshot"),
     ("UsnPosition", "input: a hint of SnapshotHints"),
+    // The sources' contract (`BlockSource`, implemented by callers): what a source composer
+    // hands its inner source.
+    ("RunBuf", "sources' contract: a wrapping source builds the batch it hands on"),
 ];
 
 /// The methods of the handles that read which do no I/O, so take no cancel: getters of what the
@@ -76,10 +79,10 @@ const NO_IO: &[(&str, &str)] = &[
     ("File::size", "getter"),
     ("File::queue_depth", "getter"),
     ("File::stat", "getter"),
+    ("File::with_read_context", "another handle of what was opened"),
     ("DirCursor::dir", "getter"),
     ("DirCursor::position", "the cursor's position"),
     ("DirCursor::seek", "moves the cursor; the next read reads"),
-    ("ReadAhead::try_open", "settles from what is kept; `read` reads"),
     ("ReadAhead::is_kept", "state of the read-ahead"),
     ("ReadAhead::stats", "state of the read-ahead"),
     ("ReadAhead::forget", "drops kept content"),

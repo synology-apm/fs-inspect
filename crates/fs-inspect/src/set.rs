@@ -343,7 +343,8 @@ fs_inspect_io::named_enum! {
     /// Why something of a set cannot be read: a device's partitions (its partition table; the disk
     /// itself: an absent disk; a logical volume whose container lacks members), so none of its
     /// volumes is known; or a volume ([`CatalogState::Unreadable`](crate::catalog::CatalogState),
-    /// [`CatalogProblem`](crate::catalog::CatalogProblem)). The last two are a volume's only.
+    /// [`MountsProblem`](crate::catalog::MountsProblem)). [`Encrypted`](Self::Encrypted) is a
+    /// volume's only.
     pub enum DiskProblem ("disk problem") {
         /// Its structures are damaged (a partition table or a file system that does not read as
         /// one).
@@ -358,8 +359,6 @@ fs_inspect_io::named_enum! {
         MembersMissing = 4 => "members_missing",
         /// A volume whose file system is encrypted (BitLocker, LUKS, FileVault).
         Encrypted = 5 => "encrypted",
-        /// A volume a guest mounts on which no file system is recognized.
-        Unrecognized = 6 => "unrecognized",
     }
 }
 
@@ -402,14 +401,13 @@ impl DiskProblem {
 
     /// The error kind of the same meaning ([`Damaged`](Self::Damaged) is `Corrupt`,
     /// [`MembersMissing`](Self::MembersMissing) `Unavailable`, [`Encrypted`](Self::Encrypted)
-    /// `Unsupported`, [`Unrecognized`](Self::Unrecognized) `Format`).
+    /// `Unsupported`).
     pub const fn error_kind(self) -> ErrorKind {
         match self {
             DiskProblem::Damaged => ErrorKind::Corrupt,
             DiskProblem::DataMissing => ErrorKind::DataMissing,
             DiskProblem::Unsupported | DiskProblem::Encrypted => ErrorKind::Unsupported,
             DiskProblem::MembersMissing => ErrorKind::Unavailable,
-            DiskProblem::Unrecognized => ErrorKind::Format,
         }
     }
 }
@@ -454,8 +452,9 @@ struct SetInner {
 #[derive(Default)]
 struct Opened(std::sync::Mutex<std::collections::HashMap<VolumeIndex, OpenedCell>>);
 
-/// A volume opened, or why it does not open; nothing before it is opened.
-type OpenedCell = Arc<std::sync::Mutex<Option<Result<Volume>>>>;
+/// A volume opened, or the lasting error it does not open with
+/// ([`Settled`](fs_inspect_core::settled::Settled)); nothing before it is opened.
+type OpenedCell = Arc<fs_inspect_core::settled::Settled<Volume>>;
 
 impl Opened {
     fn cell(&self, index: VolumeIndex) -> OpenedCell {
@@ -1704,25 +1703,18 @@ impl DiskSet {
     /// [`Unavailable`](crate::ErrorKind::Unavailable), naming the missing members.
     ///
     /// A volume opens once per set: asked again, it is the same [`Volume`] (with what it has
-    /// read), or the same error for what its bytes hold ([`Scope::Unit`](crate::Scope::Unit));
-    /// a failing source or a cancel is tried again. A set reads its disks as they are when
-    /// it first reads them, as its layout and guest systems do: to read them as they are
-    /// later (after a freeze), open the disks again.
+    /// read), or the same error. Only an error that is not about the volume is tried again:
+    /// [`Io`](crate::ErrorKind::Io), [`PermissionDenied`](crate::ErrorKind::PermissionDenied),
+    /// [`NoSpace`](crate::ErrorKind::NoSpace), [`Cancelled`](crate::ErrorKind::Cancelled) and
+    /// [`ContentUnavailable`](crate::ErrorKind::ContentUnavailable). A set reads its disks as
+    /// they are when it first reads them, as its layout and guest systems do: to read them as
+    /// they are later (after a freeze), open the disks again.
     ///
     /// Volumes open from several threads at once: a catalog and the guest search open
     /// several at a time, so their round trips overlap.
     pub fn open_volume(&self, index: VolumeIndex, cancel: Option<&CancelToken>) -> Result<Volume> {
         fs_inspect_io::cancel::with_bound(cancel, || {
-            let cell = self.inner.opened.cell(index);
-            let mut kept = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(r) = &*kept {
-                return r.clone();
-            }
-            let r = self.open_volume_now(index);
-            if r.as_ref().map_or_else(|e| e.scope() == crate::Scope::Unit, |_| true) {
-                *kept = Some(r.clone());
-            }
-            r
+            self.inner.opened.cell(index).get_or_try_init(|| self.open_volume_now(index)).cloned()
         })
     }
 

@@ -69,4 +69,4 @@ fixed by the generator; other identifiers and times differ on every run.
 - `crates/fs-inspect/tests/guest.rs` (`linux_on_btrfs_subvolumes`: `fedora`;
   `linux_on_btrfs_default_subvolume`: `opensuse`): each subvolume mounts where the fstab says.
 - `crates/fs-inspect/tests/catalog.rs`, `crates/fs-inspect-py/tests/test_catalog.py`
-  (`fedora`): the catalog names each volume as the guest does.
+  (`fedora`): the catalog names each volume, `mounts` the mount it is shown at.

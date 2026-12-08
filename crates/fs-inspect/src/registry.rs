@@ -3,6 +3,7 @@
 use fs_inspect_core::{
     Confidence, Diagnostics, Driver, DriverContext, FsInfo, FsKind, Limits, Result, SNIFF_BYTES, Sniff,
 };
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{BlockSource, DynSource, HeadSource};
 use std::sync::Arc;
 
@@ -52,7 +53,7 @@ pub fn probe_volume(disk: &dyn BlockSource, start: u64, len: u64) -> Result<Opti
         return Ok(None);
     }
     let mut head = vec![0u8; n];
-    disk.read_exact_at(start, &mut head)?;
+    disk.read_exact_at(start, &mut head, NO_CONTEXT)?;
     let sniff = Sniff { head: &head, volume_size: len };
     let mut best: Option<(&'static Driver, FsKind, Confidence)> = None;
     for d in drivers() {

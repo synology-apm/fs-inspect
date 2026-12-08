@@ -13,6 +13,7 @@ use fs_inspect_core::{
     ByteRange, DiagCode, Diagnostics, DriverContext, Error, FsInfo, FsKind, Limits, Result, Role, Site,
 };
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use std::sync::Arc;
 
 /// Cluster size, cluster count and volume bytes from the boot sector; versions other than
@@ -88,7 +89,7 @@ impl RefsFs {
         let limits = ctx.limits.clone();
         let diag = ctx.diagnostics.clone();
         let integrity = ctx.integrity();
-        let head = src.read_vec(0, 512.min(src.size() as usize))?;
+        let head = src.read_vec(0, 512.min(src.size() as usize), NO_CONTEXT)?;
         let boot = BootSector::parse(&head)?;
         let (cluster, clusters, volume_bytes) = geometry(&boot)?;
         if !integrity.ok(Role::Validate, Site::new(StructureKind::RefsBootSector).at(0), || boot.checksum_ok.into()) {
@@ -131,8 +132,8 @@ impl RefsFs {
             diag,
             objects: std::sync::OnceLock::new(),
             object_pages: Arc::new(PageCache::holding(RefsFs::OBJECT_PAGES_BYTES)),
-            security: std::sync::OnceLock::new(),
-            log: std::sync::OnceLock::new(),
+            security: fs_inspect_core::settled::Settled::new(),
+            log: fs_inspect_core::settled::Settled::new(),
             listed: Default::default(),
         })
     }

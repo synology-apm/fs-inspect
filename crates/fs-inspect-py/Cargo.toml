@@ -19,8 +19,6 @@ doctest = false
 [features]
 # `fs_inspect._testing`: sources over the repository's `.fsbs` fixtures. Development builds only.
 testkit = ["dep:fs-inspect-testkit"]
-# Set by maturin (pyproject.toml): an extension module does not link libpython.
-extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 fs-inspect.workspace = true

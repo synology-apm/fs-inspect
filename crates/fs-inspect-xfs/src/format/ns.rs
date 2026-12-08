@@ -11,10 +11,10 @@
 //!   are [`NodeFlags::SYSTEM`]. A realtime file cannot be read (unsupported).
 //! - Symlinks keep their target in the data fork (local) or in blocks of their own (on v5
 //!   each with a 56-byte header, magic `XSLM`); device nodes their number in the data fork
-//!   (the SysV 14:18 form). Extended attributes: see [`attr`](crate::format::attr); ACLs are
-//!   listed as a mounted volume lists them to root: `trusted.SGI_ACL_*` in XFS's form, and
-//!   `system.posix_acl_*` converted to the POSIX ACL attribute form the other drivers give (and
-//!   [`Security`] gives).
+//!   (the SysV 14:18 form). Extended attributes: see [`attr`]; ACLs are listed as a mounted
+//!   volume lists them to root: `trusted.SGI_ACL_*` in XFS's form, and `system.posix_acl_*`
+//!   converted to the POSIX ACL attribute form the other drivers give (and [`Security`]
+//!   gives).
 //! - A regular file in local format is damaged (a mount refuses it too): opening it is
 //!   [`ErrorKind::Corrupt`](fs_inspect_core::ErrorKind::Corrupt).
 
@@ -24,18 +24,22 @@ use crate::format::fs::XfsFs;
 use crate::format::inode::{self, Dinode};
 use fs_inspect_core::RootId;
 use fs_inspect_core::StructureKind;
+use fs_inspect_core::ahead_infos::{InfosAhead, node_infos_ahead};
 use fs_inspect_core::bytes::{be_u32_at, be_u64_at};
-use fs_inspect_core::ns::kit;
+use fs_inspect_core::ns::{OpenReaders, kit};
 use fs_inspect_core::read::{ExtentReader, FileReader};
 use fs_inspect_core::{
-    ByteRange, DirEntry, Error, FileExtent, LinkTarget, Name, Namespace, NodeFlags, NodeId, NodeInfo, NodeKind, Result,
-    RootInfo, Security, Stat, StreamId, Times, Timestamp, UnixMode, Want, Xattr, XattrNs, acl,
+    ByteRange, DirEntry, EntryStat, Error, FileExtent, Found, InfoSink, LinkTarget, Name, Namespace, NodeFlags, NodeId,
+    NodeInfo, NodeKind, Result, RootInfo, Security, Stat, StreamId, Times, Timestamp, UnixMode, Want, Xattr, XattrNs,
+    acl,
 };
 use fs_inspect_core::{DirEntryExt, NodeInfoExt, RootInfoExt, StatExt, WantExt, XattrExt};
 use fs_inspect_core::{Role, Site};
 use fs_inspect_core::{TimesExt, UnixModeExt};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -53,23 +57,6 @@ const SYMLINK_MAGIC: u32 = 0x5853_4C4D;
 const SYMLINK_HDR: usize = 56;
 /// `XFS_DIR3_FT_WHITEOUT`, past the Linux order [`kit::kind_of_ftype`] knows.
 const FT_WHITEOUT: u8 = 8;
-
-/// Nodes whose inodes [`Namespace::node_infos`] reads together: enough for several runs
-/// (up to `BATCH_BYTES` each) read at once by the source's queue depth (200,000 inodes at
-/// 20 ms a read: 32 s at 256 per call, 10 s at 4096).
-const NODES_AT_ONCE: usize = 4096;
-
-/// What ends a batch of [`Namespace::node_infos`]: the caller broke, or a read error (a cancel).
-enum Stop {
-    Break,
-    Err(Error),
-}
-
-impl From<fs_inspect_core::SourceError> for Stop {
-    fn from(e: fs_inspect_core::SourceError) -> Stop {
-        Stop::Err(e.into())
-    }
-}
 
 /// The node kind of a directory entry's file type (`XFS_DIR3_FT_*`).
 fn kind_of_ftype(t: u8) -> Option<NodeKind> {
@@ -109,7 +96,7 @@ impl XfsFs {
     fn node(&self, node: NodeId) -> Result<(u64, Dinode, Vec<u8>)> {
         self.check_log()?;
         let ino = Self::ino(node)?;
-        let raw = self.source().read_vec(self.inode_byte(ino)?, self.inode_len())?;
+        let raw = self.source().read_vec(self.inode_byte(ino)?, self.inode_len(), NO_CONTEXT)?;
         Ok((ino, self.in_use(ino, &raw)?, raw))
     }
 
@@ -135,10 +122,7 @@ impl XfsFs {
         info.link = want.then(Want::LINK, || self.link(ino, d, raw));
         info.streams = want.then(Want::STREAMS, || Ok(kit::main_stream(info.stat.kind, info.stat.size)));
         info.names = want.then(Want::NAMES, || Err(Error::unsupported(format!("the names of xfs node {node}"))));
-        if want.contains(Want::OPEN) {
-            info.readers =
-                info.streams_to_open().into_iter().map(|s| (s, self.reader_of(node, ino, d, raw, s))).collect();
-        }
+        info.open_readers(want, |s| self.reader_of(node, ino, d, raw, s));
         Ok(info)
     }
 
@@ -310,7 +294,7 @@ impl XfsFs {
         for e in &extents {
             let phys = e.physical.ok_or_else(|| Error::corrupt("xfs symlink block without a location"))?;
             for k in 0..e.length / g.bs() {
-                let b = self.source().read_vec(phys + k * g.bs(), g.bs() as usize)?;
+                let b = self.source().read_vec(phys + k * g.bs(), g.bs() as usize, NO_CONTEXT)?;
                 let data = if g.v5() {
                     let site = Site::new(StructureKind::XfsSymlinkBlock).id(ino);
                     if be_u32_at(&b, 0)? != SYMLINK_MAGIC || !g.crc(Role::Validate, site, &b, 12) {
@@ -339,6 +323,70 @@ impl XfsFs {
 
 impl fs_inspect_core::sealed::Ns for XfsFs {}
 
+/// The read-ahead of [`Namespace::node_infos`]: each node's inode, by its byte offset. The root
+/// does not open while the log needs replay.
+struct Ahead<'n>(&'n Arc<XfsFs>);
+
+impl fs_inspect_core::sealed::Ahead for Ahead<'_> {}
+
+impl InfosAhead for Ahead<'_> {
+    type Ns = XfsFs;
+    type Root<'a>
+        = ()
+    where
+        Self: 'a;
+    type Block = u64;
+    type Batch<'a>
+        = HashMap<u64, Vec<u8>>
+    where
+        Self: 'a;
+
+    fn ns(&self) -> &Arc<XfsFs> {
+        self.0
+    }
+
+    fn root(&self, _: RootId) -> Result<()> {
+        self.0.check_log()
+    }
+
+    /// Each inode's byte offset; none for one not placed.
+    fn blocks(&self, _: &(), ids: &[u64], _: Want) -> Result<Vec<Vec<(u64, u64)>>> {
+        let len = self.0.inode_len() as u64;
+        Ok(ids
+            .iter()
+            .map(|&id| {
+                XfsFs::ino(NodeId::new(0, id))
+                    .and_then(|ino| self.0.inode_byte(ino))
+                    .map(|at| vec![(at, len)])
+                    .unwrap_or_default()
+            })
+            .collect())
+    }
+
+    /// The inodes read in disk order, close ones together.
+    fn read(&self, _: &(), blocks: &[u64]) -> Result<HashMap<u64, Vec<u8>>> {
+        let len = self.0.inode_len();
+        let items = blocks.iter().map(|&at| (at, len as u64, at)).collect();
+        let mut got = HashMap::with_capacity(blocks.len());
+        read_runs::<_, Error>(&**self.0.source(), NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |at, raw| {
+            if let Some(raw) = raw {
+                got.insert(at, raw.to_vec());
+            }
+            Ok(())
+        })?;
+        Ok(got)
+    }
+
+    fn info(&self, _: &(), batch: &HashMap<u64, Vec<u8>>, node: NodeId, want: Want) -> Result<NodeInfo> {
+        let fs = self.0;
+        let read = XfsFs::ino(node).ok().and_then(|ino| Some((ino, batch.get(&fs.inode_byte(ino).ok()?)?)));
+        match read {
+            Some((ino, raw)) => fs.in_use(ino, raw).and_then(|d| fs.info_of(node, ino, &d, raw, want)),
+            None => fs.info_alone(node, want),
+        }
+    }
+}
+
 impl Namespace for XfsFs {
     fn ids_in_record_order(&self) -> bool {
         true
@@ -354,66 +402,25 @@ impl Namespace for XfsFs {
         self.info_alone(node, want.without(Want::OPEN))
     }
 
-    /// The inodes of `NODES_AT_ONCE` nodes at a time read together in disk order (an inode's
-    /// number is its place, and those of one chunk are contiguous), readers built from the
+    /// In inode order (an inode's number is its place, and those of one chunk are
+    /// contiguous), a batch's inodes read together ([`InfosAhead`]), readers built from the
     /// inodes read. A node not placed or not read with the others is read alone.
-    fn node_infos(
-        self: Arc<Self>,
-        nodes: &[NodeId],
-        want: Want,
-        f: &mut dyn FnMut(usize, Result<NodeInfo>) -> ControlFlow<()>,
-    ) -> Result<()> {
-        if self.check_log().is_err() {
-            for (i, &node) in nodes.iter().enumerate() {
-                if f(i, self.info_alone(node, want)).is_break() {
-                    break;
-                }
-            }
-            return Ok(());
-        }
-        let len = self.inode_len();
-        for (k, chunk) in nodes.chunks(NODES_AT_ONCE).enumerate() {
-            let mut items = Vec::with_capacity(chunk.len());
-            for (j, &node) in chunk.iter().enumerate() {
-                let i = k * NODES_AT_ONCE + j;
-                match Self::ino(node).and_then(|ino| Ok((ino, self.inode_byte(ino)?))) {
-                    Ok((ino, at)) => items.push((at, len as u64, (i, node, ino))),
-                    Err(_) if f(i, self.info_alone(node, want)).is_break() => return Ok(()),
-                    Err(_) => {}
-                }
-            }
-            let r = read_runs::<_, Stop>(
-                &**self.source(),
-                plan(items, BATCH_BYTES, GAP_BYTES),
-                &mut |(i, node, ino), raw| {
-                    let info = match raw {
-                        Some(raw) => self.in_use(ino, raw).and_then(|d| self.info_of(node, ino, &d, raw, want)),
-                        None => self.info_alone(node, want),
-                    };
-                    if f(i, info).is_break() { Err(Stop::Break) } else { Ok(()) }
-                },
-            );
-            match r {
-                Ok(()) => {}
-                Err(Stop::Break) => return Ok(()),
-                Err(Stop::Err(e)) => return Err(e),
-            }
-        }
-        Ok(())
+    fn node_infos(self: Arc<Self>, nodes: &[NodeId], want: Want, sink: &mut InfoSink<'_>) -> Result<()> {
+        node_infos_ahead(&Ahead(&self), nodes, want, sink)
     }
 
-    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()> {
         let (ino, d, raw) =
             self.dir_node(dir)?.ok_or_else(|| Error::invalid_argument(format!("xfs node {dir} is not a directory")))?;
         self.dir(ino, &d, &raw, &mut |e| {
-            if e.name == b"." || e.name == b".." { ControlFlow::Continue(()) } else { f(self.entry(&e)) }
+            if e.name == b"." || e.name == b".." { ControlFlow::Continue(()) } else { f(self.entry(&e), None) }
         })
     }
 
     /// Through the directory's hash index (see the `dir` module).
-    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
         let Some((ino, d, raw)) = self.dir_node(dir)? else { return Ok(None) };
-        self.dir_lookup(ino, &d, &raw, name)
+        Ok(self.dir_lookup(ino, &d, &raw, name)?.map(|e| (e, None)))
     }
 
     fn read_xattr(&self, node: NodeId, name: &Name) -> Result<Option<Vec<u8>>> {
@@ -455,7 +462,7 @@ mod tests {
     /// All of a reader's bytes.
     fn bytes(r: &dyn FileReader) -> Vec<u8> {
         let mut b = vec![0; r.len() as usize];
-        r.read_exact_at(0, &mut b).unwrap();
+        r.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         b
     }
 
@@ -463,10 +470,14 @@ mod tests {
     fn same_as_alone(fs: &Arc<XfsFs>, nodes: &[NodeId]) {
         let mut got: Vec<Option<Result<NodeInfo>>> = nodes.iter().map(|_| None).collect();
         fs.clone()
-            .node_infos(nodes, Want::ALL | Want::OPEN, &mut |i, r| {
-                assert!(got[i].replace(r).is_none(), "node {i} twice");
-                ControlFlow::Continue(())
-            })
+            .node_infos(
+                nodes,
+                Want::ALL | Want::OPEN,
+                &mut InfoSink::new(&mut |i, r| {
+                    assert!(got[i].replace(r).is_none(), "node {i} twice");
+                    ControlFlow::Continue(())
+                }),
+            )
             .unwrap();
         for (&node, got) in nodes.iter().zip(got) {
             let got = got.unwrap_or_else(|| panic!("node {node} not given"));
@@ -507,7 +518,7 @@ mod tests {
         let mut seen = 0;
         while let Some(dir) = dirs.pop() {
             let mut entries = Vec::new();
-            fs.read_dir(dir, &mut |e| {
+            fs.read_dir(dir, &mut |e, _| {
                 entries.push(e);
                 ControlFlow::Continue(())
             })
@@ -552,10 +563,14 @@ mod tests {
         assert_eq!(ok, 299);
         let mut calls = 0;
         fs.clone()
-            .node_infos(&nodes, Want::ALL, &mut |_, _| {
-                calls += 1;
-                ControlFlow::Break(())
-            })
+            .node_infos(
+                &nodes,
+                Want::ALL,
+                &mut InfoSink::new(&mut |_, _| {
+                    calls += 1;
+                    ControlFlow::Break(())
+                }),
+            )
             .unwrap();
         assert_eq!(calls, 1);
     }
@@ -571,10 +586,14 @@ mod tests {
         same_as_alone(&fs, &nodes[..20]);
         let mut calls = 0;
         fs.clone()
-            .node_infos(&nodes, Want::ALL, &mut |_, _| {
-                calls += 1;
-                ControlFlow::Break(())
-            })
+            .node_infos(
+                &nodes,
+                Want::ALL,
+                &mut InfoSink::new(&mut |_, _| {
+                    calls += 1;
+                    ControlFlow::Break(())
+                }),
+            )
             .unwrap();
         assert_eq!(calls, 1);
         // An external log not given: nothing is answered either.
@@ -582,6 +601,63 @@ mod tests {
         w.external = true;
         let fs = XfsFs::open(Arc::new(MemSource::new(w.render())), &DriverContext::default()).unwrap();
         assert!(fs.check_log().unwrap_err().to_string().contains("without its external log"));
+    }
+
+    /// A cancel ends the call, its first log check included.
+    #[test]
+    fn a_cancel_ends_node_infos() {
+        use fs_inspect_io::cancel::{CancelSource, CancelToken};
+        let (w, nodes) = many_files();
+        let token = CancelToken::new();
+        let src: DynSource = Arc::new(CancelSource::new(MemSource::new(w.render()), token.clone()));
+        let fs = Arc::new(XfsFs::open(src, &DriverContext::default()).unwrap());
+        token.cancel();
+        let got = fs.node_infos(
+            &nodes,
+            Want::ALL,
+            &mut InfoSink::new(&mut |_, info| {
+                assert!(!info.is_err_and(|e| e.is_cancelled()), "a cancel handed as a node's error");
+                ControlFlow::Continue(())
+            }),
+        );
+        assert!(got.unwrap_err().is_cancelled());
+    }
+
+    /// A cancelled first log check is not kept: the next call checks the log again.
+    #[test]
+    fn a_cancelled_log_check_is_checked_again() {
+        use fs_inspect_io::cancel::{CancelSource, CancelToken, with_bound};
+        let (w, nodes) = many_files();
+        let src: DynSource = Arc::new(CancelSource::new(MemSource::new(w.render()), CancelToken::new()));
+        let fs = Arc::new(XfsFs::open(src, &DriverContext::default()).unwrap());
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        let mut n = 0;
+        let mut count = |_, info: Result<NodeInfo>| {
+            assert!(!info.is_err_and(|e| e.is_cancelled()));
+            n += 1;
+            ControlFlow::Continue(())
+        };
+        let got =
+            with_bound(Some(&cancelled), || fs.clone().node_infos(&nodes, Want::ALL, &mut InfoSink::new(&mut count)));
+        assert!(got.unwrap_err().is_cancelled());
+        fs.clone().node_infos(&nodes, Want::ALL, &mut InfoSink::new(&mut count)).unwrap();
+        assert_eq!(n, nodes.len());
+        assert!(fs.log_state().unwrap().is_clean());
+    }
+
+    /// A consistency read under a cancel is cancelled, and the next call answers.
+    #[test]
+    fn a_cancelled_consistency_is_read_again() {
+        use fs_inspect_core::{Consistency, Filesystem};
+        use fs_inspect_io::cancel::{CancelSource, CancelToken, with_bound};
+        let (w, _) = many_files();
+        let src: DynSource = Arc::new(CancelSource::new(MemSource::new(w.render()), CancelToken::new()));
+        let fs = XfsFs::open(src, &DriverContext::default()).unwrap();
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert!(with_bound(Some(&cancelled), || fs.consistency()).unwrap_err().is_cancelled());
+        assert_eq!(fs.consistency().unwrap(), Consistency::Clean);
     }
 
     /// A batch reads the inodes of a chunk together: far fewer reads than one per node.
@@ -602,7 +678,7 @@ mod tests {
         }
         let alone = counter.stats().since(&before).reads;
         let before = counter.stats();
-        fs.clone().node_infos(&nodes, want, &mut |_, _| ControlFlow::Continue(())).unwrap();
+        fs.clone().node_infos(&nodes, want, &mut InfoSink::new(&mut |_, _| ControlFlow::Continue(()))).unwrap();
         let batched = counter.stats().since(&before).reads;
         eprintln!("{} nodes: {alone} reads alone, {batched} batched", nodes.len());
         assert!(batched * 4 <= alone, "{batched} reads batched, {alone} alone");

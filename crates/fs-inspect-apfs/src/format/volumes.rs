@@ -65,6 +65,7 @@ impl Container {
             integrity: fs.integrity.clone(),
             omaps: fs.omaps.clone(),
             nodes: None,
+            leaves: None,
         };
         let sb = fs.superblock();
         let xid = sb.hdr.xid;

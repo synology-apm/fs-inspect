@@ -1,14 +1,13 @@
-//! The first stage of a catalog: what a set holds (the guest systems, the containers, each
-//! volume and its file system opened or why it cannot be), before anything is named.
+//! The first stage of a catalog: what a set holds (the containers, each volume and its file
+//! system opened or why it cannot be), before anything is named.
 
 use fs_inspect_io::ahead::HelperReads;
 
 use super::naming::{ApfsFacts, ApfsRole, PartitionFacts, VolumeFacts};
-use super::{CatalogDisk, CatalogProblem, CatalogState};
+use super::{CatalogDisk, CatalogState};
 use crate::DiskProblem;
 use crate::device::PartitionEntry;
 use crate::fs::{BrowseOptions, FsHandle, RootAccess, RootId, RootInfo};
-use crate::guest::Guest;
 use crate::set::{
     ContainerInfo, ContainerKind, DeviceRef, DiskIndex, DiskSet, Readability, VolumeEntry, VolumeIndex, VolumeLocation,
 };
@@ -18,14 +17,10 @@ use fs_inspect_core::{ByteRange, FsKind, Result, VolumeRole};
 pub(super) struct Scan {
     /// The volumes to list, in the set's order (an APFS container's roots one by one).
     pub found: Vec<Found>,
-    /// The guest systems and their mounts.
-    pub guest: Guest,
     /// Each container by the set's index.
     pub containers: Vec<Container>,
     /// The set's disks, by place.
     pub disks: Vec<CatalogDisk>,
-    /// What of the guest systems could not be read.
-    pub problems: Vec<CatalogProblem>,
 }
 
 /// A container of the set.
@@ -63,22 +58,10 @@ pub(super) enum Place {
 }
 
 /// What `set` holds. Every volume with a file system to browse is found, opened or with why it
-/// cannot be read; so is one a guest mounts whose file system is not recognized. A source that
-/// fails (a [`Scope::Source`] error) fails the scan: what it hides is not known to be absent.
+/// cannot be read. A source that fails (a [`Scope::Source`] error) fails the scan: what it hides
+/// is not known to be absent.
 pub(super) fn scan(set: &DiskSet) -> Result<Scan> {
     let disks = disks(set)?;
-    let (guest, problems) = match set.guest(None) {
-        Ok(g) => {
-            let unread = g.unread.iter().filter_map(|&(volume, kind)| {
-                Some(CatalogProblem::GuestUnread { volume, why: DiskProblem::of(kind)? })
-            });
-            (g.clone(), unread.collect())
-        }
-        Err(e) => match DiskProblem::of(e.kind()) {
-            Some(why) => (Guest::default(), vec![CatalogProblem::GuestUnknown(why)]),
-            None => return Err(e.context("reading the guest systems")),
-        },
-    };
     let infos = set.containers(None)?;
     let containers: Vec<Container> = infos
         .iter()
@@ -93,23 +76,16 @@ pub(super) fn scan(set: &DiskSet) -> Result<Scan> {
     let listed: Vec<Listed<'_>> = set
         .volumes(None)?
         .iter()
-        .map(|v| Listed {
-            v,
-            at: place_of(v),
-            mounted: guest.mounts.iter().any(|m| m.volume == v.index),
-            logical_volume: logical_volume(infos, v),
-        })
+        .map(|v| Listed { v, at: place_of(v), logical_volume: logical_volume(infos, v) })
         .collect();
     let opened = open_all(set, &listed)?;
-    Ok(Scan { found: opened.into_iter().flatten().collect(), guest, containers, disks, problems })
+    Ok(Scan { found: opened.into_iter().flatten().collect(), containers, disks })
 }
 
 /// A volume of the set to find, and what the set tells of it.
 struct Listed<'a> {
     v: &'a VolumeEntry,
     at: Place,
-    /// A guest mounts it.
-    mounted: bool,
     /// The name of the logical volume it is, if it is a whole one (LVM, LDM).
     logical_volume: Option<String>,
 }
@@ -133,9 +109,9 @@ fn open_all(set: &DiskSet, listed: &[Listed<'_>]) -> Result<Vec<Vec<Found>>> {
 
 /// A set volume's file system as a catalog lists it ([`open`]).
 pub(super) enum Opened {
-    /// Opened to browse: its label, the bytes it spans, and the roots it shows (an APFS
-    /// container's volumes, else the default root first).
-    Open { label: Option<String>, size: u64, handle: Box<FsHandle>, roots: Vec<RootInfo> },
+    /// Opened to browse: its file system's kind and label, the bytes it spans, and the roots it
+    /// shows (an APFS container's volumes, else the default root first).
+    Open { fs_kind: FsKind, label: Option<String>, size: u64, handle: Box<FsHandle>, roots: Vec<RootInfo> },
     /// It holds nothing to browse: no file system recognized, or one without files (raw,
     /// swap, an XFS log).
     Nothing,
@@ -155,15 +131,15 @@ pub(super) fn open(set: &DiskSet, v: &VolumeEntry, opts: &BrowseOptions) -> Resu
     {
         return Ok(Opened::Unreadable(problem));
     }
-    if !v.fs_kind.is_some_and(browsable) {
+    let Some(fs_kind) = v.fs_kind.filter(|&k| browsable(k)) else {
         return Ok(Opened::Nothing);
-    }
+    };
     let opened = set.open_volume(v.index, None).and_then(|vol| {
         let fs = &vol.info().fs;
         let (label, size) = (fs.label.clone(), fs.size);
         let handle = vol.browse(opts, None)?;
         let roots = handle.visible_roots(None)?;
-        Ok(Opened::Open { label, size, handle: Box::new(handle), roots })
+        Ok(Opened::Open { fs_kind, label, size, handle: Box::new(handle), roots })
     });
     match opened {
         Ok(o) => Ok(o),
@@ -211,10 +187,7 @@ fn volume(set: &DiskSet, listed: &Listed<'_>) -> Result<Vec<Found>> {
     };
     let (label, size, roots) = match open(set, v, &BrowseOptions::default())? {
         Opened::Open { label, size, roots, .. } => (label, size, roots),
-        // Listed only when a guest mounts it.
-        Opened::Nothing => {
-            return Ok(if listed.mounted { vec![base(DiskProblem::Unrecognized)] } else { Vec::new() });
-        }
+        Opened::Nothing => return Ok(Vec::new()),
         Opened::Unreadable(why) => return Ok(vec![base(why)]),
     };
     if v.fs_kind == Some(FsKind::Apfs) {

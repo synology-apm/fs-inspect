@@ -16,7 +16,10 @@ compares by the value (``sync``): ``AsyncSetDisk.Present``'s ``device`` is an
 Iterators are async iterators (``async for entry in cursor``), each under its own token: a
 child of the ``cancel`` it was made with, cancelled when an await of its iteration is. What
 closes has ``aclose()`` (no ``close()``) and is an async context manager. No call blocks the
-event loop: what may wait (``AsyncDirCursor.seek``, ``AsyncReadAhead.forget``) is awaited.
+event loop: what may wait for a read is awaited (``AsyncDirCursor.seek`` too), and what is not
+(properties, methods such as ``AsyncReadAhead.forget``, a value's methods such as
+``Listing.order`` and ``Map.ranges``) waits for none, so a ``LoopSource`` of the loop reads
+meanwhile.
 A callback (``AsyncFs.export``'s ``progress``) is called on the event loop. The module's
 ``disk_id`` is that of ``fs_inspect``, awaited.
 
@@ -42,6 +45,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import weakref
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
@@ -86,18 +90,18 @@ __all__ = [
 ]
 
 
-_ON_LOOP_THREAD = "blocking fs-inspect call on the event loop thread"
-
-
 class LoopSource(Source):
     """The ``Source`` of an ``AsyncSource``: its coroutines run on ``loop``.
 
     fs-inspect calls a source from its own threads; each read is run on ``loop`` and waited
-    for there, so the loop must keep running while fs-inspect reads. A read fails
-    (``IoError``) once the loop stopped or closed, and while the loop's own thread is in a
-    blocking fs-inspect call, whatever that call reads: the loop runs no read before the call
-    returns, and the call may be waiting for one. On the loop's thread, use the async
-    classes. A failed read fails the call that made it.
+    for there, so the loop must keep running while fs-inspect reads. While a ``LoopSource`` of
+    ``loop`` lives, a sync fs-inspect call made on ``loop``'s thread that may wait for a read
+    (one that reads, or closes a directory cursor) raises ``RuntimeError`` before it starts,
+    whatever it reads: the loop would run no read before the call returns. On the loop's
+    thread, use the async classes. A read made while the loop is stopped or closed fails
+    (``IoError``), as does one the loop cancels (``asyncio.run`` cancels what is left on its
+    way out); a read under way waits for the loop to end it. A failed read fails the call that
+    made it. Every batch goes to the ``AsyncSource``'s ``read_batch``.
     """
 
     def __init__(self, source: AsyncSource, loop: asyncio.AbstractEventLoop) -> None:
@@ -105,9 +109,10 @@ class LoopSource(Source):
             raise TypeError(f"LoopSource reads an AsyncSource, not {type(source).__name__}")
         self._source = source
         self._loop = loop
+        _native._loop_source_opened(loop)  # type: ignore[attr-defined]
+        weakref.finalize(self, _native._loop_source_closed, loop)  # type: ignore[attr-defined]
         kind = type(source)
         self._has_ranges = kind.data_ranges is not AsyncSource.data_ranges
-        self._has_parts = kind.read_parts is not AsyncSource.read_parts
 
     @property
     def source(self) -> AsyncSource:
@@ -126,27 +131,24 @@ class LoopSource(Source):
     def queue_depth(self) -> int | None:
         return self._source.queue_depth
 
-    def read_into(self, offset: int, buf: memoryview, /) -> int:
-        return self._wait(lambda: self._source.read_into(offset, buf))
+    def read_into(self, offset: int, buf: memoryview, context: object, /) -> int:
+        return self._wait(lambda: self._source.read_into(offset, buf, context))
+
+    def read_batch(self, runs: list[tuple[int, memoryview, list[tuple[int, int]]]], context: object, /) -> None:
+        self._wait(lambda: self._source.read_batch(runs, context))
 
     def data_ranges(self, offset: int, length: int, /) -> list[tuple[int, int]] | None:
         if not self._has_ranges:
             return None
         return self._wait(lambda: self._source.data_ranges(offset, length))
 
-    def read_parts(self, offset: int, buf: memoryview, parts: list[tuple[int, int]], /) -> None:
-        if not self._has_parts:
-            super().read_parts(offset, buf, parts)
-            return
-        self._wait(lambda: self._source.read_parts(offset, buf, parts))
-
     def _wait(self, read: Callable[[], Awaitable[T]]) -> T:
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
-        if running is self._loop or _native._loop_blocked(self._loop):  # type: ignore[attr-defined]
-            raise IoError(_ON_LOOP_THREAD)
+        if running is self._loop:
+            raise IoError("a LoopSource read on its own event loop's thread")
         if self._loop.is_closed():
             raise IoError("the source's event loop is closed")
         if not self._loop.is_running():
@@ -161,19 +163,12 @@ class LoopSource(Source):
         except RuntimeError as e:
             coro.close()
             raise IoError("the source's event loop is closed") from e
-        # Waits until the read ends, also when fs-inspect cancels; gives up as the class says.
-        # Cancelling `fut` cancels the read's task even once it started (it fails only for a
-        # read that just ended, whose result the next wait returns); the buffer fs-inspect lent
+        # Waits until the read ends, also when fs-inspect cancels; the buffer fs-inspect lent
         # stays valid while the coroutine keeps a view of it.
-        while True:
-            try:
-                return fut.result(timeout=0.05)
-            except concurrent.futures.TimeoutError:
-                stopped = self._loop.is_closed() or not self._loop.is_running()
-                blocked = not stopped and _native._loop_blocked(self._loop)  # type: ignore[attr-defined]
-                if (stopped or blocked) and fut.cancel():
-                    why = _ON_LOOP_THREAD if blocked else "the source's event loop stopped"
-                    raise IoError(why) from None
+        try:
+            return fut.result()
+        except concurrent.futures.CancelledError:
+            raise IoError("the source's event loop cancelled the read") from None
 
 
 async def disk_id(

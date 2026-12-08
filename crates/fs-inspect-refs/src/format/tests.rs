@@ -9,6 +9,7 @@ use fs_inspect_core::{
     ByteRange, Confidence, CursorIter, DiagCode, Diagnostics, DriverContext, ErrorKind, Filesystem, FsKind, Result,
     SNIFF_BYTES, Sniff, VolumePath,
 };
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{BlockSource, DynSource};
 use proptest::prelude::*;
 use std::sync::Arc;
@@ -480,7 +481,7 @@ fn head_reads_through_extents() {
     let st = fs_inspect_core::ns::stat(&*ns, a.node).unwrap();
     let r = ns.clone().open(a.node, fs_inspect_core::StreamId::MAIN).unwrap();
     let mut h = vec![0u8; r.len() as usize];
-    r.read_exact_at(0, &mut h).unwrap();
+    r.read_exact_at(0, &mut h, NO_CONTEXT).unwrap();
     assert_eq!(h.len() as u64, st.size);
     assert_eq!((&h[..5], &h[3 * 4096..3 * 4096 + 4]), (&b"first"[..], &b"last"[..4]));
 }
@@ -659,26 +660,26 @@ fn namespace_lists_looks_up_and_stats() {
         ("tiny.txt", NodeKind::File),
     ];
     assert_eq!(names, want.map(|(n, k)| (n.to_string(), Some(k))));
-    let docs = ns.lookup(root, &Name::new("DOCS")).unwrap().unwrap();
+    let (docs, _) = ns.lookup(root, &Name::new("DOCS")).unwrap().unwrap();
     assert_eq!(
         (docs.node, fs_inspect_core::ns::stat(&*ns, docs.node).unwrap().kind),
         (NodeId::new(0, 0x701 << 32), NodeKind::Dir)
     );
-    let sub = ns.lookup(docs.node, &Name::new("sub")).unwrap().unwrap();
-    let moved = ns.lookup(sub.node, &Name::new("Moved.bin")).unwrap().unwrap();
+    let (sub, _) = ns.lookup(docs.node, &Name::new("sub")).unwrap().unwrap();
+    let (moved, _) = ns.lookup(sub.node, &Name::new("Moved.bin")).unwrap().unwrap();
     assert_eq!(moved.node.id >> 32, 0x701, "kept where it was created");
     assert_eq!(fs.file_entry(moved.node).unwrap().dir, 0x701);
-    let tiny = ns.lookup(root, &Name::new("tiny.txt")).unwrap().unwrap();
+    let (tiny, _) = ns.lookup(root, &Name::new("tiny.txt")).unwrap().unwrap();
     let st = fs_inspect_core::ns::stat(&*ns, tiny.node).unwrap();
     assert_eq!((st.kind, st.size), (NodeKind::File, 6));
     assert!(st.flags.contains(NodeFlags::INLINE));
     let r = ns.clone().open(tiny.node, StreamId::MAIN).unwrap();
     let mut b = vec![0u8; 6];
-    r.read_exact_at(0, &mut b).unwrap();
+    r.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
     assert_eq!(b, b"hello\n");
     assert!(ns.lookup(tiny.node, &Name::new("x")).unwrap().is_none());
     assert!(ns.lookup(root, &Name::new("nothing")).unwrap().is_none());
-    let err = ns.read_dir(tiny.node, &mut |_| std::ops::ControlFlow::Continue(())).unwrap_err();
+    let err = ns.read_dir(tiny.node, &mut |_, _| std::ops::ControlFlow::Continue(())).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidArgument);
     assert_eq!(
         fs_inspect_core::ns::stat(&*ns, NodeId::new(0, 0x600 << 32 | 0xFFFF)).unwrap_err().kind(),

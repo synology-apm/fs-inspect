@@ -8,6 +8,7 @@
 //! read it is data too, with a warning.
 
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 
 /// What a partition keeps after its file system.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +42,7 @@ pub(crate) fn trailing_metadata(src: &DynSource, limit: u64, end: u64) -> Result
             return Ok(None);
         }
         let mut b = [0u8; 64];
-        src.read_exact_at(off, &mut b).map(|()| Some(b)).map_err(|e| e.to_string())
+        src.read_exact_at(off, &mut b, NO_CONTEXT).map(|()| Some(b)).map_err(|e| e.to_string())
     };
     let le = |b: &[u8; 64], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
     let be = |b: &[u8; 64], o: usize| u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);

@@ -51,7 +51,7 @@ check needs: [testing.md](docs/contributing/testing.md#commands).
 | `deps [CHECK...]` | `cargo deny check` (licenses, advisories, bans, sources) |
 | `coverage [--no-gate] [--clean] [--html] [--lcov PATH]` | Every test under branch coverage (the pinned nightly, cargo-llvm-cov), the files not fully covered, the gate `coverage-fail-under` of `[workspace.metadata.xtask]`; the HTML report when the gate fails or with `--html`. Each run rebuilds the workspace's crates; `--clean` the dependencies too |
 | `gen [WHAT...]` | Regenerate the generated files: `header` (`crates/fs-inspect-ffi/include/fs_inspect.h`), `bindings` (the Python binding's `__init__.py`, `_kinds.py`, `_errors.py`, `_aio.py`), `api` (`api/fs-inspect.txt`), `parity` (`api/parity.toml`'s pending marks), `notices` (`THIRD-PARTY-NOTICES.txt`, cargo-about, and the Python package's copies of it and `LICENSE`; the release commit runs it), `golden` (the golden files); all without WHAT |
-| `act [--job NAME]... [--rebuild]` | ci.yml's Linux jobs under act in Docker (`-j` for `--job`) |
+| `act [--job NAME]... [--rebuild]` | ci.yml's Linux jobs under act in Docker (`-j` for `--job`); `-j build`: release.yml's Linux build of the host's architecture, after the jobs it needs |
 | `dist [--target TRIPLE]` | The release archive of the CLI and the C library, with `LICENSE` and `THIRD-PARTY-NOTICES.txt` (`target/dist`) |
 | `update [--check]` | Move the workflows' action pins to their latest tags, then `cargo update`; `--check` only reports |
 | `python-binding [--python EXE]` | The Python binding built in a venv of its own and checked (pytest, mypy, stubtest, ruff); run it after changing `crates/fs-inspect-py` |

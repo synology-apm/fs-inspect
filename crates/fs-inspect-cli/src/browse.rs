@@ -128,11 +128,11 @@ pub fn ls(a: &LsArgs, opts: &OpenOptions) -> anyhow::Result<Option<DiskSet>> {
     let walker = fs.walker(dir.node, &walk, None)?;
     for batch in &walker {
         for w in batch? {
-            let j = entry_json(a.recursive.then_some(w.path.as_str()), &w.entry, w.info.as_ref())?;
+            let j = entry_json(a.recursive.then_some(w.path.as_str()), &w.listed.entry, w.listed.info.as_ref())?;
             writeln!(out, "{j}")?;
             // Not recursive: nothing entered (no stat of an entry whose kind is not listed).
             if !a.recursive {
-                walker.skip(w.entry.node);
+                walker.skip(w.listed.entry.node);
             }
         }
     }
@@ -312,9 +312,9 @@ pub fn tree(a: &TreeArgs, opts: &OpenOptions) -> anyhow::Result<Option<DiskSet>>
     let opts = WalkOptions::default().with_max_depth(a.max_depth).with_order(Order::Preorder);
     for batch in &fs.walker(dir.node, &opts, None)? {
         for w in batch? {
-            let kind = w.entry.kind.map_or("", kind_str);
+            let kind = w.listed.entry.kind.map_or("", kind_str);
             let mark = if kind == "dir" { "/" } else { "" };
-            if let Err(e) = writeln!(out, "{}{}{mark}", "  ".repeat(w.depth), w.entry.name.escape()) {
+            if let Err(e) = writeln!(out, "{}{}{mark}", "  ".repeat(w.depth), w.listed.id()) {
                 broken_pipe(e)?;
                 return Ok(Some(set));
             }

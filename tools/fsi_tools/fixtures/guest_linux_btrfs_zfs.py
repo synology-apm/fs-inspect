@@ -601,8 +601,8 @@ names it by.
 - `crates/fs-inspect/tests/guest.rs` (`linux_on_lvm_over_two_disks`): each volume mounts where
   the fstab says, whichever way it names it.
 - `crates/fs-inspect/tests/catalog.rs`, `crates/fs-inspect-ffi/tests/catalog.rs`,
-  `crates/fs-inspect-py/tests/test_catalog.py`: the catalog names each volume as the guest does;
-  the guest and the catalog through the C and Python APIs.
+  `crates/fs-inspect-py/tests/test_catalog.py`: the catalog names each volume, `mounts` the
+  mount it is shown at; the guest and the catalog through the C and Python APIs.
 - `crates/fs-inspect-py/tests/test_layout.py`, `crates/fs-inspect-py/tests/test_browse.py`
   (`lvm-disk1`): the layout of the disks; a name looked up on the EFI partition's FAT volume.
 """
@@ -651,7 +651,7 @@ id and the identifiers the guest names it by.
 - `crates/fs-inspect/tests/guest.rs` (`linux_on_btrfs_subvolumes`: `fedora`;
   `linux_on_btrfs_default_subvolume`: `opensuse`): each subvolume mounts where the fstab says.
 - `crates/fs-inspect/tests/catalog.rs`, `crates/fs-inspect-py/tests/test_catalog.py`
-  (`fedora`): the catalog names each volume as the guest does.
+  (`fedora`): the catalog names each volume, `mounts` the mount it is shown at.
 """
 
 README_ZFS = """# Linux guest on a ZFS root pool
@@ -692,7 +692,7 @@ each value's source) as OpenZFS reported it before export.
 - `crates/fs-inspect/tests/guest.rs` (`linux_on_zfs`): the datasets mount at their
   `mountpoint`, the legacy one where the fstab says.
 - `crates/fs-inspect/tests/catalog.rs`, `crates/fs-inspect-py/tests/test_catalog.py`: the
-  catalog names each volume as the guest does.
+  catalog names each volume, `mounts` the mount it is shown at.
 """
 
 MAKERS = {"linux": make_linux, "btrfs": make_btrfs, "zfs": make_zfs}

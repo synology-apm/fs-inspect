@@ -1,13 +1,15 @@
 //! Checks that the tables of docs/design/reference.md match the code.
 //!
 //! - The error table: one row per `ErrorKind`, in status order. Its scope is
-//!   `ErrorKind::scope`'s; its C status is the one `status_of` gives and the header defines.
+//!   `ErrorKind::scope`'s; its C status is the one the header defines, the one whose scope
+//!   `fs_inspect_status_scope` gives is the kind's.
 //!   The CLI column is checked by the CLI's tests.
 //! - The diagnostic table: each `DiagCode` with its C constant and value.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
-use crate::support::status_of;
 use fs_inspect::Named;
 use fs_inspect::{DiagCode, ErrorKind, Scope};
+use fs_inspect_ffi::fs_inspect_status_scope;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -65,7 +67,8 @@ fn the_documented_error_table_is_the_code() {
         };
         assert_eq!(scope, named, "{k:?}: scope");
         assert_eq!(header.get(&name), Some(&value), "{k:?}: {name} in the header");
-        assert_eq!(i64::from(status_of(k)), value, "{k:?}: status_of");
+        let status = i32::try_from(value).expect("a status");
+        assert_eq!(fs_inspect_status_scope(status), k.scope().code(), "{k:?}: fs_inspect_status_scope({name})");
     }
     assert!(rows.is_empty(), "rows for no kind: {rows:?}");
 }

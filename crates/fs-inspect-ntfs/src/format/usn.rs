@@ -5,6 +5,7 @@
 use crate::format::{AttrType, FileEntry, Frn, NtfsVolume, ParseError, Stream, StreamBody, system_records};
 use fs_inspect_core::bytes::{i64_at, slice, u16_at, u32_at, u64_at, utf16_at};
 use fs_inspect_core::{Error, ErrorKind};
+use fs_inspect_io::NO_CONTEXT;
 use serde::{Deserialize, Serialize};
 
 /// `USN_REASON_*` bits.
@@ -420,7 +421,7 @@ pub fn read_usn_range(
         }
         while pos < seg_end {
             let wlen = (window + max_rec as u64).min(seg_end - pos);
-            let buf = vol.read_stream(&jr.j, pos, wlen)?;
+            let buf = vol.read_stream(&jr.j, pos, wlen, NO_CONTEXT)?;
             let (new_pos, stop) = parse_window(&buf, pos, seg_end, pos + window, max_rec, &mut stats, visit);
             examined += new_pos.saturating_sub(pos);
             pos = new_pos.max(pos + 8);

@@ -41,13 +41,16 @@ use crate::format::files::{
 use crate::format::tree::TreeWalk;
 use fs_inspect_core::RootId;
 use fs_inspect_core::Scope;
+use fs_inspect_core::ahead_infos::{InfosAhead, node_infos_ahead};
 use fs_inspect_core::bytes::{slice, u16_at, u32_at, u64_at};
+use fs_inspect_core::ns::OpenReaders;
 use fs_inspect_core::range::{intersect, sort_coalesce, subtract};
 use fs_inspect_core::read::{ExtentReader, FileReader, MemReader};
 use fs_inspect_core::windows::reparse::{self, Reparse, kind_of_tag};
 use fs_inspect_core::{
-    ByteRange, DiagCode, DirEntry, Error, FileExtent, Hold, LinkTarget, Name, Namespace, NodeFlags, NodeId, NodeInfo,
-    NodeKind, Result, RootInfo, Security, Stat, StreamId, StreamInfo, Times, Timestamp, Want, WinAttrs,
+    ByteRange, DiagCode, DirEntry, EntryStat, Error, FileExtent, Found, Hold, InfoSink, LinkTarget, Name, Namespace,
+    NodeFlags, NodeId, NodeInfo, NodeKind, Result, RootInfo, Security, Stat, StreamId, StreamInfo, Times, Timestamp,
+    Want, WinAttrs,
 };
 use fs_inspect_core::{DirEntryExt, NodeInfoExt, RootInfoExt, StatExt, StreamInfoExt, TimestampExt, WantExt};
 use fs_inspect_core::{TimesExt, WinAttrsExt};
@@ -120,6 +123,11 @@ impl Listed {
         self.lock().records.get_mut(&(dir, id))?.take()
     }
 
+    /// Whether the record of file `id` of directory table `dir` is kept (not taken yet).
+    fn holds(&self, dir: u64, id: u64) -> bool {
+        matches!(self.lock().records.get(&(dir, id)), Some(Some(_)))
+    }
+
     /// Keep `walk` of directory table `dir`, stopped after the entry named `after`.
     fn pause(&self, dir: u64, after: Vec<u16>, walk: TreeWalk) {
         let mut l = self.lock();
@@ -144,6 +152,14 @@ enum Node {
     Dir(u64),
     /// A file: the directory table keeping its record and its file id there.
     File { dir: u64, id: u64 },
+}
+
+/// A cancel of `r`; any other error is left to the lookups, which meet it themselves.
+fn cancelled<T>(r: Result<T>) -> Result<()> {
+    match r {
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn split(node: NodeId) -> Result<Node> {
@@ -189,13 +205,13 @@ fn units(name: &Name) -> Option<Vec<u16>> {
 /// The rows a lookup of a name found: a file kept under the name is the answer, then a link,
 /// then a directory.
 #[derive(Default)]
-struct Found {
+struct NameRows {
     file: Option<DirEntry>,
     link: Option<DirEntry>,
     sub: Option<DirEntry>,
 }
 
-impl Found {
+impl NameRows {
     /// Row `(k, v)` of directory `dir`, when it is named `want`.
     fn offer(&mut self, dir: u64, want: &[u16], k: &[u8], v: &[u8]) -> Result<()> {
         if u16_at(k, 0)? != row::NAME || !same(&name_units(k), want) {
@@ -319,7 +335,7 @@ impl RefsFs {
         let key = dirkey::name_bytes(&want);
         let by_key = if indexed {
             self.indexed(d, || {
-                let mut found = Found::default();
+                let mut found = NameRows::default();
                 let told = r.seek_rows(d, &Key::Name(&key), &mut |k, v| {
                     found.offer(id, &want, k, v)?;
                     MORE
@@ -332,7 +348,7 @@ impl RefsFs {
         let found = match by_key {
             Some(found) => found,
             None => {
-                let mut found = Found::default();
+                let mut found = NameRows::default();
                 r.rows(d, &mut |k, v| {
                     found.offer(id, &want, k, v)?;
                     MORE
@@ -368,26 +384,28 @@ impl RefsFs {
         Ok((Self::record_by_keys(&r, d, id)?, Self::record_scan(&r, d, id)?))
     }
 
-    /// The records of the files among `nodes` kept under a name, taken from the rows as a
-    /// listing walks them: per directory table, the id rows from the least id to the greatest
+    /// The records of `files` (directory table, file id) kept under a name, taken from the rows
+    /// as a listing walks them: per directory table, the id rows from the least id to the greatest
     /// give each file's name, then the name rows from the least of those names to the greatest
     /// give the records. A record is taken where [`record_by_keys`](Self::record_by_keys) takes
     /// it: the row of the name its id row gives, holding its id. Bounded (records far apart
     /// walk no more rows than about their own); the leaves read are kept for the batch running
     /// ([`PageReader::batch`](crate::format::tree::PageReader::batch)). What is not found so
     /// (kept by id, damage, past the bound) is left to the lookups, which meet its error
-    /// themselves.
-    fn batch_records(&self, nodes: &[NodeId]) -> HashMap<(u64, u64), FileEntry> {
+    /// themselves; only a cancel fails.
+    fn batch_records(&self, files: &[(u64, u64)]) -> Result<HashMap<(u64, u64), FileEntry>> {
         let mut found = HashMap::new();
         let mut wanted = BTreeMap::<u64, HashSet<u64>>::new();
-        for &node in nodes {
-            if let Ok(Node::File { dir, id }) = split(node) {
-                wanted.entry(dir).or_default().insert(id);
-            }
+        for &(dir, id) in files {
+            wanted.entry(dir).or_default().insert(id);
         }
         let r = self.file_reader();
         for (dir, ids) in wanted {
-            let Ok(Some(d)) = self.directory(dir) else { continue };
+            let d = match self.directory(dir) {
+                Ok(Some(d)) => d,
+                Err(e) if e.is_cancelled() => return Err(e),
+                _ => continue,
+            };
             let d = &d;
             let (Some(&lo), Some(&hi)) = (ids.iter().min(), ids.iter().max()) else { continue };
             // Rows walked at most: about the records' own, a margin for those between.
@@ -397,7 +415,7 @@ impl RefsFs {
             let (mut first, mut last): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
             let mut ordered = true;
             let mut seen = 0;
-            let _ = r.seek(d, &Key::Id(lo), &mut |k, v| {
+            let walked = r.seek(d, &Key::Id(lo), &mut |k, v| {
                 seen += 1;
                 let Some(Key::Id(id)) = Key::parse(k) else { return Ok(ControlFlow::Break(())) };
                 if id > hi || seen > most {
@@ -425,12 +443,13 @@ impl RefsFs {
                 }
                 MORE
             });
+            cancelled(walked)?;
             let (Some(first), Some(last)) = (first, last) else { continue };
             if !ordered {
                 continue;
             }
             let mut seen = 0;
-            let _ = r.seek(d, &Key::Name(&first), &mut |k, v| {
+            let walked = r.seek(d, &Key::Name(&first), &mut |k, v| {
                 seen += 1;
                 let past = Key::parse(k).and_then(|k| collate(&k, &Key::Name(&last)));
                 if seen > most || !matches!(past, Some(Ordering::Less | Ordering::Equal)) {
@@ -445,8 +464,9 @@ impl RefsFs {
                 }
                 MORE
             });
+            cancelled(walked)?;
         }
-        found
+        Ok(found)
     }
 
     /// The record of file `node`.
@@ -466,7 +486,7 @@ impl RefsFs {
         &self,
         dir: NodeId,
         after: Option<&[u16]>,
-        f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>,
+        f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>,
     ) -> Result<()> {
         let Node::Dir(id) = split(dir)? else {
             self.file_entry(dir)?;
@@ -508,7 +528,7 @@ impl RefsFs {
                         l.keep(rec);
                     }
                     given.set(true);
-                    let flow = f(e);
+                    let flow = f(e, None);
                     if flow.is_break() {
                         *stopped.borrow_mut() = Some(name_units(k));
                     }
@@ -724,6 +744,106 @@ fn names(node: NodeId, e: &FileEntry) -> Result<Vec<(NodeId, Name)>> {
 
 impl fs_inspect_core::sealed::Ns for RefsFs {}
 
+/// Where [`Ahead`] takes a file's record from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Record {
+    /// What a listing kept while a hold lives ([`Listed`]): nothing to read.
+    Kept { dir: u64, id: u64 },
+    /// The rows of its directory table, walked as a listing walks them
+    /// ([`batch_records`](RefsFs::batch_records)).
+    Row { dir: u64, id: u64 },
+}
+
+/// What [`Ahead`] reads a call's records through: its pages kept for the call, and the records
+/// the listings kept.
+type Pages = (crate::format::tree::Batch, Option<Arc<Listed>>);
+
+/// The read-ahead of [`Namespace::node_infos`]: the records of the files, the pages read kept
+/// for the call (its root). A directory's record, in its own table, is looked up alone.
+struct Ahead<'n>(&'n Arc<RefsFs>);
+
+impl fs_inspect_core::sealed::Ahead for Ahead<'_> {}
+
+impl InfosAhead for Ahead<'_> {
+    type Ns = RefsFs;
+    type Root<'a>
+        = Pages
+    where
+        Self: 'a;
+    type Block = Record;
+    type Batch<'a>
+        = HashMap<(u64, u64), FileEntry>
+    where
+        Self: 'a;
+
+    fn ns(&self) -> &Arc<RefsFs> {
+        self.0
+    }
+
+    fn root(&self, root: RootId) -> Result<Pages> {
+        if root != RootId(0) {
+            return Err(Error::not_found(format!("refs root {root}")));
+        }
+        Ok((self.0.reader.batch(), self.0.listed.get()))
+    }
+
+    /// A file's record: kept, free; else its row, weighing what the batch holds of it.
+    fn blocks(&self, (_, listed): &Pages, ids: &[u64], _: Want) -> Result<Vec<Vec<(Record, u64)>>> {
+        let row = std::mem::size_of::<FileEntry>() as u64;
+        Ok(ids
+            .iter()
+            .map(|&id| match split(NodeId::new(0, id)) {
+                Ok(Node::File { dir, id }) if listed.as_ref().is_some_and(|l| l.holds(dir, id)) => {
+                    vec![(Record::Kept { dir, id }, 0)]
+                }
+                Ok(Node::File { dir, id }) => vec![(Record::Row { dir, id }, row)],
+                _ => Vec::new(),
+            })
+            .collect())
+    }
+
+    /// The kept records taken (one taken meanwhile read from its row after all), the others
+    /// from their rows.
+    fn read(&self, (_, listed): &Pages, blocks: &[Record]) -> Result<HashMap<(u64, u64), FileEntry>> {
+        let mut got = HashMap::with_capacity(blocks.len());
+        let mut rows = Vec::new();
+        for b in blocks {
+            match *b {
+                Record::Kept { dir, id } => match listed.as_ref().and_then(|l| l.take(dir, id)) {
+                    Some(e) => {
+                        got.insert((dir, id), e);
+                    }
+                    None => rows.push((dir, id)),
+                },
+                Record::Row { dir, id } => rows.push((dir, id)),
+            }
+        }
+        got.extend(self.0.batch_records(&rows)?);
+        Ok(got)
+    }
+
+    fn info(&self, _: &Pages, batch: &HashMap<(u64, u64), FileEntry>, node: NodeId, want: Want) -> Result<NodeInfo> {
+        let fs = self.0;
+        let read = match split(node) {
+            Ok(Node::File { dir, id }) => batch.get(&(dir, id)),
+            _ => None,
+        };
+        let looked_up;
+        let e = match read {
+            Some(e) => Some(e),
+            None => {
+                looked_up = fs.node_entry(node)?;
+                looked_up.as_ref()
+            }
+        };
+        let mut info = fs.info_of(node, e, want)?;
+        if let Some(e) = e {
+            info.open_readers(want, |s| fs.reader_of(node, e, s));
+        }
+        Ok(info)
+    }
+}
+
 impl Namespace for RefsFs {
     fn roots(&self) -> Result<Vec<RootInfo>> {
         Ok(vec![RootInfo::main(dir_node(object::ROOT)?)])
@@ -734,49 +854,10 @@ impl Namespace for RefsFs {
         self.info_of(node, e.as_ref(), want)
     }
 
-    /// As [`node_info`](Self::node_info) node after node, the records of a batch's files not
-    /// looked up one by one: those a listing just gave while a hold lives (`Listed`), the
-    /// others taken from the rows of their tables as a listing walks them (`batch_records`);
-    /// the readers built from them. The pages read are kept for the batch.
-    fn node_infos(
-        self: Arc<Self>,
-        nodes: &[NodeId],
-        want: Want,
-        f: &mut dyn FnMut(usize, Result<NodeInfo>) -> ControlFlow<()>,
-    ) -> Result<()> {
-        let _batch = self.reader.batch();
-        // The records the listing kept, then those of the others from their tables' rows.
-        let listed = self.listed.get();
-        let mut kept: Vec<Option<FileEntry>> = nodes
-            .iter()
-            .map(|&n| match (split(n), &listed) {
-                (Ok(Node::File { dir, id }), Some(l)) => l.take(dir, id),
-                _ => None,
-            })
-            .collect();
-        let rest: Vec<NodeId> = nodes.iter().zip(&kept).filter(|(_, k)| k.is_none()).map(|(n, _)| *n).collect();
-        let mut records = self.batch_records(&rest);
-        for (i, &node) in nodes.iter().enumerate() {
-            let kept = match (kept[i].take(), split(node)) {
-                (Some(e), _) => Some(Some(e)),
-                (None, Ok(Node::File { dir, id })) => records.remove(&(dir, id)).map(Some),
-                _ => None,
-            };
-            let info = kept.map_or_else(|| self.node_entry(node), Ok).and_then(|e| {
-                let mut info = self.info_of(node, e.as_ref(), want)?;
-                if want.contains(Want::OPEN)
-                    && let Some(e) = &e
-                {
-                    info.readers =
-                        info.streams_to_open().into_iter().map(|s| (s, self.reader_of(node, e, s))).collect();
-                }
-                Ok(info)
-            });
-            if f(i, info).is_break() {
-                break;
-            }
-        }
-        Ok(())
+    /// In id order, the records of a batch's files taken together ([`InfosAhead`]), the
+    /// readers built from them; the pages read are kept for the call.
+    fn node_infos(self: Arc<Self>, nodes: &[NodeId], want: Want, sink: &mut InfoSink<'_>) -> Result<()> {
+        node_infos_ahead(&Ahead(&self), nodes, want, sink)
     }
 
     /// The records listings give, kept for the infos of the entries while the hold lives
@@ -785,7 +866,7 @@ impl Namespace for RefsFs {
         self.listed.hold()
     }
 
-    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()> {
         self.list_names(dir, None, f)
     }
 
@@ -793,15 +874,20 @@ impl Namespace for RefsFs {
         true
     }
 
-    fn read_dir_after(&self, dir: NodeId, after: &Name, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir_after(
+        &self,
+        dir: NodeId,
+        after: &Name,
+        f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>,
+    ) -> Result<()> {
         let Name::Utf16(units) = after else {
             return Err(Error::invalid_argument(format!("refs: {after:?} is not a name of a directory of node {dir}")));
         };
         self.list_names(dir, Some(units.as_slice()), f)
     }
 
-    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
-        self.find(dir, name, true)
+    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
+        Ok(self.find(dir, name, true)?.map(|e| (e, None)))
     }
 
     fn open(self: Arc<Self>, node: NodeId, stream: StreamId) -> Result<Box<dyn FileReader>> {

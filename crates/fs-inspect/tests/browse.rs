@@ -7,6 +7,7 @@
 use fs_inspect::fs::{DirOptions, FsHandle, NodeId, NodeKind, StreamId, WalkOptions, Want};
 use fs_inspect::io::{SourceError, SourceErrorKind};
 use fs_inspect::{BlockSource, ByteRange, DiskSet, DiskSpec, ErrorKind, OpenOptions};
+use fs_inspect::{NO_CONTEXT, ReadContext};
 use fs_inspect_testkit::lookup::expected;
 use fs_inspect_testkit::sparse::SparseSource;
 use std::io::{Read, Seek, SeekFrom};
@@ -101,9 +102,11 @@ fn browse_an_ext4_volume() {
         // (and the whole) through copy_range, in order.
         let served = fs.open(f.node, StreamId::MAIN, None).unwrap();
         assert_eq!(served.stat(), &st, "{path}");
-        let lookup =
-            fs.lookup(fs.resolve(root.root, parent(path), None).unwrap().node, &f.name, None).unwrap().unwrap();
-        assert_eq!((lookup.node, &fs.stat(lookup.node, None).unwrap()), (f.node, &st), "{path}");
+        // Looked up with its stat: the record's, as a listing with the stat gives it.
+        let dir = fs.resolve(root.root, parent(path), None).unwrap().node;
+        let with_stat = DirOptions::default().with_want(Want::STAT);
+        let l = fs.lookup(dir, &f.name, &with_stat, None).unwrap().unwrap();
+        assert_eq!((l.entry.node, &l.info.unwrap().unwrap().stat), (f.node, &st), "{path}");
         let ext = served.extents(None).unwrap();
         assert_eq!(ext.iter().map(|e| e.range.length).sum::<u64>(), st.size, "{path}");
         assert!(served.available(ByteRange::new(0, st.size), None).unwrap(), "{path}");
@@ -165,7 +168,7 @@ fn browsing_trusts_single_copies_unless_asked() {
 
     let src = SparseSource::open(fs_inspect_testkit::fixture("ext").join("linux").join("ext4.fsbs"));
     let mut img = vec![0u8; usize::try_from(src.size()).unwrap()];
-    src.read_exact_at(0, &mut img).unwrap();
+    src.read_exact_at(0, &mut img, NO_CONTEXT).unwrap();
     // The root directory's first block: "." and ".." of inode 2, block-aligned.
     let head: &[u8] = &[2, 0, 0, 0, 12, 0, 1, 2, b'.', 0, 0, 0, 2, 0, 0, 0];
     let root_block = (0..img.len()).step_by(1024).find(|&o| img[o..].starts_with(head)).expect("root block");
@@ -210,7 +213,7 @@ fn the_opened_instance_serves_the_sets_policy_in_either_order() {
 
     let src = SparseSource::open(fs_inspect_testkit::fixture("ext").join("linux").join("ext4.fsbs"));
     let mut img = vec![0u8; usize::try_from(src.size()).unwrap()];
-    src.read_exact_at(0, &mut img).unwrap();
+    src.read_exact_at(0, &mut img, NO_CONTEXT).unwrap();
     let head: &[u8] = &[2, 0, 0, 0, 12, 0, 1, 2, b'.', 0, 0, 0, 2, 0, 0, 0];
     let root_block = (0..img.len()).step_by(1024).find(|&o| img[o..].starts_with(head)).expect("root block");
     let name = root_block + img[root_block..root_block + 4096].windows(10).position(|w| w == b"lost+found").unwrap();
@@ -268,12 +271,12 @@ fn parent(path: &str) -> &str {
 struct WholeBlocks(Arc<SparseSource>);
 
 impl BlockSource for WholeBlocks {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         let end = offset + buf.len() as u64;
         if !offset.is_multiple_of(4096) || !(end.is_multiple_of(4096) || end == self.size()) {
             return Err(SourceError::new(SourceErrorKind::Io, format!("unaligned read of {} at {offset}", buf.len())));
         }
-        self.0.read_exact_at(offset, buf)
+        self.0.read_exact_at(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.0.size()

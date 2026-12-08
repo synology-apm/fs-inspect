@@ -3,6 +3,7 @@
 
 use super::*;
 use fs_inspect_core::{DriverContext, ErrorKind};
+use fs_inspect_io::NO_CONTEXT;
 
 /// `bp` changed by `f`.
 fn with(bp: &BlkPtr, f: impl FnOnce(&mut BlkPtr)) -> BlkPtr {
@@ -24,11 +25,11 @@ fn a_read_refuses_what_it_cannot_decode() {
     let fs = pool();
     let r = fs.reader();
     let good = fs.uberblock().rootbp;
-    assert_eq!(r.read(&good).unwrap().len() as u64, good.lsize);
-    assert!(r.verify_copies(&good).unwrap().is_some());
+    assert_eq!(r.read(&good, NO_CONTEXT).unwrap().len() as u64, good.lsize);
+    assert!(r.verify_copies(&good, NO_CONTEXT).unwrap().is_some());
 
-    let kind = |bp: &BlkPtr| r.read(bp).unwrap_err().kind();
-    let vkind = |bp: &BlkPtr| r.verify_copies(bp).unwrap_err().kind();
+    let kind = |bp: &BlkPtr| r.read(bp, NO_CONTEXT).unwrap_err().kind();
+    let vkind = |bp: &BlkPtr| r.verify_copies(bp, NO_CONTEXT).unwrap_err().kind();
     let huge = with(&good, |b| b.lsize = MAX_BLOCK + 512);
     assert_eq!(kind(&huge), ErrorKind::Corrupt);
     assert_eq!(vkind(&huge), ErrorKind::Corrupt);
@@ -53,6 +54,6 @@ fn a_hole_reads_as_zeros() {
     let fs = pool();
     let hole = with(&BlkPtr::default(), |b| (b.lsize, b.psize) = (4096, 4096));
     assert!(hole.is_hole());
-    assert_eq!(*fs.reader().read(&hole).unwrap(), vec![0u8; 4096]);
-    assert_eq!(*fs.reader().verify_copies(&hole).unwrap().unwrap(), vec![0u8; 4096]);
+    assert_eq!(*fs.reader().read(&hole, NO_CONTEXT).unwrap(), vec![0u8; 4096]);
+    assert_eq!(*fs.reader().verify_copies(&hole, NO_CONTEXT).unwrap().unwrap(), vec![0u8; 4096]);
 }

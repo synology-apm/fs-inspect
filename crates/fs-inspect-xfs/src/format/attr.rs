@@ -14,7 +14,7 @@
 //! pointers) and `INCOMPLETE` ones (a set cut short) are left out. All big-endian.
 //!
 //! POSIX ACLs are the trusted `SGI_ACL_FILE` and `SGI_ACL_DEFAULT` attributes in XFS's form
-//! (`count u32`, then `tag u32`, `id u32`, `perm u16`, a pad); [`acl`] turns them into the
+//! (`count u32`, then `tag u32`, `id u32`, `perm u16`, a pad); [`acl()`] turns them into the
 //! extended attribute form.
 
 use crate::format::geom::Geom;
@@ -25,6 +25,7 @@ use fs_inspect_core::bytes::{be_u16_at, be_u32_at, be_u64_at, u8_at};
 use fs_inspect_core::{Error, Result};
 use fs_inspect_core::{Role, Site};
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 
 const FLAG_LOCAL: u8 = 0x01;
 const FLAG_ROOT: u8 = 0x02;
@@ -132,7 +133,7 @@ impl Fork<'_> {
             .find(|e| e.logical <= at && at < e.logical + e.length)
             .ok_or_else(|| Error::corrupt(format!("xfs inode {}: attribute block {blk} is a hole", self.ino)))?;
         let phys = e.physical.ok_or_else(|| Error::corrupt("xfs attribute block without a location"))?;
-        self.src.read_vec(phys + (at - e.logical), bs as usize)
+        self.src.read_vec(phys + (at - e.logical), bs as usize, NO_CONTEXT)
     }
 
     /// A dabtree block, its magic and (v5) checksum, location and owner checked.

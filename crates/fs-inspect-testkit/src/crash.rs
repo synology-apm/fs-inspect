@@ -18,6 +18,7 @@ use fs_inspect_core::store::{DEFAULT_MAX_MEMORY, Scratch, StoreKind};
 use fs_inspect_core::{ByteRange, DriverContext, Filesystem, Result};
 use fs_inspect_io::BlockSource;
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use std::sync::Arc;
 
 /// A driver's `open`, as [`Driver::open`](fs_inspect_core::Driver).
@@ -49,7 +50,7 @@ pub fn check_fixture(open: Open, fs: &str, dir: &str, image: &str) {
     for (how, ctx, _dir) in contexts() {
         let src: DynSource = Arc::new(SparseSource::open(crate::fixture(dir).join(image)));
         let on_disk = open(src.clone(), &ctx).unwrap_or_else(|e| panic!("{dir}, kept in {how}: {e}"));
-        assert!(!on_disk.consistency().is_clean(), "{dir}: a crash-consistent fixture reads as clean");
+        assert!(!on_disk.consistency().unwrap().is_clean(), "{dir}: a crash-consistent fixture reads as clean");
         let replayed = on_disk
             .replay()
             .unwrap_or_else(|| panic!("{dir}: {fs} does not replay"))
@@ -72,7 +73,7 @@ pub fn check_fixture(open: Open, fs: &str, dir: &str, image: &str) {
             .ranges()
             .unwrap()
             .into_iter()
-            .map(|r| (r, patched.read_vec(r.offset, r.length as usize).unwrap()))
+            .map(|r| (r, patched.read_vec(r.offset, r.length as usize, NO_CONTEXT).unwrap()))
             .collect();
         match &first {
             None => first = Some((how, bytes)),
@@ -80,7 +81,7 @@ pub fn check_fixture(open: Open, fs: &str, dir: &str, image: &str) {
         }
         let recovered = fs_inspect_core::fs::open_recovered(open, src, &ctx, replayed)
             .unwrap_or_else(|e| panic!("{dir}, kept in {how}: opened over the replay: {e}"));
-        assert!(recovered.consistency().is_clean(), "{dir}: inconsistent over its replay");
+        assert!(recovered.consistency().unwrap().is_clean(), "{dir}: inconsistent over its replay");
         let ns = recovered.namespace().unwrap_or_else(|| panic!("{dir}: no namespace"));
         crate::browse::check_fixture(&ns, &format!("{fs} ({how})"), dir);
     }
@@ -156,7 +157,7 @@ pub fn exercise_replay(open: Open, src: DynSource, ctx: &DriverContext) -> Resul
     for r in ranges {
         assert!(targets.iter().any(|t| t.offset <= r.offset && r.end() <= t.end()), "patched {r:?} is not a target");
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        patched.read_vec(r.offset, r.length as usize)?.hash(&mut h);
+        patched.read_vec(r.offset, r.length as usize, NO_CONTEXT)?.hash(&mut h);
         patches.push((r, h.finish()));
     }
     let recovered = fs_inspect_core::fs::open_recovered(open, src, ctx, replayed)?;
@@ -172,7 +173,7 @@ pub fn exercise_replay(open: Open, src: DynSource, ctx: &DriverContext) -> Resul
         let mut budget = 2048usize;
         while let Some(dir) = todo.pop_front() {
             let mut found = Vec::new();
-            ns.read_dir(dir, &mut |e| {
+            ns.read_dir(dir, &mut |e, _| {
                 found.push(e);
                 if found.len() < budget {
                     std::ops::ControlFlow::Continue(())
@@ -192,7 +193,7 @@ pub fn exercise_replay(open: Open, src: DynSource, ctx: &DriverContext) -> Resul
                     NodeKind::File => {
                         let r = ns.clone().open(e.node, StreamId::MAIN)?;
                         let mut b = vec![0u8; r.len().min(64 << 10) as usize];
-                        r.read_exact_at(0, &mut b)?;
+                        r.read_exact_at(0, &mut b, NO_CONTEXT)?;
                         b.hash(&mut h);
                     }
                     _ => {}

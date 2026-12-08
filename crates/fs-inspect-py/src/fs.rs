@@ -1,8 +1,11 @@
 //! Browsing a file system: [`Fs`], its directories ([`DirCursor`], [`Listing`], [`Listed`]),
 //! its walks ([`Walker`]), its files ([`File`]) and reading small files ahead ([`ReadAhead`]).
 //!
-//! Every call that reads detaches from Python while it does, and takes a lock only once
-//! detached: a thread holding the GIL never waits for one that needs it.
+//! A call that may wait for a read (it reads, or takes a lock held across one) runs in
+//! [`crate::values::detached_reading`]; one that works in memory only but may take a while
+//! (a listing's ids or order) or take a lock whose holder may need the GIL, in
+//! [`crate::values::detached_in_memory`]. The others stay attached: a lock they take is held
+//! only briefly, never across a read and never by a thread waiting for the GIL.
 
 use std::collections::VecDeque;
 use std::io::{Seek, SeekFrom, Write};
@@ -21,8 +24,8 @@ use crate::kinds::{F, K};
 use crate::opts::options;
 use crate::values::{
     ByteRange, CancelToken, DirEntry, FileExtent, Held, LinkTarget, NameArg, NodeId, NodeInfo, RootInfo, Security,
-    Stat, StreamInfo, Usage, Xattr, bytes, cancellable, eq_fields, hash_fields, info_of, list, names, obj, opt, repr,
-    value, variants,
+    Stat, StreamInfo, Usage, Xattr, cancellable, entry_stat_of, eq_fields, hash_fields, info_of, list, names, obj, opt,
+    repr, value,
 };
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -30,9 +33,15 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 options! { BrowseOptions(rfs::BrowseOptions) { checksums: K<rfs::Checksums> } }
-options! { DirOptions(rfs::DirOptions) { want: F<rfs::Want> } }
+options! { DirOptions(rfs::DirOptions) { want: F<rfs::Want>, entry_stat: bool } }
 options! {
-    ReadAheadOptions(rfs::ReadAheadOptions) { file_max: u64, batch_files: usize, batch_bytes: u64, kept_bytes: u64 }
+    ReadAheadOptions(rfs::ReadAheadOptions) {
+        file_max: u64,
+        batch_files: usize,
+        batch_bytes: u64,
+        kept_bytes: u64,
+        read_context: crate::opts::Context,
+    }
 }
 options! {
     WalkOptions(rfs::WalkOptions) {
@@ -41,6 +50,7 @@ options! {
         on_error: K<rfs::OnError>,
         order: K<rfs::Order>,
         want: F<rfs::Want>,
+        entry_stat: bool,
     }
 }
 
@@ -66,41 +76,46 @@ impl Fs {
     #[pyo3(signature = (*, cancel = None))]
     fn visible_roots(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Vec<Py<RootInfo>>> {
         let h = self.handle(py)?;
-        let r = cancellable(py, cancel, |c| h.visible_roots(c)).py_err(py)?;
+        let r = cancellable(py, cancel, |c| h.visible_roots(c))?.py_err(py)?;
         list(py, &r)
     }
 
     #[pyo3(signature = (*, cancel = None))]
     fn roots(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Vec<Py<RootInfo>>> {
         let h = self.handle(py)?;
-        let r = cancellable(py, cancel, |c| h.roots(c)).py_err(py)?;
+        let r = cancellable(py, cancel, |c| h.roots(c))?.py_err(py)?;
         list(py, &r)
     }
 
     #[pyo3(signature = (root, path, /, *, cancel = None))]
     fn resolve(&self, py: Python<'_>, root: u64, path: &str, cancel: Option<&CancelToken>) -> PyResult<DirEntry> {
         let h = self.handle(py)?;
-        cancellable(py, cancel, |c| h.resolve(fs_inspect::fs::RootId(root), path, c)).py_err(py).map(DirEntry)
+        cancellable(py, cancel, |c| h.resolve(fs_inspect::fs::RootId(root), path, c))?.py_err(py).map(DirEntry)
     }
 
-    #[pyo3(signature = (dir, name, /, *, cancel = None))]
+    #[pyo3(signature = (dir, name, options = None, /, *, cancel = None))]
     fn lookup(
         &self,
         py: Python<'_>,
         dir: NodeId,
         name: NameArg,
+        options: Option<DirOptions>,
         cancel: Option<&CancelToken>,
-    ) -> PyResult<Option<DirEntry>> {
+    ) -> PyResult<Option<Py<Listed>>> {
         let h = self.handle(py)?;
         let name = name.name();
-        let r = cancellable(py, cancel, |c| h.lookup(dir.into(), &name, c)).py_err(py)?;
-        Ok(r.map(DirEntry))
+        let o = options.unwrap_or_default().0;
+        let r = cancellable(py, cancel, |c| h.lookup(dir.into(), &name, &o, c))?.py_err(py)?;
+        Ok(match r {
+            Some(l) => batch(py, vec![l])?.pop(),
+            None => None,
+        })
     }
 
     #[pyo3(signature = (node, /, *, cancel = None))]
     fn stat(&self, py: Python<'_>, node: NodeId, cancel: Option<&CancelToken>) -> PyResult<Stat> {
         let h = self.handle(py)?;
-        cancellable(py, cancel, |c| h.stat(node.into(), c)).py_err(py).map(Stat)
+        cancellable(py, cancel, |c| h.stat(node.into(), c))?.py_err(py).map(Stat)
     }
 
     #[pyo3(signature = (node, want, /, *, cancel = None))]
@@ -112,7 +127,7 @@ impl Fs {
         cancel: Option<&CancelToken>,
     ) -> PyResult<NodeInfo> {
         let h = self.handle(py)?;
-        let i = cancellable(py, cancel, |c| h.info(node.into(), want.0, c)).py_err(py)?;
+        let i = cancellable(py, cancel, |c| h.info(node.into(), want.0, c))?.py_err(py)?;
         crate::values::Wrap::wrap(&i, py)
     }
 
@@ -141,14 +156,15 @@ impl Fs {
     ) -> PyResult<Walker> {
         let h = self.handle(py)?;
         let o = options.unwrap_or_default().0;
-        let w = cancellable(py, cancel, |c| h.walker(dir.into(), &o, c)).py_err(py)?;
+        // Starts the walk's thread and returns at once: attached, as `dir` above.
+        let w = h.walker(dir.into(), &o, cancel.map(|c| &c.0)).py_err(py)?;
         Ok(Walker { walker: w, ready: Mutex::new(VecDeque::new()), closed: AtomicBool::new(false) })
     }
 
     #[pyo3(signature = (node, stream = 0, /, *, cancel = None))]
     fn open(&self, py: Python<'_>, node: NodeId, stream: u32, cancel: Option<&CancelToken>) -> PyResult<Py<PyAny>> {
         let h = self.handle(py)?;
-        let f = cancellable(py, cancel, |c| h.open(node.into(), rfs::StreamId::new(stream), c)).py_err(py)?;
+        let f = cancellable(py, cancel, |c| h.open(node.into(), rfs::StreamId::new(stream), c))?.py_err(py)?;
         let native = Py::new(py, File(Arc::new(f)))?;
         Ok(py.import("fs_inspect._file")?.getattr("File")?.call_method1("_of", (native,))?.unbind())
     }
@@ -170,7 +186,7 @@ impl Fs {
         let h = self.handle(py)?;
         let s = cancellable(py, cancel, |c| {
             h.info(node.into(), rfs::Want::SECURITY, c).and_then(|i| i.security.transpose()).map(Option::flatten)
-        })
+        })?
         .py_err(py)?;
         opt(py, s.as_ref())
     }
@@ -185,7 +201,7 @@ impl Fs {
         let h = self.handle(py)?;
         let l = cancellable(py, cancel, |c| {
             h.info(node.into(), rfs::Want::LINK, c).and_then(|i| i.link.transpose()).map(Option::flatten)
-        })
+        })?
         .py_err(py)?;
         opt(py, l.as_ref())
     }
@@ -197,7 +213,7 @@ impl Fs {
             h.info(node.into(), rfs::Want::STREAMS, c)
                 .and_then(|i| i.streams.transpose())
                 .map(Option::unwrap_or_default)
-        })
+        })?
         .py_err(py)?;
         list(py, &s)
     }
@@ -207,7 +223,7 @@ impl Fs {
         let h = self.handle(py)?;
         let x = cancellable(py, cancel, |c| {
             h.info(node.into(), rfs::Want::XATTRS, c).and_then(|i| i.xattrs.transpose()).map(Option::unwrap_or_default)
-        })
+        })?
         .py_err(py)?;
         list(py, &x)
     }
@@ -222,7 +238,7 @@ impl Fs {
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let h = self.handle(py)?;
         let name = name.name();
-        let v = cancellable(py, cancel, |c| h.read_xattr(node.into(), &name, c)).py_err(py)?;
+        let v = cancellable(py, cancel, |c| h.read_xattr(node.into(), &name, c))?.py_err(py)?;
         Ok(v.map(|v| PyBytes::new(py, &v)))
     }
 
@@ -231,7 +247,7 @@ impl Fs {
         let h = self.handle(py)?;
         let n = cancellable(py, cancel, |c| {
             h.info(node.into(), rfs::Want::NAMES, c).and_then(|i| i.names.transpose()).map(Option::unwrap_or_default)
-        })
+        })?
         .py_err(py)?;
         names(py, &n)
     }
@@ -239,7 +255,7 @@ impl Fs {
     #[pyo3(signature = (*, cancel = None))]
     fn usage(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Py<Usage>> {
         let h = self.handle(py)?;
-        let u = cancellable(py, cancel, |c| h.usage(c)).py_err(py)?;
+        let u = cancellable(py, cancel, |c| h.usage(c))?.py_err(py)?;
         obj(py, &u)
     }
 
@@ -277,7 +293,7 @@ impl Fs {
 
     /// Lets the file system go now; what was opened from it (files, cursors) keeps working.
     fn close(&self, py: Python<'_>) {
-        self.0.close(py);
+        self.0.close(py)
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -286,7 +302,7 @@ impl Fs {
 
     #[pyo3(signature = (*_args))]
     fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, pyo3::types::PyTuple>) {
-        self.close(py);
+        self.close(py)
     }
 
     fn __repr__(&self) -> String {
@@ -329,6 +345,10 @@ impl Listed {
     #[getter]
     fn info(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         info_of(py, self.get().info.as_ref())
+    }
+    #[getter]
+    fn entry_stat(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        entry_stat_of(py, self.get().entry_stat.as_ref())
     }
     #[getter]
     fn occurrence(&self) -> u32 {
@@ -411,7 +431,7 @@ impl Listing {
     /// Every entry's id, in order.
     #[getter]
     fn ids(&self, py: Python<'_>) -> Vec<String> {
-        crate::values::detached(py, || self.0.entries().iter().map(|e| e.id().to_string()).collect())
+        crate::values::detached_in_memory(py, || self.0.entries().iter().map(|e| e.id().to_string()).collect())
     }
     #[getter]
     fn is_whole(&self) -> bool {
@@ -423,7 +443,7 @@ impl Listing {
     }
     #[pyo3(signature = (order = None))]
     fn order(&self, py: Python<'_>, order: Option<K<rfs::DirOrder>>) -> Vec<u64> {
-        crate::values::detached(py, || self.0.order(order.map_or(rfs::DirOrder::default(), |o| o.0)))
+        crate::values::detached_in_memory(py, || self.0.order(order.map_or(rfs::DirOrder::default(), |o| o.0)))
     }
     #[pyo3(signature = (node, /))]
     fn position(&self, node: NodeId) -> Option<u64> {
@@ -638,7 +658,8 @@ impl DirCursor {
         Ok(())
     }
 
-    /// `f` on the cursor, detached, under `cancel`; its position kept.
+    /// `f` on the cursor, run as [`cancellable`] runs it; its position kept.
+    #[track_caller]
     fn with<T: Send>(
         &self,
         py: Python<'_>,
@@ -652,7 +673,7 @@ impl DirCursor {
             let r = f(cursor, c);
             self.position.store(cursor.position(), Ordering::Release);
             r
-        })
+        })?
         .py_err(py)
     }
 }
@@ -704,14 +725,15 @@ impl DirCursor {
     }
 
     /// Lets the cursor go: what it holds is freed; using it again raises.
-    fn close(&self, py: Python<'_>) {
-        self.closed.store(true, Ordering::Release);
-        let ahead = crate::values::detached(py, || {
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let ahead = crate::values::detached_reading(py, || {
+            self.closed.store(true, Ordering::Release);
             let mut c = lock(&self.inner);
             c.cursor = None;
             std::mem::take(&mut c.ahead)
-        });
+        })?;
         drop(ahead);
+        Ok(())
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -719,8 +741,8 @@ impl DirCursor {
     }
 
     #[pyo3(signature = (*_args))]
-    fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, pyo3::types::PyTuple>) {
-        self.close(py);
+    fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<()> {
+        self.close(py)
     }
 
     fn __iter__(slf: Py<Self>) -> Py<Self> {
@@ -731,32 +753,32 @@ impl DirCursor {
     /// token (the one given to `Fs.dir`).
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<Listed>>> {
         self.open(py)?;
-        let next = crate::values::detached(py, || {
+        let next = crate::values::detached_reading(py, || {
             let mut c = lock(&self.inner);
             let next = c.ahead.pop_front();
             if next.is_some() {
                 self.position.fetch_add(1, Ordering::AcqRel);
             }
             next
-        });
+        })?;
         if next.is_some() {
             return Ok(next);
         }
-        let got = crate::values::detached(py, || -> fs_inspect::Result<Vec<rfs::Listed>> {
+        let got = crate::values::detached_reading(py, || -> fs_inspect::Result<Vec<rfs::Listed>> {
             let mut c = lock(&self.inner);
             c.get()?.read(CURSOR_BATCH, None)
-        })
+        })?
         .py_err(py)?;
         let mut got = batch(py, got)?.into_iter();
         let first = got.next();
         let rest: VecDeque<Py<Listed>> = got.collect();
-        crate::values::detached(py, || {
+        crate::values::detached_reading(py, || {
             let mut c = lock(&self.inner);
             if let Some(r) = c.cursor.as_ref() {
                 self.position.store(r.position() - rest.len() as u64, Ordering::Release);
             }
             c.ahead = rest;
-        });
+        })?;
         Ok(first)
     }
 
@@ -771,21 +793,27 @@ value! {
     WalkEntry {
         depth: usize,
         path: String,
-        entry: DirEntry,
-        info: Option<Py<PyAny>>,
+        listed: Py<Listed>,
         failed: Option<Py<PyAny>>,
     }
 }
 
 impl WalkEntry {
-    fn of(py: Python<'_>, w: &rfs::WalkEntry) -> PyResult<Self> {
-        Ok(WalkEntry {
-            depth: w.depth,
-            path: w.path.clone(),
-            entry: DirEntry(w.entry.clone()),
-            info: info_of(py, w.info.as_ref())?,
-            failed: w.failed.as_ref().map(|e| err_value(py, e)),
-        })
+    /// The entries of a batch a walk handed, their `Listed`s held together.
+    fn batch(py: Python<'_>, got: Vec<rfs::WalkEntry>) -> PyResult<Vec<Py<WalkEntry>>> {
+        let mut placed = Vec::with_capacity(got.len());
+        let mut listed = Vec::with_capacity(got.len());
+        for w in got {
+            placed.push((w.depth, w.path, w.failed));
+            listed.push(w.listed);
+        }
+        placed
+            .into_iter()
+            .zip(batch(py, listed)?)
+            .map(|((depth, path, failed), listed)| {
+                Py::new(py, WalkEntry { depth, path, listed, failed: failed.as_ref().map(|e| err_value(py, e)) })
+            })
+            .collect()
     }
 }
 
@@ -813,15 +841,16 @@ impl Walker {
         Ok(())
     }
 
+    #[track_caller]
     fn batch(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Vec<Py<WalkEntry>>> {
         let got = cancellable(py, cancel, |c| -> fs_inspect::Result<Vec<rfs::WalkEntry>> {
             let mut out = Vec::new();
             // A batch may come back empty before the end: take the next.
             while out.is_empty() && self.walker.next_batch(&mut out, c)? {}
             Ok(out)
-        })
+        })?
         .py_err(py)?;
-        got.iter().map(|w| Py::new(py, WalkEntry::of(py, w)?)).collect()
+        WalkEntry::batch(py, got)
     }
 }
 
@@ -917,13 +946,14 @@ impl WritableBuf {
         Ok(WritableBuf { buf })
     }
 
-    /// `f` given the buffer's bytes, detached from Python.
+    /// `f` given the buffer's bytes, run as [`cancellable`] runs it.
+    #[track_caller]
     pub fn fill<T: Send>(
         &self,
         py: Python<'_>,
         cancel: Option<&CancelToken>,
         f: impl FnOnce(&mut [u8], Option<&fs_inspect::CancelToken>) -> T + Send,
-    ) -> T {
+    ) -> PyResult<T> {
         let (ptr, len) = (self.buf.buf_ptr() as usize, self.buf.len_bytes());
         cancellable(py, cancel, move |c| {
             // SAFETY: `self.buf` holds the buffer exported for the whole call (a bytearray
@@ -938,6 +968,12 @@ impl WritableBuf {
 
 #[pymethods]
 impl File {
+    /// Another handle of the same opened stream, whose reads carry `context`.
+    #[pyo3(signature = (context, /))]
+    fn with_read_context(&self, context: crate::opts::Context) -> File {
+        File(Arc::new(self.0.with_read_context(context.into_rust())))
+    }
+
     #[getter]
     fn size(&self) -> u64 {
         self.0.size()
@@ -962,18 +998,52 @@ impl File {
         cancel: Option<&CancelToken>,
     ) -> PyResult<usize> {
         let b = WritableBuf::get(py, buf)?;
-        b.fill(py, cancel, |out, c| self.0.read_at(offset, out, c)).py_err(py)
+        b.fill(py, cancel, |out, c| self.0.read_at(offset, out, c))?.py_err(py)
+    }
+
+    #[pyo3(signature = (reads, /, *, cancel = None))]
+    fn read_ranges(
+        &self,
+        py: Python<'_>,
+        reads: Vec<(u64, Bound<'_, PyAny>)>,
+        cancel: Option<&CancelToken>,
+    ) -> PyResult<()> {
+        let bufs = (reads.iter()).map(|(_, b)| WritableBuf::get(py, b)).collect::<PyResult<Vec<_>>>()?;
+        let mut spans: Vec<(usize, usize)> =
+            bufs.iter().map(|b| (b.buf.buf_ptr() as usize, b.buf.len_bytes())).collect();
+        spans.sort_unstable();
+        if spans.windows(2).any(|w| w[0].1 > 0 && w[1].1 > 0 && w[1].0 < w[0].0 + w[0].1) {
+            return Err(pyo3::exceptions::PyValueError::new_err("the buffers of two reads share memory"));
+        }
+        let at: Vec<(u64, usize, usize)> =
+            reads.iter().zip(&bufs).map(|((o, _), b)| (*o, b.buf.buf_ptr() as usize, b.buf.len_bytes())).collect();
+        cancellable(py, cancel, move |c| {
+            // SAFETY: `bufs` holds every buffer exported for the whole call; each is writable
+            // and contiguous, and no two share memory (checked above). Python code writing
+            // them at the same time races as it would with `readinto`.
+            #[expect(unsafe_code, reason = "Python buffers filled while detached")]
+            let mut out: Vec<(u64, &mut [u8])> = (at.iter())
+                .map(|&(o, ptr, len)| match len {
+                    0 => (o, &mut [][..]),
+                    _ => (o, unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) }),
+                })
+                .collect();
+            self.0.read_ranges(&mut out, c)
+        })?
+        .py_err(py)?;
+        drop(bufs);
+        Ok(())
     }
 
     #[pyo3(signature = (*, cancel = None))]
     fn extents(&self, py: Python<'_>, cancel: Option<&CancelToken>) -> PyResult<Vec<Py<FileExtent>>> {
-        let e = cancellable(py, cancel, |c| self.0.extents(c)).py_err(py)?;
+        let e = cancellable(py, cancel, |c| self.0.extents(c))?.py_err(py)?;
         list(py, &e)
     }
 
     #[pyo3(signature = (range, /, *, cancel = None))]
     fn available(&self, py: Python<'_>, range: ByteRange, cancel: Option<&CancelToken>) -> PyResult<bool> {
-        cancellable(py, cancel, |c| self.0.available(range.rust(), c)).py_err(py)
+        cancellable(py, cancel, |c| self.0.available(range.rust(), c))?.py_err(py)
     }
 
     #[pyo3(signature = (range, sink, /, *, cancel = None))]
@@ -1002,7 +1072,7 @@ impl File {
         });
         match (r, raised) {
             (_, Some(e)) => Err(e),
-            (r, None) => r.py_err(py),
+            (r, None) => r?.py_err(py),
         }
     }
 
@@ -1033,7 +1103,7 @@ impl File {
             )?;
             out.set_len(n).map_err(|e| fs_inspect::Error::file(&shown, e))?;
             Ok(n)
-        })
+        })?
         .py_err(py)
     }
 
@@ -1057,24 +1127,15 @@ value! {
     }
 }
 
-variants! {
-    /// What `ReadAhead.read` would do for a file: hand over the bytes it kept (`Kept`), read
-    /// it with the next batch (`Batch`), or leave it to you (`Alone`).
-    Answer: rfs::AnswerKind {
-        Kept { data: Py<PyBytes> },
-        Batch {},
-        Alone {},
-    }
-}
-
-/// Small files read ahead of their opening. `close()` (or leaving its `with` block) frees
-/// what it keeps; using it again raises. Its methods may be called from several threads.
+/// Files opened with their directory's small files read ahead. `close()` (or leaving its
+/// `with` block) frees what it keeps; using it again raises; the files it opened keep working.
+/// Its methods may be called from several threads.
 #[pyclass(module = "fs_inspect", frozen)]
 #[derive(Debug)]
 pub struct ReadAhead(Held<Arc<rfs::ReadAhead>>);
 
 impl ReadAhead {
-    fn open(&self, py: Python<'_>) -> PyResult<Arc<rfs::ReadAhead>> {
+    fn ahead(&self, py: Python<'_>) -> PyResult<Arc<rfs::ReadAhead>> {
         self.0.get(py)
     }
 }
@@ -1082,51 +1143,41 @@ impl ReadAhead {
 #[pymethods]
 impl ReadAhead {
     #[pyo3(signature = (listing, index, /, *, cancel = None))]
-    fn read<'py>(
+    fn open(
         &self,
-        py: Python<'py>,
+        py: Python<'_>,
         listing: PyRef<'_, Listing>,
         index: u64,
         cancel: Option<&CancelToken>,
-    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    ) -> PyResult<Py<PyAny>> {
         let l = listing.0.clone();
-        let r = self.open(py)?;
-        let got = cancellable(py, cancel, |c| r.read(&l, index, c)).py_err(py)?;
-        Ok(got.map(|b| PyBytes::new(py, &b)))
-    }
-
-    #[pyo3(signature = (listing, index, /))]
-    fn try_open(&self, py: Python<'_>, listing: PyRef<'_, Listing>, index: u64) -> PyResult<Answer> {
-        let a = self.open(py)?.try_open(&listing.0, index).py_err(py)?;
-        Ok(match &a {
-            rfs::Answer::Kept(b) => Answer::Kept { data: bytes(py, b) },
-            rfs::Answer::Batch => Answer::Batch {},
-            rfs::Answer::Alone => Answer::Alone {},
-            _ => return Err(crate::values::unknown(py, "read-ahead answer")),
-        })
+        let r = self.ahead(py)?;
+        let f = cancellable(py, cancel, |c| r.open(&l, index, c))?.py_err(py)?;
+        let native = Py::new(py, File(Arc::new(f)))?;
+        Ok(py.import("fs_inspect._file")?.getattr("File")?.call_method1("_of", (native,))?.unbind())
     }
 
     #[pyo3(signature = (node, /))]
     fn is_kept(&self, py: Python<'_>, node: NodeId) -> PyResult<bool> {
-        Ok(self.open(py)?.is_kept(node.into()))
+        Ok(self.ahead(py)?.is_kept(node.into()))
     }
 
     #[pyo3(signature = (dir, /))]
     fn forget(&self, py: Python<'_>, dir: NodeId) -> PyResult<()> {
-        let r = self.open(py)?;
-        crate::values::detached(py, || r.forget(dir.into()));
+        let r = self.ahead(py)?;
+        crate::values::detached_in_memory(py, || r.forget(dir.into()));
         Ok(())
     }
 
     fn clear(&self, py: Python<'_>) -> PyResult<()> {
-        let r = self.open(py)?;
-        crate::values::detached(py, || r.clear());
+        let r = self.ahead(py)?;
+        crate::values::detached_in_memory(py, || r.clear());
         Ok(())
     }
 
     #[getter]
     fn stats(&self, py: Python<'_>) -> PyResult<ReadAheadStats> {
-        let s = self.open(py)?.stats();
+        let s = self.ahead(py)?.stats();
         Ok(ReadAheadStats {
             hits: s.hits,
             misses: s.misses,
@@ -1140,7 +1191,11 @@ impl ReadAhead {
     }
 
     fn close(&self, py: Python<'_>) {
-        self.0.close(py);
+        // The files it opened share what it keeps: dropped now, not with the last of them.
+        if let Ok(r) = self.0.get(py) {
+            crate::values::detached_in_memory(py, || r.clear());
+        }
+        self.0.close(py)
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -1149,7 +1204,7 @@ impl ReadAhead {
 
     #[pyo3(signature = (*_args))]
     fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, pyo3::types::PyTuple>) {
-        self.close(py);
+        self.close(py)
     }
 
     fn __repr__(&self) -> String {
@@ -1173,7 +1228,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<File>()?;
     m.add_class::<SeqIter>()?;
     m.add_class::<ReadAheadStats>()?;
-    m.add_class::<Answer>()?;
     m.add_class::<ReadAhead>()?;
     Ok(())
 }

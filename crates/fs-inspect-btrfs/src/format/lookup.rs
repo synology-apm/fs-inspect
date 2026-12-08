@@ -188,17 +188,14 @@ pub(crate) struct FileItems {
 
 impl BtrfsFs {
     pub(crate) fn subvolumes(&self) -> Result<&Subvolumes> {
-        self.subvolumes
-            .get_or_init(|| {
-                Ok(self
-                    .fs_roots()?
-                    .0
-                    .into_iter()
-                    .map(|r| (r.id, Subvolume { tree: Tree { id: r.id, root: r.root }, readonly: r.readonly }))
-                    .collect())
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+        self.subvolumes.get_or_try_init(|| {
+            Ok(self
+                .fs_roots()?
+                .0
+                .into_iter()
+                .map(|r| (r.id, Subvolume { tree: Tree { id: r.id, root: r.root }, readonly: r.readonly }))
+                .collect())
+        })
     }
 
     /// The root tree (no log changes it).

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fs_inspect_change::testing::compare as comparer;
+use fs_inspect_io::NO_CONTEXT;
 
 const BPS: usize = 512;
 
@@ -37,7 +38,7 @@ fn filesystem(src: &DynSource) -> Arc<dyn Filesystem> {
 /// the format side's open, as the SDK does it (default limits).
 fn try_filesystem(src: &DynSource) -> fs_inspect_core::Result<Arc<dyn Filesystem>> {
     let cx = DriverContext::default();
-    if &src.read_vec(3, 8)?[..] == b"EXFAT   " {
+    if &src.read_vec(3, 8, NO_CONTEXT)?[..] == b"EXFAT   " {
         crate::open_exfat(src.clone(), &cx)
     } else {
         crate::open_fat(src.clone(), &cx)

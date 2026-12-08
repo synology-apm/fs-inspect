@@ -30,11 +30,13 @@
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 pub mod acl;
+pub mod ahead_infos;
 pub mod bits;
 pub mod block;
 pub mod bytes;
 pub mod checksum;
 pub mod cursor;
+pub mod descend;
 pub mod diag;
 pub mod error;
 pub mod exclude;
@@ -57,6 +59,7 @@ pub mod read;
 #[doc(hidden)]
 pub mod sealed;
 mod setters;
+pub mod settled;
 pub mod store;
 pub mod vss;
 pub mod windows;
@@ -86,11 +89,11 @@ pub use map::{VolumeMap, VolumeMapExt};
 pub use member::{MemberRole, MemberRoleKind};
 pub use name::{EntryId, Name};
 pub use ns::{
-    CloudInfo, CloudInfoExt, CloudProvider, CloudProviderKind, DirEntry, DirEntryExt, Held, Hold, Hydration,
-    LinkTarget, LinkTargetKind, Namespace, NodeFlags, NodeId, NodeInfo, NodeInfoExt, NodeKind, PinState, RecallFlags,
-    RootAccess, RootAccessKind, RootId, RootInfo, RootInfoExt, RootKind, Security, SecurityKind, Stat, StatExt,
-    StreamId, StreamInfo, StreamInfoExt, Times, TimesExt, Timestamp, TimestampExt, UnixMode, UnixModeExt, VolumeRole,
-    Want, WantExt, WinAttrs, WinAttrsExt, Xattr, XattrExt, XattrNs,
+    CloudInfo, CloudInfoExt, CloudProvider, CloudProviderKind, DirEntry, DirEntryExt, EntryStat, Found, Held, Hold,
+    Hydration, InfoSink, LinkTarget, LinkTargetKind, Namespace, NodeFlags, NodeId, NodeInfo, NodeInfoExt, NodeKind,
+    PinState, RecallFlags, RootAccess, RootAccessKind, RootId, RootInfo, RootInfoExt, RootKind, Security, SecurityKind,
+    Stat, StatExt, StreamId, StreamInfo, StreamInfoExt, Times, TimesExt, Timestamp, TimestampExt, UnixMode,
+    UnixModeExt, VolumeRole, Want, WantExt, WinAttrs, WinAttrsExt, Xattr, XattrExt, XattrNs,
 };
 pub use path::{NameMatch, VolumePath};
 pub use place::{
@@ -98,4 +101,4 @@ pub use place::{
     VolumeIndex,
 };
 pub use range::ByteRange;
-pub use read::{ChunkedReader, Chunks, ExtentReader, FileReader, MemReader, Segment, SegmentKind};
+pub use read::{ExtentReader, FileReader, MemReader, Segment, SegmentKind};

@@ -442,6 +442,7 @@ fn run<J: Send, R: Send, E>(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::NO_CONTEXT;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
@@ -585,22 +586,21 @@ mod tests {
     #[test]
     fn unordered_jobs_do_not_wait_for_a_slow_one() {
         let _b = budget();
-        // Job 0 ends only once the 11 others have, which they can only do on the 3 other
-        // helpers while it runs (the wait gives up after 5 s so a failure does not hang).
-        let done = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+        // Job 0 ends only once `f` has had the 11 others' results, which it can only while job 0
+        // runs (the wait gives up after 5 s so a failure does not hang).
+        let handed = (std::sync::Mutex::new(0), std::sync::Condvar::new());
         let work = |j: u32| {
-            let mut n = done.0.lock().unwrap();
             if j == 0 {
-                drop(done.1.wait_timeout_while(n, Duration::from_secs(5), |n| *n < 11).unwrap());
-            } else {
-                *n += 1;
-                done.1.notify_all();
+                let n = handed.0.lock().unwrap();
+                drop(handed.1.wait_timeout_while(n, Duration::from_secs(5), |n| *n < 11).unwrap());
             }
             j
         };
         let mut got = Vec::new();
         unordered::<_, _, ()>(4, HelperReads::Serial, 0..12, &work, &mut |j| {
             got.push(j);
+            *handed.0.lock().unwrap() += 1;
+            handed.1.notify_all();
             Ok(())
         })
         .unwrap();
@@ -694,7 +694,7 @@ mod tests {
         let reader = src.clone();
         let pieces = pulled(2, 0..4u64, move |i| {
             let mut b = vec![0u8; 1024];
-            reader.read_exact_at(i * 1024, &mut b)?;
+            reader.read_exact_at(i * 1024, &mut b, NO_CONTEXT)?;
             Ok(b[0])
         });
         let got: Vec<u8> = pieces.map(Result::unwrap).collect();

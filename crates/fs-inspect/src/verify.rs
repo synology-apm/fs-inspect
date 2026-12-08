@@ -14,7 +14,7 @@
 //!
 //! Only checksums, copies and reading: not the consistency between structures (link counts,
 //! a bitmap against what is allocated), as a file system checker does.
-use crate::CancelToken;
+use crate::{CancelToken, ReadContext};
 use fs_inspect_core::FindingExt;
 pub use fs_inspect_core::{Finding, FindingKind, FindingSite, FindingSiteKind, Outcome, StructureKind};
 
@@ -43,17 +43,21 @@ pub struct VerifyOptions {
     pub data: bool,
     /// Findings kept, at most; past it they are counted ([`VerifyReport::dropped`]).
     pub max_findings: usize,
+    /// The context each read of file data carries (default none): a file's content and the
+    /// data the file system's own checksums cover.
+    pub read_context: ReadContext,
 }
 
 impl Default for VerifyOptions {
     fn default() -> Self {
-        VerifyOptions { data: false, max_findings: MAX_FINDINGS }
+        VerifyOptions { data: false, max_findings: MAX_FINDINGS, read_context: ReadContext::default() }
     }
 }
 
 fs_inspect_core::with_setters! { VerifyOptions {
     data / with_data: bool,
     max_findings / with_max_findings: usize,
+    read_context / with_read_context: ReadContext,
 } }
 
 /// How many structures of a kind a verification checked.
@@ -293,9 +297,9 @@ fn run(
     files: &Arc<dyn fs_inspect_core::Filesystem>,
     opts: &VerifyOptions,
 ) -> Result<()> {
-    fs.verify(&VerifyScope::default().with_data(opts.data))?;
+    fs.verify(&VerifyScope::default().with_data(opts.data).with_read_context(opts.read_context.clone()))?;
     let Some(ns) = files.clone().namespace() else { return Ok(()) };
-    let mut v = Walk { sink, ns: &ns, data: opts.data, files: HashSet::new(), mark: 0 };
+    let mut v = Walk { sink, ns: &ns, data: opts.data, ctx: &opts.read_context, files: HashSet::new(), mark: 0 };
     for root in ns.roots()? {
         let before = sink.count();
         if let Err(e) = ns.node_info(root.node, Want::ALL) {
@@ -313,6 +317,8 @@ struct Walk<'a> {
     sink: &'a Collector,
     ns: &'a Arc<dyn Namespace>,
     data: bool,
+    /// The context each read of a file's content carries.
+    ctx: &'a ReadContext,
     /// Files whose content was read (a hard link's other names are not read again).
     files: HashSet<fs_inspect_core::ns::NodeId>,
     /// The finding count after the last entry: what listing a directory found since.
@@ -349,15 +355,13 @@ impl Walk<'_> {
     /// Every byte of `stream` of `node` read.
     fn read(&self, node: fs_inspect_core::ns::NodeId, stream: StreamId) -> Result<u64> {
         let r = self.ns.clone().open(node, stream)?;
+        let memo = fs_inspect_core::read::UnitMemo::new();
         let mut buf = vec![0u8; 1 << 20];
         let mut at = 0u64;
         while at < r.len() {
             let want = usize::try_from((r.len() - at).min(buf.len() as u64)).unwrap_or(buf.len());
-            let got = r.read_at(at, &mut buf[..want])?;
-            if got == 0 {
-                break;
-            }
-            at += got as u64;
+            crate::fs::read_jobs(&*r, &memo, &mut [(at, &mut buf[..want])], 1, self.ctx)?;
+            at += want as u64;
         }
         Ok(at)
     }
@@ -378,9 +382,9 @@ impl Visitor<()> for Walk<'_> {
 
 impl Walk<'_> {
     fn visit(&mut self, visit: Visit<'_, ()>) -> Result<Step<()>> {
-        let node = visit.entry.node;
+        let node = visit.listed.entry.node;
         let before = self.mark;
-        let info = match visit.info {
+        let info = match visit.listed.info {
             Some(Ok(i)) => i,
             Some(Err(e)) => {
                 self.damage(before, StructureKind::Node, Some(node), e)?;
@@ -429,6 +433,7 @@ impl Walk<'_> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use fs_inspect_io::NO_CONTEXT;
 
     fn finding(structure: StructureKind, at: u64, outcome: Outcome) -> Finding {
         Finding::new(&Site::new(structure).at(at), FindingKind::Mismatch, outcome, "x")
@@ -453,7 +458,7 @@ mod tests {
     fn a_wrong_copy_does_not_hide_a_read_that_failed() {
         let c = Collector::new(10);
         let ns: Arc<dyn Namespace> = Arc::new(crate::testns::MemNs::default());
-        let w = Walk { sink: &c, ns: &ns, data: false, files: HashSet::new(), mark: 0 };
+        let w = Walk { sink: &c, ns: &ns, data: false, ctx: NO_CONTEXT, files: HashSet::new(), mark: 0 };
         let before = c.count();
         c.finding(finding(StructureKind::ExtSuperblock, 1, Outcome::Recovered));
         w.damage(before, StructureKind::FileData, Some(NodeId::new(0, 7)), Error::corrupt("no copy holds")).unwrap();

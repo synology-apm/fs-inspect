@@ -23,6 +23,7 @@ use fs_inspect_core::Scope;
 use fs_inspect_core::exclude::{SWAP_HEAD, SwapKind, swap_signature};
 use fs_inspect_core::range::sort_coalesce;
 use fs_inspect_core::{ByteRange, DiagCode, Result};
+use fs_inspect_io::NO_CONTEXT;
 
 /// The object holding a volume's data.
 const ZVOL_OBJ: u64 = 1;
@@ -114,19 +115,25 @@ impl ZfsFs {
         }
         let mut budget = self.limits().max_tree_nodes;
         let shared = shared_txg(r, self.mos(), &h.dataset, &mut budget)?;
-        for_each_l0(r, &d, &mut budget, &mut |blkid, bp: &BlkPtr| {
-            // A block holding any of the kept head stays whole.
-            if blkid.saturating_mul(d.datablksz) >= from
-                && !bp.is_hole()
-                && !bp.embedded
-                && !bp.dedup
-                && bp.phys_birth() == bp.logical_birth
-                && bp.logical_birth > shared
-            {
-                self.bp_ranges(bp, out);
-            }
-            Ok(())
-        })?;
+        for_each_l0(
+            r,
+            &d,
+            &mut budget,
+            &mut |blkid, bp: &BlkPtr| {
+                // A block holding any of the kept head stays whole.
+                if blkid.saturating_mul(d.datablksz) >= from
+                    && !bp.is_hole()
+                    && !bp.embedded
+                    && !bp.dedup
+                    && bp.phys_birth() == bp.logical_birth
+                    && bp.logical_birth > shared
+                {
+                    self.bp_ranges(bp, out);
+                }
+                Ok(())
+            },
+            NO_CONTEXT,
+        )?;
         Ok(Some(used))
     }
 

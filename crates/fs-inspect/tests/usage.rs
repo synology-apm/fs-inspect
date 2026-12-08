@@ -9,6 +9,7 @@
 use fs_inspect::Named;
 use fs_inspect::io::{MemSource, SourceError};
 use fs_inspect::{BlockClass, BlockSource, ByteRange, DiskSet, DiskSpec, OpenOptions, VolumeMapOptions};
+use fs_inspect::{NO_CONTEXT, ReadContext};
 use fs_inspect_testkit::disk::{self, DiskPart, TableKind};
 use fs_inspect_testkit::sparse::SparseSource;
 use fs_inspect_testkit::{Placement, ROOT, SyntheticVolume, VolumeSpec};
@@ -67,8 +68,8 @@ struct HalfEmpty {
 }
 
 impl BlockSource for HalfEmpty {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-        self.inner.read_exact_at(offset, buf)
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+        self.inner.read_exact_at(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.inner.size()
@@ -90,7 +91,7 @@ fn usage_without_counters_is_the_map_s_unused_bytes() {
     }
     let image = {
         let s = v.source();
-        s.read_vec(0, s.size() as usize).unwrap()
+        s.read_vec(0, s.size() as usize, NO_CONTEXT).unwrap()
     };
     let d = disk::disk_image(TableKind::Gpt, 512, &[DiskPart::primary(&image)]);
     let open = || {

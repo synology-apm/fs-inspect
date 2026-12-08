@@ -5,7 +5,7 @@ use crate::CancelToken;
 use crate::ahead::Sibling;
 use crate::fs::{DirCursor, Listed};
 use fs_inspect_core::Result;
-use fs_inspect_core::ns::{NodeId, NodeKind, Presence};
+use fs_inspect_core::ns::{EntryStat, NodeId, NodeKind, Presence};
 use fs_inspect_core::{EntryId, Name};
 use std::sync::{Arc, OnceLock};
 
@@ -34,12 +34,10 @@ pub struct Listing {
 }
 
 impl Listing {
-    /// A listing of directory `dir` with no entries but `siblings`, as a read-ahead sees
-    /// them (a test's folder).
-    #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(crate) fn of_siblings(dir: NodeId, siblings: Vec<Sibling>) -> Listing {
-        Listing { dir, entries: Vec::new(), whole: false, siblings: OnceLock::from(Arc::from(siblings)) }
+    /// The listing of the one entry of directory `dir` found by name, `listed`
+    /// ([`FsHandle::lookup`](crate::fs::FsHandle::lookup)): not whole.
+    pub fn of_lookup(dir: NodeId, listed: Listed) -> Listing {
+        Listing { dir, entries: vec![listed], whole: false, siblings: OnceLock::new() }
     }
 
     pub fn dir(&self) -> NodeId {
@@ -86,19 +84,24 @@ impl Listing {
     }
 
     /// Its entries as a [`ReadAhead`](crate::fs::ReadAhead) reads them: a file is readable
-    /// when it was listed with its stat ([`Want::STAT`](crate::fs::Want::STAT) or more) and its
-    /// content is there (not only in the cloud).
+    /// when it was listed with its stat or entry stat ([`Want::STAT`](crate::fs::Want::STAT),
+    /// [`DirOptions::entry_stat`](crate::fs::DirOptions::entry_stat)) and its content is there
+    /// (not only in the cloud). An entry stat's size that lags only sizes the batches: a file's
+    /// content is read from its record.
     pub fn siblings(&self) -> &Arc<[Sibling]> {
         self.siblings.get_or_init(|| {
             self.entries
                 .iter()
-                .map(|e| match e.info.as_ref().and_then(|i| i.as_ref().ok()) {
-                    Some(i) => Sibling::new(
-                        e.entry.node,
-                        i.stat.size,
-                        i.stat.kind == NodeKind::File && i.stat.presence() == Presence::Normal,
-                    ),
-                    None => Sibling::new(e.entry.node, 0, false),
+                .map(|e| {
+                    let stat = e.info.as_ref().and_then(|i| i.as_ref().ok()).map(|i| EntryStat::from(&i.stat));
+                    match stat.as_ref().or_else(|| e.entry_stat.as_ref()?.as_ref().ok()) {
+                        Some(s) => Sibling::new(
+                            e.entry.node,
+                            s.size,
+                            s.kind == NodeKind::File && s.presence == Presence::Normal,
+                        ),
+                        None => Sibling::new(e.entry.node, 0, false),
+                    }
                 })
                 .collect()
         })
@@ -118,7 +121,11 @@ impl Listing {
                 }
                 _ => 0,
             };
-            size_of::<Listed>() + size_of::<Sibling>() + name + info
+            let entry_stat = match &e.entry_stat {
+                Some(Ok(_)) => size_of::<EntryStat>(),
+                _ => 0,
+            };
+            size_of::<Listed>() + size_of::<Sibling>() + name + info + entry_stat
         };
         self.entries.iter().map(each).sum()
     }
@@ -172,5 +179,9 @@ mod tests {
         let rest = cur.collect(None).unwrap();
         assert!(!rest.is_whole() && rest.len() == 3);
         assert!(rest.siblings().iter().all(|s| !s.readable), "no stat: nothing to read ahead");
+
+        let shown = fs.dir(root, &DirOptions::default().with_entry_stat(true), None).collect(None).unwrap();
+        assert!(shown.entries().iter().all(|e| e.info.is_none()));
+        assert_eq!(shown.siblings(), s, "entry stats: read ahead as with stats");
     }
 }

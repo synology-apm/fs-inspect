@@ -4,14 +4,10 @@
 use fs_inspect_core::Named;
 use std::collections::HashMap;
 
-use super::naming::{
-    Chosen, ChosenMount, Claim, ContainerFacts, DiskFacts, GroupAt, MountFacts, RootFacts, SetFacts, SetNames, VolumeAt,
-};
+use super::naming::{ContainerFacts, DiskFacts, GroupAt, SetFacts, SetNames, VolumeAt};
 use super::scan::{Found, Place, Scan};
-use super::{CatalogGroup, CatalogGroupIndex, CatalogMount, CatalogVolume, CatalogVolumeIndex, GroupOf, MountBy};
-use crate::guest::{GuestMount, GuestOs};
+use super::{CatalogGroup, CatalogGroupIndex, CatalogVolume, CatalogVolumeIndex, GroupOf};
 use crate::set::{ContainerIndex, DiskIndex, Ix};
-use fs_inspect_core::FsKind;
 
 /// Which found volumes each group holds: the disks first (by place, in order), then the
 /// containers holding a volume, in the set's order.
@@ -23,14 +19,8 @@ pub(super) struct Layout {
     disks: usize,
 }
 
-/// What naming is told of `scan`'s volumes on `disks` disks (each volume's mounts are set on
-/// its facts), and where each volume goes.
-pub(super) fn set_facts(scan: &mut Scan, disks: usize) -> (SetFacts, Layout) {
-    // Each system's place among naming's roots.
-    let systems: Vec<(usize, GuestOs)> = scan.guest.systems.iter().enumerate().map(|(i, s)| (i, s.os)).collect();
-    for f in &mut scan.found {
-        f.facts.mounts = mounts(scan.guest.mounts.as_slice(), &systems, f);
-    }
+/// What naming is told of `scan`'s volumes on `disks` disks, and where each volume goes.
+pub(super) fn set_facts(scan: &Scan, disks: usize) -> (SetFacts, Layout) {
     let found = &scan.found;
     let mut containers: Vec<usize> = found
         .iter()
@@ -56,7 +46,6 @@ pub(super) fn set_facts(scan: &mut Scan, disks: usize) -> (SetFacts, Layout) {
             .map(|&c| &scan.containers[c])
             .map(|c| ContainerFacts { kind: c.kind, name: c.name.clone(), volumes: Vec::new() })
             .collect(),
-        roots: Vec::new(),
     };
     for (at, list) in &members {
         let volumes = list.iter().map(|&i| found[i].facts.clone()).collect();
@@ -70,45 +59,8 @@ pub(super) fn set_facts(scan: &mut Scan, disks: usize) -> (SetFacts, Layout) {
             GroupAt::Container(c) => facts.containers[c].volumes = volumes,
         }
     }
-    // The systems, each on the volume (and root) it lives on.
-    for (s, &(_, os)) in scan.guest.systems.iter().zip(&systems) {
-        let volume = found
-            .iter()
-            .position(|f| f.volume == s.volume && f.root.is_none_or(|r| r == s.root || f.fs != Some(FsKind::Apfs)))
-            .and_then(|i| {
-                let at = slot(found[i].at);
-                Some(VolumeAt { group: at, index: members.get(&at)?.iter().position(|&x| x == i)? })
-            })
-            .unwrap_or(VolumeAt { group: GroupAt::Disk(usize::MAX), index: 0 });
-        facts.roots.push(RootFacts { os, volume });
-    }
     let disks = facts.disks.len();
     (facts, Layout { members, containers, disks })
-}
-
-/// The mounts of found volume `f` among `mounts`, `systems` giving each guest system's place
-/// among naming's roots. A mount of no system (a ZFS mount point) is kept.
-fn mounts(mounts: &[GuestMount], systems: &[(usize, GuestOs)], f: &Found) -> Vec<MountFacts> {
-    mounts
-        .iter()
-        .filter(|m| m.volume == f.volume)
-        .filter_map(|m| {
-            let by = match m.system {
-                Some(s) => Claim::System(systems.get(s.ix())?.0),
-                None => Claim::Unclaimed,
-            };
-            Some(MountFacts { by, target: m.at.clone(), default_root: f.root == Some(m.root) })
-        })
-        .collect()
-}
-
-/// Chosen mount `m` as a catalog tells it.
-fn mount_info(m: &ChosenMount) -> CatalogMount {
-    let by = match m.by {
-        Chosen::System { os, .. } => MountBy::System(os),
-        Chosen::Unclaimed => MountBy::Unclaimed,
-    };
-    CatalogMount { by, at: m.target.clone() }
 }
 
 /// The volumes of `scan` in `order`, laid out as `layout` and named `names`, and their groups
@@ -156,7 +108,6 @@ pub(super) fn assemble(
                     fs_kind: f.fs,
                     label: f.label,
                     size: f.size,
-                    mount: n.mount.as_ref().map(mount_info),
                     disks: f.disks.into_iter().map(DiskIndex).collect(),
                     state: f.state,
                 },

@@ -8,6 +8,7 @@ use crate::format::tree::Key;
 use crate::synth::encode::{self, FSID, NS, key_bytes};
 use fs_inspect_core::bytes::{put_u16, put_u32, put_u64};
 use fs_inspect_core::{ByteRange, Confidence, DriverContext, ErrorKind, Filesystem, FsKind, RangeCursor, Sniff};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::{DynSource, MemSource};
 use proptest::prelude::*;
 use std::sync::Arc;
@@ -591,7 +592,7 @@ fn replay_log_leaves(src: &DynSource) -> Vec<LogLeaf> {
         walk_nodes(r, root, 1 << 20, &mut |n: &Node| {
             if n.level == 0 && n.nritems > 0 {
                 let copies = r.map().map(n.logical, ns as u64)?;
-                let bytes = src.read_vec(copies[0], ns)?;
+                let bytes = src.read_vec(copies[0], ns, NO_CONTEXT)?;
                 // The header, then one item header (key, data offset and size) per item.
                 out.push((copies, bytes, 101 + 25 * n.nritems as usize..ns));
             }

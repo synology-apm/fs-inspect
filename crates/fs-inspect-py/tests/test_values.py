@@ -71,7 +71,7 @@ def test_results_have_no_constructor() -> None:
     for cls in (fi.Stat, fi.DirEntry, fi.RootInfo, fi.Diagnostic, fi.Note, fi.LogicalId):
         with pytest.raises(TypeError):
             cls()
-    for variant in (fi.Answer.Alone, fi.VolumeState.Clean, fi.SetDisk.Unreadable, fi.GroupOf.Disk):
+    for variant in (fi.VolumeState.Clean, fi.SetDisk.Unreadable, fi.GroupOf.Disk):
         with pytest.raises(TypeError, match="cannot be created"):
             variant()
 
@@ -96,11 +96,9 @@ def test_inputs_compare_by_what_they_hold() -> None:
     assert hash(o) == hash(o.replace())
     assert isinstance(o.scratch_dir, os.PathLike) and os.fspath(o.scratch_dir) == "tmp"
     stats = fi.IoStats()
-    assert (
-        fi.OpenOptions(io_stats=stats)
-        == fi.OpenOptions(io_stats=stats)
-        != fi.OpenOptions(io_stats=fi.IoStats())
-    ), "a counter is itself"
+    assert fi.OpenOptions(io_stats=stats) == fi.OpenOptions(io_stats=stats) != fi.OpenOptions(io_stats=fi.IoStats()), (
+        "a counter is itself"
+    )
     a = fi.AclEntry(1, 6, 1000)
     assert a.replace(perm=4) == fi.AclEntry(1, 4, 1000) and hash(a) == hash(fi.AclEntry(1, 6, 1000))
     assert repr(a) == "AclEntry(tag=1, perm=6, id=1000)"

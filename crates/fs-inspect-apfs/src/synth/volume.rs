@@ -3,7 +3,9 @@
 //! the container object map, one volume superblock, the volume object map and an FS tree (one
 //! leaf, or a root index node over two leaves) with inodes, xattr streams and extents; or, sealed
 //! ([`Sealing`]), a header-less hashed FS tree, a file extent tree and integrity metadata. The
-//! same model always builds the same bytes, so a test mutates the model and rebuilds.
+//! same model always builds the same bytes, so a test mutates the model and rebuilds. A
+//! deeper FS tree ([`Model::index_nodes`]) and a volume object map of several leaves
+//! ([`Model::omap_leaves`]) have each level's nodes next to each other on disk.
 
 pub use super::DESC_BASE;
 use super::{Synth, put_header as header};
@@ -21,7 +23,9 @@ pub const NX_OMAP_TREE: u64 = 25;
 pub const VOL_SB: u64 = 26;
 pub const VOL_OMAP: u64 = 27;
 pub const VOL_OMAP_TREE: u64 = 28;
-/// FS tree nodes: root at 29, leaves from 30 when there are several ([`Model::leaves`]).
+/// FS tree nodes: root at 29, leaves from 30 when there are several ([`Model::leaves`]), then
+/// the index nodes between them ([`Model::index_nodes`]), then the volume object map's leaves
+/// ([`Model::omap_leaves`]).
 pub const FS_ROOT: u64 = 29;
 /// A sealed volume's integrity metadata and file extent tree.
 pub const INTEGRITY: u64 = 32;
@@ -114,6 +118,12 @@ pub struct Model {
     /// FS tree leaves: 1, the root alone; more, under a root index node, the records split
     /// evenly (at most 2 when sealed: the integrity metadata follows them).
     pub leaves: u64,
+    /// FS tree index nodes: more than 1, the leaves split evenly under them, below a root at
+    /// level 2 (not sealed).
+    pub index_nodes: u64,
+    /// Volume object map leaves: more than 1, the mappings split evenly under a root index
+    /// node.
+    pub omap_leaves: u64,
     pub files: Vec<SFile>,
     /// More used blocks (outside any file).
     pub extra_used: Vec<u64>,
@@ -148,6 +158,8 @@ impl Model {
             fs_flags: 1,
             encrypted_nodes: false,
             leaves: 1,
+            index_nodes: 1,
+            omap_leaves: 1,
             files: vec![a, b, c],
             extra_used: Vec::new(),
             chunk_xid: 1,
@@ -155,6 +167,16 @@ impl Model {
             role: 0,
             volume_group: [0; 16],
         }
+    }
+
+    /// Block of FS tree index node `i` ([`index_nodes`](Self::index_nodes)).
+    fn index_block(&self, i: u64) -> u64 {
+        FS_ROOT + 1 + self.leaves.max(2) + i
+    }
+
+    /// Block of volume object map leaf `i` ([`omap_leaves`](Self::omap_leaves)).
+    fn omap_leaf_block(&self, i: u64) -> u64 {
+        self.index_block(if self.index_nodes > 1 { self.index_nodes } else { 0 }) + i
     }
 
     /// The hash a sealed model's FS tree holds of its nodes.
@@ -168,7 +190,11 @@ impl Model {
 
     pub fn used(&self) -> Vec<bool> {
         let mut u = vec![false; BLOCKS as usize];
-        let meta_end = if self.sealed.is_some() { FEXT_TREE + 1 } else { FS_ROOT + 1 + self.leaves.max(2) };
+        let meta_end = if self.sealed.is_some() {
+            FEXT_TREE + 1
+        } else {
+            self.omap_leaf_block(if self.omap_leaves > 1 { self.omap_leaves } else { 0 })
+        };
         for x in u.iter_mut().take(meta_end as usize) {
             *x = true;
         }
@@ -298,6 +324,31 @@ impl Model {
                 };
                 idx.push((part[0].0.clone(), val));
             }
+            let mut root_level = 1;
+            if self.index_nodes > 1 {
+                assert!(self.sealed.is_none(), "synthetic sealed volume: no index nodes below the root");
+                let n = self.index_nodes as usize;
+                let parts: Vec<_> = (0..n).map(|i| idx[i * idx.len() / n..(i + 1) * idx.len() / n].to_vec()).collect();
+                idx = Vec::new();
+                for (i, part) in parts.iter().enumerate() {
+                    let oid = FS_ROOT_OID + 1 + self.leaves + i as u64;
+                    let blk = self.index_block(i as u64);
+                    let spec = NodeSpec {
+                        oid,
+                        xid: self.vol_xid,
+                        kind: 3,
+                        subtype: 0x0E,
+                        flags: 0,
+                        level: 1,
+                        fixed: None,
+                        info_flags: 0,
+                    };
+                    put_block(&mut img, blk, &fs_node(false, &spec, part));
+                    omap.push(fs_entry(oid, blk));
+                    idx.push((part[0].0.clone(), oid.to_le_bytes().to_vec()));
+                }
+                root_level = 2;
+            }
             let root = fs_node(
                 hash.is_some(),
                 &NodeSpec {
@@ -306,7 +357,7 @@ impl Model {
                     kind: 2,
                     subtype: 0x0E,
                     flags: 0x1,
-                    level: 1,
+                    level: root_level,
                     fixed: None,
                     info_flags: 0,
                 },
@@ -361,23 +412,33 @@ impl Model {
             );
         }
         put_block(&mut img, VOL_OMAP, &omap_phys(VOL_OMAP, self.vol_xid, VOL_OMAP_TREE));
-        put_block(
-            &mut img,
-            VOL_OMAP_TREE,
-            &node(
-                &NodeSpec {
-                    oid: VOL_OMAP_TREE,
-                    xid: self.vol_xid,
-                    kind: PHYSICAL | 2,
-                    subtype: 0x0B,
-                    flags: 0x7,
-                    level: 0,
-                    fixed: Some((16, 16)),
-                    info_flags: 0x10,
-                },
-                &omap,
-            ),
-        );
+        let omap_node = |oid: u64, level: u16, flags: u16, entries: &[(Vec<u8>, Vec<u8>)]| {
+            let kind = PHYSICAL | if flags & 1 != 0 { 2 } else { 3 };
+            let spec = NodeSpec {
+                oid,
+                xid: self.vol_xid,
+                kind,
+                subtype: 0x0B,
+                flags,
+                level,
+                fixed: Some((16, 16)),
+                info_flags: 0x10,
+            };
+            node(&spec, entries)
+        };
+        if self.omap_leaves > 1 {
+            let n = self.omap_leaves as usize;
+            let mut idx = Vec::new();
+            for i in 0..n {
+                let part = &omap[i * omap.len() / n..(i + 1) * omap.len() / n];
+                let blk = self.omap_leaf_block(i as u64);
+                put_block(&mut img, blk, &omap_node(blk, 0, 0x6, part));
+                idx.push((part[0].0.clone(), blk.to_le_bytes().to_vec()));
+            }
+            put_block(&mut img, VOL_OMAP_TREE, &omap_node(VOL_OMAP_TREE, 1, 0x5, &idx));
+        } else {
+            put_block(&mut img, VOL_OMAP_TREE, &omap_node(VOL_OMAP_TREE, 0, 0x7, &omap));
+        }
         img
     }
 

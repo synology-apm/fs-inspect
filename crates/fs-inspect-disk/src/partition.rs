@@ -16,6 +16,7 @@ use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::{bytes_at, u32_at, u64_at};
 use fs_inspect_core::checksum::{crc32, field_crc_ok};
 use fs_inspect_core::{Confidence, DiagCode, Diagnostic, FsKind, Integrity, Result, guid};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::Prefetched;
 use fs_inspect_io::{BlockSource, ByteRange};
 use std::collections::HashSet;
@@ -158,7 +159,7 @@ fn head(disk: &dyn BlockSource) -> Result<Option<(Vec<u8>, Prefetched)>> {
     let ahead = Prefetched::read(disk, [ByteRange::new(0, 512), ByteRange::from_bounds(end, size)])?;
     let s0 = match ahead.get(0, 512) {
         Some(s0) => s0.to_vec(),
-        None => disk.read_vec(0, 512)?,
+        None => disk.read_vec(0, 512, NO_CONTEXT)?,
     };
     Ok(Some((s0, ahead)))
 }
@@ -176,7 +177,7 @@ fn read_at(disk: &dyn BlockSource, at: u64, len: u64) -> Result<Option<Vec<u8>>>
         return Ok(None);
     }
     let mut b = vec![0u8; len as usize];
-    disk.read_exact_at(at, &mut b)?;
+    disk.read_exact_at(at, &mut b, NO_CONTEXT)?;
     Ok(Some(b))
 }
 
@@ -279,7 +280,7 @@ fn scan_table(
                 let t = probed(disk, t, probe)?;
                 let dynamic = t.partitions.iter().any(|p| matches!(p.scheme, Scheme::Mbr { kind: 0x42, .. }))
                     && disk.size() >= 7 * ss
-                    && disk.read_vec(6 * ss, 8)? == b"PRIVHEAD";
+                    && disk.read_vec(6 * ss, 8, NO_CONTEXT)? == b"PRIVHEAD";
                 if dynamic || t.partitions.iter().any(|p| p.fs.is_some()) {
                     return Ok(t);
                 }

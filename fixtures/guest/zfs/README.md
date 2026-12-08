@@ -48,4 +48,4 @@ and partition GUIDs are fixed by the generator; other identifiers and times diff
 - `crates/fs-inspect/tests/guest.rs` (`linux_on_zfs`): the datasets mount at their
   `mountpoint`, the legacy one where the fstab says.
 - `crates/fs-inspect/tests/catalog.rs`, `crates/fs-inspect-py/tests/test_catalog.py`: the
-  catalog names each volume as the guest does.
+  catalog names each volume, `mounts` the mount it is shown at.

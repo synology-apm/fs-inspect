@@ -17,7 +17,9 @@ use fs_inspect_core::StructureKind;
 use fs_inspect_core::bytes::{bytes_at, u16_at, u32_at, u64_at};
 use fs_inspect_core::checksum::{crc32c, field_crc_ok};
 use fs_inspect_core::{Error, Integrity, Result, guid};
-use fs_inspect_io::{BlockSource, ByteRange, DynSource};
+use fs_inspect_io::batch::{Place, read_mapped};
+use fs_inspect_io::{BlockSource, ByteRange, DynSource, RunBuf, check_range};
+use fs_inspect_io::{NO_CONTEXT, ReadContext};
 use fs_inspect_io::{SourceError, SourceErrorKind};
 use std::sync::Arc;
 
@@ -51,7 +53,7 @@ pub(crate) fn is_vhdx(file: &dyn BlockSource) -> Result<bool> {
         return Ok(false);
     }
     let mut sig = [0u8; 8];
-    file.read_exact_at(0, &mut sig)?;
+    file.read_exact_at(0, &mut sig, NO_CONTEXT)?;
     Ok(&sig == b"vhdxfile")
 }
 
@@ -60,7 +62,7 @@ fn read(file: &dyn BlockSource, at: u64, len: u64, what: &str) -> Result<Vec<u8>
         return Err(corrupt(format!("VHDX {what} at {at} (+{len}) is past the end of the file")));
     }
     let mut b = vec![0u8; len as usize];
-    file.read_exact_at(at, &mut b)?;
+    file.read_exact_at(at, &mut b, NO_CONTEXT)?;
     Ok(b)
 }
 
@@ -231,7 +233,9 @@ struct Vhdx {
 }
 
 impl Vhdx {
-    fn read_block(&self, b: u64, within: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    /// Where the `n` bytes from `within` of block `b` are: zeros when the block holds no
+    /// payload, else in the file (`DataMissing` when the file ends before the block).
+    fn place(&self, b: u64, within: u64, n: u64) -> Result<Place, SourceError> {
         let entry = self.bat[(b + b / self.chunk_ratio) as usize];
         match entry & 7 {
             PAYLOAD_FULLY_PRESENT => {
@@ -249,34 +253,45 @@ impl Vhdx {
                         format!("VHDX block {b} at {at} is past the end of the file ({} bytes)", self.file.size());
                     return Err(SourceError::new(
                         SourceErrorKind::DataMissing,
-                        format!("{} bytes at offset {} are missing: {why}", buf.len(), at + within),
+                        format!("{n} bytes at offset {} are missing: {why}", at + within),
                     ));
                 }
-                self.file.read_exact_at(at + within, buf)
+                Ok(Place::At { target: 0, offset: at + within })
             }
-            PAYLOAD_NOT_PRESENT | PAYLOAD_UNDEFINED | PAYLOAD_ZERO | PAYLOAD_UNMAPPED => {
-                buf.fill(0);
-                Ok(())
-            }
+            PAYLOAD_NOT_PRESENT | PAYLOAD_UNDEFINED | PAYLOAD_ZERO | PAYLOAD_UNMAPPED => Ok(Place::Zeros),
             s => Err(SourceError::new(SourceErrorKind::Corrupt, format!("VHDX block {b} in state {s}"))),
         }
+    }
+
+    /// The span from `pos`, at most `max` bytes and within one block, and where it is.
+    fn span(&self, pos: u64, max: u64) -> Result<(u64, Place), SourceError> {
+        let (b, within) = (pos / self.block_size, pos % self.block_size);
+        let n = (self.block_size - within).min(max);
+        Ok((n, self.place(b, within, n)?))
     }
 }
 
 impl BlockSource for Vhdx {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
-        if offset.checked_add(buf.len() as u64).is_none_or(|end| end > self.size) {
-            return Err(SourceError::out_of_range(offset, buf.len(), self.size));
-        }
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
+        check_range(offset, buf.len(), self.size)?;
         let mut done = 0usize;
         while done < buf.len() {
-            let pos = offset + done as u64;
-            let (b, within) = (pos / self.block_size, pos % self.block_size);
-            let n = ((self.block_size - within) as usize).min(buf.len() - done);
-            self.read_block(b, within, &mut buf[done..done + n])?;
-            done += n;
+            let (n, place) = self.span(offset + done as u64, (buf.len() - done) as u64)?;
+            let piece = &mut buf[done..done + n as usize];
+            match place {
+                Place::Zeros => piece.fill(0),
+                Place::At { offset, .. } => self.file.read_exact_at(offset, piece, ctx)?,
+            }
+            done += n as usize;
         }
         Ok(())
+    }
+    /// The batch translated to the file and handed to it as one batch.
+    fn read_batch(&self, runs: &mut [RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+        for r in runs.iter() {
+            check_range(r.offset, r.buf.len(), self.size)?;
+        }
+        read_mapped(runs, &mut |pos, max| self.span(pos, max), &mut |_, runs| self.file.read_batch(runs, ctx))
     }
     fn size(&self) -> u64 {
         self.size

@@ -68,9 +68,9 @@ pub struct ExtFs {
     notes: Vec<Diagnostic>,
     /// Fixed metadata block ranges (see [`ExtFs::fixed_metadata`]), made once.
     pub(crate) fixed: std::sync::OnceLock<Vec<(u64, u64)>>,
-    /// On disk, the blocks a pending journal replay writes, or why it cannot be told: lookups
-    /// that read them are refused (see `dir`).
-    pub(crate) pending: std::sync::OnceLock<std::result::Result<Option<std::collections::BTreeSet<u64>>, String>>,
+    /// On disk, the blocks a pending journal replay writes (`None`: no replay pending), or why
+    /// it cannot be told: lookups that read them are refused (see `dir`). Set at open.
+    pub(crate) pending: Result<Option<std::collections::BTreeSet<u64>>>,
     /// The internal journal's superblock as read at open (`None`: no internal journal).
     journal: Option<Result<journal::JournalSb>>,
     /// The inode table blocks the batches of a walk share while it holds them
@@ -332,25 +332,19 @@ fn internal_journal(vol: &Volume, log: Option<&Result<journal::Log>>) -> Result<
     }
 }
 
-/// What [`ExtFs::replayed`] tells, from the log read at open: the blocks a pending replay
-/// writes. Unset when no replay is pending.
-fn replay_targets(
-    vol: &Volume,
-    log: Option<&Result<journal::Log>>,
-) -> std::sync::OnceLock<std::result::Result<Option<std::collections::BTreeSet<u64>>, String>> {
-    let cell = std::sync::OnceLock::new();
-    if let Some(log) = log
-        && vol.sb.has_compat(crate::format::sb::compat::HAS_JOURNAL)
-    {
-        let r = match log {
-            Err(e) => Err(e.to_string()),
-            Ok(_) if vol.sb.journal_inum == 0 => Err("its journal is external".into()),
-            Ok(l) if l.fast_commit => Err("a fast-commit replay is pending".into()),
-            Ok(l) => Ok(Some(l.targets())),
-        };
-        let _ = cell.set(r);
-    }
-    cell
+/// What [`ExtFs::pending`] tells, from the log read at open: the blocks a pending replay
+/// writes (`None` when no replay is pending), or why they cannot be told.
+fn replay_targets(vol: &Volume, log: Option<&Result<journal::Log>>) -> Result<Option<std::collections::BTreeSet<u64>>> {
+    let why = match log {
+        Some(log) if vol.sb.has_compat(crate::format::sb::compat::HAS_JOURNAL) => match log {
+            Err(e) => e.to_string(),
+            Ok(_) if vol.sb.journal_inum == 0 => "its journal is external".into(),
+            Ok(l) if l.fast_commit => "a fast-commit replay is pending".into(),
+            Ok(l) => return Ok(Some(l.targets())),
+        },
+        _ => return Ok(None),
+    };
+    Err(Error::unsupported(format!("ext lookup while the journal needs replay: {why}")))
 }
 
 impl fastcommit::Base for Volume {
@@ -508,7 +502,7 @@ impl ExtFs {
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn warnings(&self) -> Vec<String> {
         let notes = match fs_inspect_core::Filesystem::consistency(self) {
-            fs_inspect_core::Consistency::Inconsistent { notes, .. } => notes,
+            Ok(fs_inspect_core::Consistency::Inconsistent { notes, .. }) => notes,
             _ => Vec::new(),
         };
         self.diag.own().into_iter().chain(notes).map(|d| d.message).collect()
@@ -627,7 +621,7 @@ impl fs_inspect_core::Filesystem for ExtFs {
     fn free_bytes(&self) -> Option<u64> {
         let vol = &self.vol;
         let span = vol.geo.blocks_count.checked_mul(vol.geo.block_size)?;
-        let trusted = matches!(fs_inspect_core::Filesystem::consistency(self), fs_inspect_core::Consistency::Clean)
+        let trusted = matches!(fs_inspect_core::Filesystem::consistency(self), Ok(fs_inspect_core::Consistency::Clean))
             && span == self.info.size
             && vol.descs.len() as u64 == u64::from(vol.geo.group_count)
             && vol.descs.iter().all(|d| d.csum_ok);
@@ -723,9 +717,9 @@ impl fs_inspect_core::Filesystem for ExtFs {
     /// `needs_recovery` (the journal holds transactions to replay; their bitmaps are read, so
     /// the allocation map covers them), else for a volume without a journal its `s_state`.
     /// Recovered (opened over its replay): clean.
-    fn consistency(&self) -> fs_inspect_core::Consistency {
+    fn consistency(&self) -> Result<fs_inspect_core::Consistency> {
         let sb = &self.vol.sb;
-        if self.recovered.is_some() {
+        Ok(if self.recovered.is_some() {
             fs_inspect_core::Consistency::Clean
         } else if sb.has_incompat(incompat::RECOVER) {
             fs_inspect_core::Consistency::Inconsistent {
@@ -741,7 +735,7 @@ impl fs_inspect_core::Filesystem for ExtFs {
             }
         } else {
             fs_inspect_core::Consistency::Clean
-        }
+        })
     }
 }
 

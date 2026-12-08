@@ -28,9 +28,7 @@ class Runner:
     runner."""
 
     def __init__(self, max_calls: int = 64) -> None:
-        self._pool = concurrent.futures.ThreadPoolExecutor(
-            max_calls, thread_name_prefix="fs-inspect"
-        )
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_calls, thread_name_prefix="fs-inspect")
 
     async def run(self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
         """``fn(*args, **kwargs)`` on one of the runner's threads. Cancelling the await waits

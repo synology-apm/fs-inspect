@@ -239,7 +239,7 @@ impl DirSink {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::export::tar::tests::FailingReader;
+    use crate::testns::Failing;
     use fs_inspect_core::ByteRange;
     use fs_inspect_core::ns::NodeId;
 
@@ -248,20 +248,30 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut sink = DirSink::new(tmp.path()).unwrap();
         let data = vec![7u8; 3 << 20];
-        let bad = FailingReader { data: data.clone(), fail_at: 3 << 19 };
-        let good = FailingReader { data: b"after it".to_vec(), fail_at: u64::MAX };
+        let bad = Failing::new(data.clone(), 3 << 19);
+        let good = Failing::new(b"after it".to_vec(), u64::MAX);
         let st = Stat::new(NodeId::new(0, 1), NodeKind::File, data.len() as u64);
         let entry = |path| Entry { path, stat: &st, xattrs: vec![], security: None, metadata: false, cloud: None };
         let whole = Content {
+            memo: fs_inspect_core::read::UnitMemo::new(),
             ahead: 4,
             reader: &bad,
             size: data.len() as u64,
             data: vec![ByteRange::new(0, data.len() as u64)],
             prefetched: None,
+            ctx: crate::ReadContext::default(),
         };
         assert!(sink.add(&entry("bad"), Item::File { content: whole, streams: vec![] }).is_err());
         assert!(!tmp.path().join("bad").exists());
-        let ok = Content { ahead: 4, reader: &good, size: 8, data: vec![ByteRange::new(0, 8)], prefetched: None };
+        let ok = Content {
+            memo: fs_inspect_core::read::UnitMemo::new(),
+            ahead: 4,
+            reader: &good,
+            size: 8,
+            data: vec![ByteRange::new(0, 8)],
+            prefetched: None,
+            ctx: crate::ReadContext::default(),
+        };
         sink.add(&entry("ok"), Item::File { content: ok, streams: vec![] }).unwrap();
         sink.finish().unwrap();
         assert_eq!(std::fs::read(tmp.path().join("ok")).unwrap(), b"after it");

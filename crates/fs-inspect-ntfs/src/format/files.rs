@@ -213,7 +213,7 @@ impl FileMap for NtfsFs {
     /// read as zeros, settled only when the volume is clean: its `$LogFile` says so, or this
     /// instance reads it over the log's replay.
     fn for_each(&self, f: &mut dyn FnMut(FileInfo) -> Result<()>) -> Result<()> {
-        let mut out = FileInfos { fs: self, clean: self.consistency().is_clean(), f };
+        let mut out = FileInfos { fs: self, clean: self.consistency()?.is_clean(), f };
         self.walk_user_records(None, None, &mut out)
     }
 }

@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 #![allow(unsafe_code)]
 
+use fs_inspect::NO_CONTEXT;
 use fs_inspect::Named;
 use fs_inspect::io::MemSource;
 use fs_inspect::{
@@ -24,7 +25,7 @@ struct Ctx {
     released: Arc<AtomicUsize>,
 }
 
-extern "C" fn read_at(ctx: *mut c_void, offset: u64, buf: *mut u8, len: usize) -> i32 {
+extern "C" fn read_at(ctx: *mut c_void, offset: u64, buf: *mut u8, len: usize, _: *mut c_void) -> i32 {
     // SAFETY: ctx is the Ctx leaked by the test; buf has room for len bytes.
     let data = &unsafe { &*(ctx as *const Ctx) }.data;
     let (s, e) = (offset as usize, offset as usize + len);
@@ -1715,11 +1716,11 @@ fn volume_state() {
     assert!(last_error().contains("fs_inspect_open_options.flags 0x80000000: unknown bits"), "{}", last_error());
 }
 
-/// A Windows system whose SYSTEM hive is damaged: the catalog says which volume's system files
+/// A Windows system whose SYSTEM hive is damaged: the mounts say which volume's system files
 /// could not be read and why (`_GUEST_UNREAD`, damaged); a problem past the last is
-/// `FS_INSPECT_E_NOT_FOUND`, a NULL catalog an invalid argument.
+/// `FS_INSPECT_E_NOT_FOUND`, a NULL snapshot an invalid argument.
 #[test]
-fn a_catalog_names_the_system_volume_it_could_not_read() {
+fn mounts_name_the_system_volume_they_could_not_read() {
     use fs_inspect::BlockSource;
     let mut hive = fs_inspect_testkit::regf::HiveBuilder::new()
         .key("MountedDevices")
@@ -1734,21 +1735,21 @@ fn a_catalog_names_the_system_volume_it_could_not_read() {
     let runs = v.file(f).data().expect("data").runs().to_vec();
     v.write_stream(&runs, 0, &hive);
     let src = v.source();
-    let disks = open_raw(src.read_vec(0, src.size() as usize).unwrap());
-    let mut cat = ptr::null_mut();
-    assert_eq!(fs_inspect_disks_catalog(disks, &mut cat, ptr::null()), FS_INSPECT_OK, "{}", last_error());
+    let disks = open_raw(src.read_vec(0, src.size() as usize, NO_CONTEXT).unwrap());
+    let mut mounts = ptr::null_mut();
+    assert_eq!(fs_inspect_disks_mounts(disks, &mut mounts, ptr::null()), FS_INSPECT_OK, "{}", last_error());
     let mut n = 0usize;
-    assert_eq!(fs_inspect_catalog_problem_count(cat, &mut n), FS_INSPECT_OK);
+    assert_eq!(fs_inspect_mounts_problem_count(mounts, &mut n), FS_INSPECT_OK);
     assert_eq!(n, 1);
-    let mut p: FsInspectCatalogProblem = sized();
-    assert_eq!(fs_inspect_catalog_problem_get(cat, 0, &mut p), FS_INSPECT_OK, "{}", last_error());
+    let mut p: FsInspectMountsProblem = sized();
+    assert_eq!(fs_inspect_mounts_problem_get(mounts, 0, &mut p), FS_INSPECT_OK, "{}", last_error());
     assert_eq!(
         (p.kind, p.unreadable, p.has_volume, p.volume),
-        (FS_INSPECT_CATALOG_PROBLEM_GUEST_UNREAD, FS_INSPECT_DISK_PROBLEM_DAMAGED, true, 0)
+        (FS_INSPECT_MOUNTS_PROBLEM_GUEST_UNREAD, FS_INSPECT_DISK_PROBLEM_DAMAGED, true, 0)
     );
-    assert_eq!(fs_inspect_catalog_problem_get(cat, 1, &mut p), FS_INSPECT_E_NOT_FOUND);
+    assert_eq!(fs_inspect_mounts_problem_get(mounts, 1, &mut p), FS_INSPECT_E_NOT_FOUND);
     assert_eq!(last_error(), "no problem 1 (1 in all)");
-    assert_eq!(fs_inspect_catalog_problem_count(ptr::null(), &mut n), FS_INSPECT_E_INVALID_ARGUMENT);
-    fs_inspect_catalog_free(cat);
+    assert_eq!(fs_inspect_mounts_problem_count(ptr::null(), &mut n), FS_INSPECT_E_INVALID_ARGUMENT);
+    fs_inspect_mounts_free(mounts);
     fs_inspect_disks_free(disks);
 }

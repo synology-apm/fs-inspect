@@ -1,6 +1,7 @@
 //! [`checked`]: where a source from outside the library enters it, and the one place the rules
 //! a reader relies on are kept for it.
 
+use crate::ReadContext;
 use crate::{AlignedSource, BlockSource, ByteRange, DynSource, Error, Result, SourceError, check_range};
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -9,26 +10,25 @@ use std::sync::Arc;
 /// `src` held to the rules every reader of the library relies on, so that its implementer
 /// need not keep them ([`BlockSource`]'s contract):
 ///
-/// - A read ([`read_exact_at`](BlockSource::read_exact_at),
-///   [`read_parts`](BlockSource::read_parts)) past [`size`](BlockSource::size) fails with
+/// - A read ([`read_exact_at`](BlockSource::read_exact_at), a run of a
+///   [`read_batch`](BlockSource::read_batch)) past [`size`](BlockSource::size) fails with
 ///   [`SourceError::out_of_range`] (`Corrupt`) without reaching `src`.
-/// - The parts of a `read_parts` must be at least one, each non-empty, sorted, apart and
-///   within the buffer. Other parts fail without reaching `src`, with an
-///   [`InvalidArgument`](crate::ErrorKind::InvalidArgument) error: the reader's mistake, not
-///   the source's. As a [`SourceError`] its kind is [`Io`](crate::SourceErrorKind::Io)
-///   ([`SourceError::from_error`]).
+/// - The runs of a `read_batch` must be sorted and apart, and the parts of each at least one,
+///   each non-empty, sorted, apart and within its buffer. Other batches fail without reaching
+///   `src`, with an [`InvalidArgument`](crate::ErrorKind::InvalidArgument) error: the
+///   reader's mistake, not the source's. As a [`SourceError`] its kind is
+///   [`Io`](crate::SourceErrorKind::Io) ([`SourceError::from_error`]).
 /// - What [`allocated_in`](BlockSource::allocated_in) answers is sorted, merged and clipped
 ///   to the range asked and to the size. A range asked past the size is clipped before `src`
 ///   is asked; when nothing is left, the answer is "no data" and `src` is not asked.
 /// - [`queue_depth`](BlockSource::queue_depth) is never `None`: `src`'s, or
 ///   [`DEFAULT_QUEUE_DEPTH`](crate::DEFAULT_QUEUE_DEPTH) when `src` gives none.
 /// - A read reaches `src` aligned to its [`alignment`](BlockSource::alignment): when that is
-///   more than 1, reads go through an [`AlignedSource`] (a `read_parts` keeps its parts,
-///   widened to whole blocks), and the source returned has alignment 1.
+///   more than 1, reads go through an [`AlignedSource`] (a `read_batch` stays one batch
+///   and keeps its parts, widened to whole blocks), and the source returned has alignment 1.
 ///
-/// Every source given to the library from outside
-/// (a disk's, a volume's) goes through it; a caller composing sources of its own may call it
-/// too, once, where they enter.
+/// Every source given to the library from outside (a disk's, a volume's) goes through it; a
+/// caller composing sources of its own may call it too, once, where they enter.
 ///
 /// Fails with [`InvalidArgument`](crate::ErrorKind::InvalidArgument) when `src` gives a
 /// [`sector_size`](BlockSource::sector_size) that is not a power of two from 512 to 65536,
@@ -88,9 +88,9 @@ fn bad_parts(parts: &[Range<usize>], len: usize) -> Option<String> {
 }
 
 impl BlockSource for Checked {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         check_range(offset, buf.len(), self.len)?;
-        self.inner.read_exact_at(offset, buf)
+        self.inner.read_exact_at(offset, buf, ctx)
     }
     fn size(&self) -> u64 {
         self.len
@@ -124,13 +124,23 @@ impl BlockSource for Checked {
         }
         Ok(Some(crate::clip(merged, asked)))
     }
-    fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[Range<usize>]) -> Result<(), SourceError> {
-        check_range(offset, buf.len(), self.len)?;
-        if let Some(why) = bad_parts(parts, buf.len()) {
-            let e = Error::invalid_argument(format!("reading parts of {} bytes at offset {offset}: {why}", buf.len()));
-            return Err(SourceError::from_error(e));
+    fn read_batch(&self, runs: &mut [crate::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+        let mut end = 0;
+        for r in runs.iter() {
+            let (offset, len) = (r.offset, r.buf.len());
+            check_range(offset, len, self.len)?;
+            let why = if offset < end {
+                Some("the runs are out of order or overlap".to_owned())
+            } else {
+                bad_parts(r.parts, len)
+            };
+            if let Some(why) = why {
+                let e = Error::invalid_argument(format!("reading parts of {len} bytes at offset {offset}: {why}"));
+                return Err(SourceError::from_error(e));
+            }
+            end = offset + len as u64;
         }
-        self.inner.read_parts(offset, buf, parts)
+        self.inner.read_batch(runs, ctx)
     }
 }
 
@@ -138,6 +148,7 @@ impl BlockSource for Checked {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::NO_CONTEXT;
     use crate::{DEFAULT_QUEUE_DEPTH, ErrorKind, MemSource, SourceErrorKind};
     use std::sync::Mutex;
 
@@ -155,7 +166,7 @@ mod tests {
     const LEN: u64 = 1000;
 
     impl BlockSource for Careless {
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8], _: &ReadContext) -> Result<(), SourceError> {
             assert!(offset + buf.len() as u64 <= LEN, "read past the end reached the source");
             for (i, b) in buf.iter_mut().enumerate() {
                 *b = (offset + i as u64) as u8;
@@ -183,10 +194,12 @@ mod tests {
                 ByteRange::new(120, 0),
             ]))
         }
-        fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[Range<usize>]) -> Result<(), SourceError> {
-            self.asked.lock().unwrap().push(parts.to_vec());
-            for (o, b) in crate::parts_of(offset, buf, parts) {
-                self.read_exact_at(o, b)?;
+        fn read_batch(&self, runs: &mut [crate::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+            for r in runs.iter_mut() {
+                self.asked.lock().unwrap().push(r.parts.to_vec());
+                for (o, b) in crate::parts_of(r.offset, r.buf, r.parts) {
+                    self.read_exact_at(o, b, ctx)?;
+                }
             }
             Ok(())
         }
@@ -206,32 +219,32 @@ mod tests {
     fn reads_past_the_end_do_not_reach_the_source() {
         let (_, s) = wrap(Careless::default());
         let mut b = [0u8; 8];
-        s.read_exact_at(992, &mut b).unwrap();
+        s.read_exact_at(992, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b[0], (992 % 256) as u8);
         for (offset, len) in [(993, 8), (LEN, 1), (u64::MAX, 2)] {
-            let e = s.read_exact_at(offset, &mut vec![0; len]).unwrap_err();
+            let e = s.read_exact_at(offset, &mut vec![0; len], NO_CONTEXT).unwrap_err();
             assert_eq!(e.kind(), SourceErrorKind::Corrupt, "{offset}");
-            let e = s.read_parts(offset, &mut vec![0; len], &one(0..1)).unwrap_err();
+            let e = crate::batch::read_parts(&s, offset, &mut vec![0; len], &one(0..1), NO_CONTEXT).unwrap_err();
             assert_eq!(e.kind(), SourceErrorKind::Corrupt, "{offset}");
         }
         // Empty reads at the end are within.
-        s.read_exact_at(LEN, &mut []).unwrap();
+        s.read_exact_at(LEN, &mut [], NO_CONTEXT).unwrap();
     }
 
     #[test]
     fn bad_parts_are_the_reader_s_mistake_and_do_not_reach_the_source() {
         let (c, s) = wrap(Careless::default());
         let mut b = [0xEEu8; 16];
-        s.read_parts(16, &mut b, &[2..4, 10..12]).unwrap();
+        crate::batch::read_parts(&s, 16, &mut b, &[2..4, 10..12], NO_CONTEXT).unwrap();
         assert_eq!((&b[2..4], b[0]), (&[18u8, 19][..], 0xEE));
         let bad = [vec![], one(2..2), one(10..20), vec![4..8, 2..3], vec![2..6, 5..8]];
         for parts in bad {
-            let e = s.read_parts(16, &mut b, &parts).unwrap_err();
+            let e = crate::batch::read_parts(&s, 16, &mut b, &parts, NO_CONTEXT).unwrap_err();
             assert_eq!(e.kind(), SourceErrorKind::Io, "{parts:?}");
             assert_eq!(Error::from(e).kind(), ErrorKind::InvalidArgument, "{parts:?}");
         }
         // Touching parts are apart enough.
-        s.read_parts(16, &mut b, &[2..4, 4..6]).unwrap();
+        crate::batch::read_parts(&s, 16, &mut b, &[2..4, 4..6], NO_CONTEXT).unwrap();
         assert_eq!(*c.asked.lock().unwrap(), [vec![2..4, 10..12], vec![2..4, 4..6]]);
     }
 
@@ -281,7 +294,7 @@ mod tests {
     }
 
     impl BlockSource for Blocks {
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8], _: &ReadContext) -> Result<(), SourceError> {
             let a = u64::from(self.align);
             assert!(
                 offset.is_multiple_of(a) && (buf.len() as u64).is_multiple_of(a),
@@ -299,10 +312,12 @@ mod tests {
         fn alignment(&self) -> u32 {
             self.align
         }
-        fn read_parts(&self, offset: u64, buf: &mut [u8], parts: &[Range<usize>]) -> Result<(), SourceError> {
-            self.asked.lock().unwrap().push((offset, parts.to_vec()));
-            for (o, b) in crate::parts_of(offset, buf, parts) {
-                self.read_exact_at(o, b)?;
+        fn read_batch(&self, runs: &mut [crate::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+            for r in runs.iter_mut() {
+                self.asked.lock().unwrap().push((r.offset, r.parts.to_vec()));
+                for (o, b) in crate::parts_of(r.offset, r.buf, r.parts) {
+                    self.read_exact_at(o, b, ctx)?;
+                }
             }
             Ok(())
         }
@@ -314,10 +329,10 @@ mod tests {
         let s = checked(src.clone()).unwrap();
         assert_eq!(s.alignment(), 1);
         let mut b = [0u8; 100];
-        s.read_exact_at(1500, &mut b).unwrap();
+        s.read_exact_at(1500, &mut b, NO_CONTEXT).unwrap();
         assert_eq!((b[0], b[99]), ((1500 % 256) as u8, (1599 % 256) as u8));
         let mut b = vec![0u8; 3000];
-        s.read_parts(10, &mut b, &[0..5, 2500..2600]).unwrap();
+        crate::batch::read_parts(&s, 10, &mut b, &[0..5, 2500..2600], NO_CONTEXT).unwrap();
         assert_eq!((b[0], b[2500]), (10, (2510 % 256) as u8));
         // Widened to whole blocks, the gap between them not read.
         assert_eq!(*src.asked.lock().unwrap(), [(0, vec![0..1024, 2048..3072])]);

@@ -6,6 +6,7 @@
 
 use fs_inspect_core::Named;
 use fs_inspect_core::{ByteRange, CursorIter, Diagnostics, Filesystem, Result, VolumePath};
+use fs_inspect_io::NO_CONTEXT;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -128,8 +129,8 @@ pub const FIXTURE_REPORT_NODES: usize = 4000;
 /// `golden` check of the fixture manifests, and what a capture of the metadata alone must
 /// keep): its info, the diagnostics reported into `diag`, its allocation (summed), its roots
 /// and, walked by name from each root not encrypted, every node's stat and each regular file's
-/// streams and how they are stored ([`fs_inspect_core::FileReader::segments`]). Errors are
-/// written, not raised.
+/// streams and how they are stored
+/// ([`segments`](fs_inspect_core::FileReader#method.segments)). Errors are written, not raised.
 pub fn fixture_report(fs: Arc<dyn Filesystem>, diag: &Diagnostics) -> String {
     use fs_inspect_core::SegmentKind;
     use fs_inspect_core::ns::{NodeKind, Want};
@@ -175,7 +176,7 @@ pub fn fixture_report(fs: Arc<dyn Filesystem>, diag: &Diagnostics) -> String {
         let mut stack = vec![(String::new(), r.node)];
         while let Some((path, dir)) = stack.pop() {
             let mut entries = Vec::new();
-            if let Err(e) = ns.read_dir(dir, &mut |e| {
+            if let Err(e) = ns.read_dir(dir, &mut |e, _| {
                 entries.push(e);
                 std::ops::ControlFlow::Continue(())
             }) {
@@ -209,7 +210,7 @@ pub fn fixture_report(fs: Arc<dyn Filesystem>, diag: &Diagnostics) -> String {
                     NodeKind::Dir if seen.insert(e.node) => subdirs.push((p, e.node)),
                     NodeKind::File => {
                         for s in info.streams_to_open() {
-                            let segs = ns.clone().open(e.node, s).and_then(|f| f.segments());
+                            let segs = ns.clone().open(e.node, s).and_then(|f| f.segments(NO_CONTEXT));
                             let line = match segs {
                                 Err(err) => format!("error {:?}", err.kind()),
                                 Ok(segs) => segs
@@ -253,7 +254,7 @@ pub fn fixture_report(fs: Arc<dyn Filesystem>, diag: &Diagnostics) -> String {
 /// ([`Consistency::Inconsistent`](fs_inspect_core::Consistency::Inconsistent)'s notes).
 fn consistency_notes(fs: &dyn Filesystem) -> Vec<fs_inspect_core::Diagnostic> {
     match fs.consistency() {
-        fs_inspect_core::Consistency::Inconsistent { notes, .. } => notes,
+        Ok(fs_inspect_core::Consistency::Inconsistent { notes, .. }) => notes,
         _ => Vec::new(),
     }
 }

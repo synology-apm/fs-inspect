@@ -4,7 +4,7 @@ The two ways fs-inspect reports a problem, for callers who act on them and contr
 one: a diagnostic says what was worked around and the result stands; an error says the call
 failed. Each table lists every code with its C constant and number; the error table adds the
 CLI exit code. Both tables are checked against the code by tests
-(`crates/fs-inspect-ffi/src/error_table.rs`, `crates/fs-inspect-cli/src/app.rs`).
+(`crates/fs-inspect-ffi/tests/reference_tables.rs`, `crates/fs-inspect-cli/src/app.rs`).
 
 ## Diagnostics
 

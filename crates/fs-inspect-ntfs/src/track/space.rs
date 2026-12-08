@@ -52,6 +52,7 @@ use fs_inspect_core::ByteRange;
 use fs_inspect_core::Scope;
 use fs_inspect_core::bytes::u64_at;
 use fs_inspect_core::range::list::normalize;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{BATCH_BYTES, GAP_BYTES, plan, read_runs};
 use std::collections::BTreeMap;
 
@@ -701,7 +702,7 @@ fn read_blocks<T>(
         for p in pieces {
             let at = buf.len();
             buf.resize(at + p.length as usize, 0);
-            match src.read_exact_at(p.offset, &mut buf[at..]) {
+            match src.read_exact_at(p.offset, &mut buf[at..], NO_CONTEXT) {
                 Ok(()) => {}
                 Err(e) if e.scope() == Scope::Unit => return Ok(false),
                 Err(e) => return Err(e.into()),
@@ -724,7 +725,7 @@ fn read_blocks<T>(
         }
         slots.push(Some((pieces, tag)));
     }
-    read_runs::<_, fs_inspect_core::Error>(src, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, raw| {
+    read_runs::<_, fs_inspect_core::Error>(src, NO_CONTEXT, plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, raw| {
         let Some((pieces, tag)) = slots[i].take() else { return Ok(()) };
         match raw {
             Some(raw) => f(&pieces, tag, raw),

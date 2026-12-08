@@ -89,11 +89,12 @@
  *
  * Every call that may read takes an fs_inspect_cancel as its last parameter (NULL: none). A
  * call that reads nothing takes none: the _get_x functions, what is worked out from what a
- * handle holds (a map's _blocks, a layout's _ranges), and a read-ahead's _try_open, _is_kept,
- * _forget and _clear.
+ * handle holds (a map's _blocks, a layout's _ranges), fs_inspect_file_with_read_context, and
+ * a read-ahead's _is_kept, _forget and _clear.
  *   - A handle opened with a token (fs_inspect_disks_open, fs_inspect_volume_browse,
- *     fs_inspect_fs_open, fs_inspect_dir_open, fs_inspect_fs_walk, fs_inspect_fs_read_ahead_new)
- *     keeps it. Each later call on the handle stops when either the handle's token or the
+ *     fs_inspect_fs_open, fs_inspect_dir_open, fs_inspect_fs_walk, fs_inspect_fs_read_ahead_new,
+ *     fs_inspect_read_ahead_open) keeps it; fs_inspect_file_with_read_context's keeps its
+ *     file's. Each later call on the handle stops when either the handle's token or the
  *     call's own is triggered. The set's token covers everything read from its disks.
  *   - To stop a call from another thread: trigger its token, wait for the call to return, then
  *     free its handles.
@@ -102,7 +103,7 @@
  *
  * Each callback has a _fn typedef and returns fs_inspect_status, except release
  * (fs_inspect_release_fn), which returns nothing.
- *   - A source's callbacks (read_at, data_ranges, read_parts) run on any thread, up to its
+ *   - A source's callbacks (read_at, data_ranges, read_batch) run on any thread, up to its
  *     queue_depth at once. Their status says what happened.
  *   - A consuming callback (write, progress) runs on the calling thread. Any status
  *     but FS_INSPECT_OK stops the call with FS_INSPECT_E_CALLBACK.
@@ -254,6 +255,12 @@
 // a `fs_inspect_fs_stat` of each entry.
 #define FS_INSPECT_DIR_FLAG_STAT 1
 
+// `fs_inspect_dir_options.flags`, `fs_inspect_walk_options.flags`: also give each entry's
+// `fs_inspect_entry_stat` (the entry's `entry_stat`): the record's stat where the entry's record
+// is read (with `FS_INSPECT_DIR_FLAG_STAT`, where its directory keeps no copy, or for a cloud
+// file), else the copy its directory keeps (FAT, exFAT, NTFS), with no record read.
+#define FS_INSPECT_DIR_FLAG_ENTRY_STAT (1 << 2)
+
 // `fs_inspect_walk_options.flags`: a directory that cannot be listed is handed again with
 // `failed` set and its error in the batch's item errors, and the walk goes on.
 #define FS_INSPECT_WALK_FLAG_KEEP_GOING (1 << 1)
@@ -359,16 +366,6 @@
 // swap and spent hibernation files).
 #define FS_INSPECT_MAP_FLAG_NO_DEFAULT_EXCLUDES (1 << 1)
 
-// It was read ahead: its content. The read-ahead drops its own copy.
-#define FS_INSPECT_AHEAD_KEPT 1
-
-// It is not read ahead: the caller reads it alone.
-#define FS_INSPECT_AHEAD_ALONE 2
-
-// It is read with the next batch of its folder's small files: `fs_inspect_read_ahead_read`
-// reads it (and blocks on the volume's reads); call it after this answer only.
-#define FS_INSPECT_AHEAD_BATCH 3
-
 // Partition table structures (MBR, EBRs, GPT headers and arrays, both copies) and the space
 // before the first partition (boot loaders), of the device or of a partitioned logical volume
 // on it.
@@ -425,13 +422,6 @@
 // The end of the device: the volume's own end is not known, so the map stops at the end of the
 // file system.
 #define FS_INSPECT_BOUND_DEVICE 2
-
-// No guest system is known: the search failed, by what the disks hold.
-#define FS_INSPECT_CATALOG_PROBLEM_GUEST_UNKNOWN 1
-
-// A volume a system may be on: its file system, or the system's files on it (an fstab, a
-// Windows SYSTEM hive), could not be read. The other systems are known.
-#define FS_INSPECT_CATALOG_PROBLEM_GUEST_UNREAD 2
 
 // Its file system opened and the root it shows reads: in full, or through redundancy with
 // members missing (`FS_INSPECT_READABLE_DEGRADED`).
@@ -626,9 +616,6 @@
 
 // A volume whose file system is encrypted (BitLocker, LUKS, FileVault).
 #define FS_INSPECT_DISK_PROBLEM_ENCRYPTED 5
-
-// A volume a guest mounts on which no file system is recognized.
-#define FS_INSPECT_DISK_PROBLEM_UNRECOGNIZED 6
 
 // Content on the volume (stored as is, compressed, or in metadata).
 #define FS_INSPECT_FILE_EXTENT_DATA 1
@@ -836,6 +823,13 @@
 // An absolute path (Linux, ZFS, macOS).
 #define FS_INSPECT_MOUNT_POINT_PATH 2
 
+// No guest system is known: the search failed, by what the disks hold.
+#define FS_INSPECT_MOUNTS_PROBLEM_GUEST_UNKNOWN 1
+
+// A volume a system may be on: its file system, or the system's files on it (an fstab, a
+// Windows SYSTEM hive), could not be read. The other systems are known.
+#define FS_INSPECT_MOUNTS_PROBLEM_GUEST_UNREAD 2
+
 // Escape them reversibly as `%XX` (the bytes of the character, UTF-8; an unpaired UTF-16
 // surrogate as its WTF-8 bytes): `%` itself; `/ \ : * ? " < > |` and control characters; a
 // trailing dot or space; the first character of a Windows device name (`CON`, `PRN`, `AUX`,
@@ -897,7 +891,8 @@
 #define FS_INSPECT_EXPORT_ON_ERROR_SKIP_AND_REPORT 2
 
 // All of a directory's entries (streamed as it lists them), then each subdirectory entered, in
-// turn. Holds only the subdirectories waiting, never a whole listing.
+// turn. Holds the subdirectories waiting and the names of the directory being listed, never a
+// whole listing.
 #define FS_INSPECT_WALK_DIRS_AFTER 1
 
 // Each entry, and a directory entered right after its own entry: what `tree` prints. Holds the
@@ -1531,7 +1526,7 @@
 typedef struct fs_inspect_areas fs_inspect_areas;
 
 // Opaque handle: bytes the library made (an extended attribute's value, a cloud provider's
-// data, a file read ahead, a report as JSON).
+// data, a report as JSON).
 typedef struct fs_inspect_buf fs_inspect_buf;
 
 // A cancel token. Trigger it from any thread: the calls it was given to fail with
@@ -1572,8 +1567,9 @@ typedef struct fs_inspect_disks fs_inspect_disks;
 // Opaque handle: what an export did.
 typedef struct fs_inspect_export_report fs_inspect_export_report;
 
-// Opaque handle: an open stream of a file (`fs_inspect_fs_open`). Thread-safe:
-// `fs_inspect_file_read_at` and `fs_inspect_file_copy_range` from any thread.
+// Opaque handle: an open stream of a file (`fs_inspect_fs_open`,
+// `fs_inspect_read_ahead_open`, `fs_inspect_file_with_read_context`). Thread-safe:
+// `fs_inspect_file_read_at`, `_read_ranges` and `_copy_range` from any thread.
 typedef struct fs_inspect_file fs_inspect_file;
 
 // Opaque list of a stream's extents (`fs_inspect_file_extents_new`), read by index from any
@@ -1620,6 +1616,9 @@ typedef struct fs_inspect_members fs_inspect_members;
 // Opaque handle: what `fs_inspect_fs_restore_metadata` could not write.
 typedef struct fs_inspect_metadata_report fs_inspect_metadata_report;
 
+// Where the guest systems mount a set's catalog volumes (`fs_inspect_disks_mounts`).
+typedef struct fs_inspect_mounts fs_inspect_mounts;
+
 // Opaque handle: the names of a node.
 typedef struct fs_inspect_names fs_inspect_names;
 
@@ -1636,7 +1635,8 @@ typedef struct fs_inspect_pool_members fs_inspect_pool_members;
 // kind, a member's ranges that are not in sync.
 typedef struct fs_inspect_ranges fs_inspect_ranges;
 
-// Opaque handle: a file system's small files read ahead of their opening. Thread-safe.
+// Opaque handle: a file system's files opened with their directory's small files read ahead.
+// Thread-safe.
 typedef struct fs_inspect_read_ahead fs_inspect_read_ahead;
 
 // A snapshot of the reads recorded (`fs_inspect_io_stats_get_events`).
@@ -1753,6 +1753,16 @@ typedef struct fs_inspect_root_info {
   const char *mountpoint;
 } fs_inspect_root_info;
 
+// How a directory is listed; all-zero (or NULL) is names only.
+typedef struct fs_inspect_dir_options {
+  // `sizeof` this struct in the caller's header (set it before the call).
+  size_t struct_size;
+  // `FS_INSPECT_DIR_FLAG_*` bits.
+  uint32_t flags;
+  // Set to 0.
+  uint32_t reserved;
+} fs_inspect_dir_options;
+
 // A point in time: seconds since 1970-01-01 UTC and nanoseconds in that second.
 typedef struct fs_inspect_timestamp {
   // Seconds since 1970-01-01 UTC (negative before).
@@ -1862,15 +1872,19 @@ typedef struct fs_inspect_read_ahead_options {
   // Bytes of files read ahead kept until opened (default 64 MiB), within the process's
   // cache budget (`fs_inspect_set_cache_budget`).
   uint64_t kept_bytes;
+  // Handed to the source's `read_at` and `read_batch` with each read of the files' bytes
+  // (NULL: none), by every file handle `fs_inspect_read_ahead_open` gives; the caller keeps
+  // what it points to alive until the read-ahead and those handles are freed.
+  void *read_context;
 } fs_inspect_read_ahead_options;
 
 // What a read-ahead did so far (`fs_inspect_read_ahead_get_stats`).
 typedef struct fs_inspect_read_ahead_stats {
   // `sizeof` this struct in the caller's header (set it before the call).
   size_t struct_size;
-  // Openings that found their file kept, read ahead by an earlier one.
+  // Openings that found their file kept, read ahead by an earlier batch.
   uint64_t hits;
-  // The other openings: read with a batch, or not read ahead.
+  // The other openings: left to a batch, or not read ahead.
   uint64_t misses;
   // Batches read.
   uint64_t batches;
@@ -1886,15 +1900,33 @@ typedef struct fs_inspect_read_ahead_stats {
   uint64_t kept_bytes;
 } fs_inspect_read_ahead_stats;
 
-// How a directory is listed; all-zero (or NULL) is names only.
-typedef struct fs_inspect_dir_options {
+// What a listing shows of an entry (`FS_INSPECT_DIR_FLAG_ENTRY_STAT`, which says where it comes
+// from): its size, times, attributes and presence. On NTFS it can lag the node's
+// `fs_inspect_stat`: what must be exact (an export's sizes) uses `FS_INSPECT_DIR_FLAG_STAT`.
+// `has` says which optional fields are set (`FS_INSPECT_HAS_FLAG_*`).
+typedef struct fs_inspect_entry_stat {
   // `sizeof` this struct in the caller's header (set it before the call).
   size_t struct_size;
-  // `FS_INSPECT_DIR_FLAG_*` bits.
-  uint32_t flags;
-  // Set to 0.
-  uint32_t reserved;
-} fs_inspect_dir_options;
+  // `FS_INSPECT_NODE_*`.
+  uint32_t kind;
+  // `FS_INSPECT_HAS_FLAG_*` bits.
+  uint32_t has;
+  // Bytes of the main stream.
+  uint64_t size;
+  // Bytes allocated to it (`FS_INSPECT_HAS_FLAG_ALLOCATED`). An NTFS copy counts the main
+  // stream alone (a resident one rounded up to 8 bytes), where `fs_inspect_stat` counts every
+  // data stream.
+  uint64_t allocated;
+  // Its times.
+  struct fs_inspect_times times;
+  // POSIX metadata.
+  struct fs_inspect_unix_mode unix_mode;
+  // Windows metadata.
+  struct fs_inspect_win_attrs windows;
+  // `FS_INSPECT_PRESENCE_*`: whether the content reads as it is. Exact: an entry whose
+  // directory knows it only as a cloud file has it from its record.
+  uint32_t presence;
+} fs_inspect_entry_stat;
 
 // A directory entry, handed in an array of the caller's whose elements are `elem_size` bytes
 // apart. Its pointers are the library's: a cursor's are valid until the next call on its
@@ -1925,6 +1957,9 @@ typedef struct fs_inspect_dir_entry {
   // on (`\#` is not an escape, so no name ends that way). `fs_inspect_dir_find` and
   // `fs_inspect_listing_find` take this identity.
   uint32_t occurrence;
+  // With `FS_INSPECT_DIR_FLAG_ENTRY_STAT`: what the directory shows of the entry; NULL when
+  // not asked for or not read (the call's item errors say why).
+  const struct fs_inspect_entry_stat *entry_stat;
 } fs_inspect_dir_entry;
 
 // What a listing is (`fs_inspect_listing_get_info`).
@@ -1947,7 +1982,8 @@ typedef struct fs_inspect_sibling {
   struct fs_inspect_node node;
   // The size of its main stream.
   uint64_t size;
-  // A regular file whose content reads as it is (`FS_INSPECT_PRESENCE_NORMAL`).
+  // A regular file listed with its stat or entry stat, whose content reads as it is
+  // (`FS_INSPECT_PRESENCE_NORMAL`).
   bool readable;
   // Set to 0.
   uint8_t reserved[7];
@@ -1964,10 +2000,11 @@ typedef struct fs_inspect_walk_options {
   // directory's entries, then enters its subdirectories in turn, holding no whole listing.
   // `_PREORDER` enters a directory right after its own entry, as `tree` prints.
   uint32_t order;
-  // `FS_INSPECT_DIR_FLAG_STAT`, `FS_INSPECT_WALK_FLAG_KEEP_GOING`.
+  // `FS_INSPECT_DIR_FLAG_STAT`, `FS_INSPECT_DIR_FLAG_ENTRY_STAT`,
+  // `FS_INSPECT_WALK_FLAG_KEEP_GOING`.
   uint32_t flags;
-  // The most entries a batch holds when stats are read (a batch's stats are read together);
-  // 0: the default.
+  // The most entries a batch holds when records are read (for stats or entry stats; a batch's
+  // are read together); 0: the default.
   uint32_t batch;
 } fs_inspect_walk_options;
 
@@ -1977,7 +2014,8 @@ typedef struct fs_inspect_walk_options {
 typedef struct fs_inspect_walk_entry {
   // Levels below the top (the top directory's entries: 0).
   size_t depth;
-  // Its path from the top: names escaped as `name`, each after a `/`. NUL terminated.
+  // Its path from the top: the ids of the entries on the way (a name escaped as `name`,
+  // `\#n` after a repeat), each after a `/`. NUL terminated.
   const char *path;
   // The name, as `fs_inspect_dir_entry.name`.
   const char *name;
@@ -1999,6 +2037,12 @@ typedef struct fs_inspect_walk_entry {
   // With `FS_INSPECT_DIR_FLAG_STAT`: its metadata; NULL when not asked for or not read (the
   // batch's item errors say why; the walk goes on).
   const struct fs_inspect_stat *stat;
+  // With `FS_INSPECT_DIR_FLAG_ENTRY_STAT`: what its directory shows of it, as
+  // `fs_inspect_dir_entry.entry_stat`.
+  const struct fs_inspect_entry_stat *entry_stat;
+  // Which of its directory's names exactly alike it is, as
+  // `fs_inspect_dir_entry.occurrence`: `path` names a repeat by it.
+  uint32_t occurrence;
 } fs_inspect_walk_entry;
 
 // What an export wrote. Its lists: `fs_inspect_export_report_skipped_count`, `_cloud_count`,
@@ -2083,6 +2127,9 @@ typedef struct fs_inspect_export_options {
   // Levels of directories listed below each item (1: what each holds, nothing deeper);
   // 0: all.
   uint32_t max_depth;
+  // Handed to the source's `read_at` and `read_batch` with each read of the files' bytes
+  // (NULL: none); the caller keeps what it points to alive for the export.
+  void *read_context;
 } fs_inspect_export_options;
 
 // Where an export is: what `fs_inspect_export_progress_fn` gets after each entry.
@@ -2271,6 +2318,14 @@ typedef struct fs_inspect_node_name {
   uint32_t reserved;
 } fs_inspect_node_name;
 
+// One read of a `fs_inspect_file_read_ranges`: the `len` bytes of the stream at `offset`,
+// into `buf`.
+typedef struct fs_inspect_file_read {
+  uint64_t offset;
+  uint8_t *buf;
+  size_t len;
+} fs_inspect_file_read;
+
 // A range of a stream and how it is stored.
 typedef struct fs_inspect_file_extent {
   // Its offset in the stream.
@@ -2340,14 +2395,10 @@ typedef struct fs_inspect_catalog_volume {
   uint32_t readable;
   // When unreadable, why (`FS_INSPECT_DISK_PROBLEM_*`); else 0.
   uint32_t unreadable;
-  // `FS_INSPECT_MOUNT_BY_*`: the mount it is named after (`mount_at`); 0 when none. With
-  // `FS_INSPECT_MOUNT_BY_SYSTEM`, `mount_os` is that system's `FS_INSPECT_GUEST_OS_*`.
-  uint32_t mount_by;
-  uint32_t mount_os;
   // How many disks it lives on (`fs_inspect_catalog_volume_disks_read`).
   size_t disk_count;
-  // Its name as the guest shows it, UTF-8 (`Local Disk (C:)`, `fedora (/)`). It is unique in
-  // the set, and may change with what can be read.
+  // Its name, UTF-8 (`Windows`, `fedora`, `EFI System Partition`). It is unique in the set,
+  // and may change with what can be read.
   const char *name;
   // Its identity: the same however the disks are given and whichever of them can be read.
   // It is the volume's key (`fs_inspect_volume_entry.key`, built only from facts that every
@@ -2356,8 +2407,6 @@ typedef struct fs_inspect_catalog_volume {
   const char *id;
   // The file system's label (an APFS volume's name); "" when none.
   const char *label;
-  // The mount point (`C:`, `/boot/efi`); "" when `mount_by` is 0.
-  const char *mount_at;
   // Bytes its file system spans (an APFS volume's: its container's); 0 when it did not open.
   uint64_t size;
 } fs_inspect_catalog_volume;
@@ -2395,12 +2444,26 @@ typedef struct fs_inspect_catalog_disk {
   uint32_t problem;
 } fs_inspect_catalog_disk;
 
-// A part of the guest systems that could not be read. The volumes are then named without the
-// mounts it would have given.
-typedef struct fs_inspect_catalog_problem {
+// Where a guest mounts a catalog volume. Its pointers are the snapshot's.
+typedef struct fs_inspect_catalog_mount {
   // `sizeof` this struct in the caller's header (set it before the call).
   size_t struct_size;
-  // `FS_INSPECT_CATALOG_PROBLEM_*`. `_GUEST_UNKNOWN`: no guest system is known, because what
+  // `FS_INSPECT_MOUNT_BY_*`. With `FS_INSPECT_MOUNT_BY_SYSTEM`, `os` is that system's
+  // `FS_INSPECT_GUEST_OS_*`; else 0.
+  uint32_t by;
+  uint32_t os;
+  // The volume, UTF-8 (`fs_inspect_catalog_volume.id`).
+  const char *volume;
+  // The mount point, UTF-8: `C:` or an absolute path.
+  const char *at;
+} fs_inspect_catalog_mount;
+
+// A part of the guest systems that could not be read: the mounts it would have given are
+// missing.
+typedef struct fs_inspect_mounts_problem {
+  // `sizeof` this struct in the caller's header (set it before the call).
+  size_t struct_size;
+  // `FS_INSPECT_MOUNTS_PROBLEM_*`. `_GUEST_UNKNOWN`: no guest system is known, because what
   // the disks hold made the search fail. `_GUEST_UNREAD`: the file system of a volume a
   // system may be on (`volume`), or the system's files on it (an fstab, a Windows SYSTEM
   // hive), could not be read; the other systems are known.
@@ -2412,7 +2475,7 @@ typedef struct fs_inspect_catalog_problem {
   bool has_volume;
   uint8_t reserved[3];
   uint32_t volume;
-} fs_inspect_catalog_problem;
+} fs_inspect_mounts_problem;
 
 // An assembled LVM volume group, md array, Windows dynamic disk group or ZFS pool. A pool's
 // leaves are its members, and the pool is a volume of its own.
@@ -3005,10 +3068,14 @@ typedef struct fs_inspect_bitmap_shape {
 } fs_inspect_bitmap_shape;
 
 // `fs_inspect_source_ops.read_at`: fill `len` bytes of `buf` with the bytes at `offset`.
+// `read_context` is the one a read of a file's bytes carries (its handle's, given to
+// `fs_inspect_file_with_read_context`, or in an export's, a verification's or a read-ahead's
+// options), NULL for every other read.
 typedef fs_inspect_status (*fs_inspect_read_at_fn)(void *ctx,
                                                    uint64_t offset,
                                                    uint8_t *buf,
-                                                   size_t len);
+                                                   size_t len,
+                                                   void *read_context);
 
 // What `data_ranges` calls for each range with data, in order, on the thread `data_ranges`
 // runs on and before it returns. It returns `FS_INSPECT_OK`, or `FS_INSPECT_E_CANCELLED` when
@@ -3025,19 +3092,28 @@ typedef fs_inspect_status (*fs_inspect_data_ranges_fn)(void *ctx,
                                                        fs_inspect_emit_range_fn emit,
                                                        void *emit_ctx);
 
-// `fs_inspect_source_ops.read_parts`: fill only `parts` (`count` ranges relative to `offset`)
-// of the `len` bytes at `offset` into `buf`.
-typedef fs_inspect_status (*fs_inspect_read_parts_fn)(void *ctx,
-                                                      uint64_t offset,
-                                                      uint8_t *buf,
-                                                      size_t len,
-                                                      const struct fs_inspect_range *parts,
-                                                      size_t count);
+// A run of a `fs_inspect_source_ops.read_batch`: `buf` holds the `len` bytes at `offset`, of
+// which only `parts` (`part_count` ranges relative to `offset`, sorted, not overlapping, none
+// empty) are asked for.
+typedef struct fs_inspect_run {
+  uint64_t offset;
+  uint8_t *buf;
+  size_t len;
+  const struct fs_inspect_range *parts;
+  size_t part_count;
+} fs_inspect_run;
+
+// `fs_inspect_source_ops.read_batch`: fill the parts of each of the `count` `runs`.
+// `read_context` is as for `read_at`, the same for every run.
+typedef fs_inspect_status (*fs_inspect_read_batch_fn)(void *ctx,
+                                                      const struct fs_inspect_run *runs,
+                                                      size_t count,
+                                                      void *read_context);
 
 // The functions of a caller's reader of a disk, made into a source by
 // `fs_inspect_source_new`.
 //
-// Threads: the library calls `read_at`, `read_parts` and `data_ranges` from any of its
+// Threads: the library calls `read_at`, `read_batch` and `data_ranges` from any of its
 // threads, several at once but never more than `queue_depth` at a time; `release` once, from
 // the thread that drops the last use of the source.
 //
@@ -3070,7 +3146,7 @@ typedef struct fs_inspect_source_ops {
   // The logical sector size, if the reader knows it: a power of two from 512 to 65536. 0:
   // unknown, 512 is assumed.
   uint32_t sector_size;
-  // The most calls of `read_at`, `read_parts` and `data_ranges` in flight at once. The
+  // The most calls of `read_at`, `read_batch` and `data_ranges` in flight at once. The
   // library never exceeds it. 0: the default, 4; 1: one call at a time.
   uint32_t queue_depth;
   // May be NULL. Pass the ranges of `[offset, offset + length)` that hold data to `emit`, in
@@ -3079,12 +3155,15 @@ typedef struct fs_inspect_source_ops {
   // this range emits it whole. Failures are as for `read_at`; the call that asked fails with
   // them.
   fs_inspect_data_ranges_fn data_ranges;
-  // May be NULL. Of the `len` bytes at `offset`, fill only `parts` into `buf`, at the same
-  // places, and return `FS_INSPECT_OK`; leave the bytes between them as they are. `parts` are
-  // `count` ranges relative to `offset`, sorted and not overlapping. Failures are as for
-  // `read_at`. It lets a reader that fetches in large units (a deduplicated store) fetch only
-  // what a merged read needs. When NULL, the library reads all `len` bytes with `read_at`.
-  fs_inspect_read_parts_fn read_parts;
+  // May be NULL. For each of the `count` runs (sorted by offset, not overlapping), fill only
+  // its parts into its `buf`, at the same places, and return `FS_INSPECT_OK`; the bytes
+  // between the parts may be left as they are. Failures are as for `read_at`; after one,
+  // no run's bytes are used. The library hands over at once every run it knows it needs
+  // (the merged reads of a file's data, of a batch of small files), so a reader that
+  // fetches in large units (a deduplicated store) plans them together and fetches only what
+  // they need. When NULL, the library reads each run whole with `read_at`, up to
+  // `queue_depth` at once.
+  fs_inspect_read_batch_fn read_batch;
 } fs_inspect_source_ops;
 
 // How a volume is verified; all-zero is the default.
@@ -3097,6 +3176,9 @@ typedef struct fs_inspect_verify_options {
   uint32_t reserved;
   // The most findings kept (0: 10 000). Findings past it are only counted (`dropped`).
   uint64_t max_findings;
+  // Handed to the source's `read_at` and `read_batch` with each read of file data (NULL:
+  // none); the caller keeps what it points to alive for the call.
+  void *read_context;
 } fs_inspect_verify_options;
 
 // What a verification found, in all. Its lists: `fs_inspect_verify_report_finding_count`,
@@ -3335,8 +3417,11 @@ fs_inspect_status fs_inspect_fs_resolve(const struct fs_inspect_fs *fs,
                                         struct fs_inspect_node *out,
                                         const struct fs_inspect_cancel *cancel);
 
-// Find the entry `name` of directory `dir` and set `*out` to its node; `fs_inspect_fs_stat`
-// gives its metadata. `name` is `name_len` bytes, no NUL needed: escaped text as
+// Find the entry `name` of directory `dir` and set `*out` to a listing of that one entry,
+// exactly as `fs_inspect_dir_open` with `opts` (NULL: names only) lists it: the same stat and
+// entry stat, read the same way. Read it with `fs_inspect_listing_read`; free it with
+// `fs_inspect_listing_free`. `*errors` (NULL: not wanted) holds the entry when its stat could
+// not be read. `name` is `name_len` bytes, no NUL needed: escaped text as
 // `fs_inspect_dir_entry.name` gives it, or the name's bytes with `FS_INSPECT_LOOKUP_FLAG_RAW`.
 // Names are compared the way the file system compares them (ignoring case where it does).
 // `FS_INSPECT_E_NOT_FOUND` when there is no such entry.
@@ -3345,7 +3430,9 @@ fs_inspect_status fs_inspect_fs_lookup(const struct fs_inspect_fs *fs,
                                        const uint8_t *name,
                                        size_t name_len,
                                        uint32_t flags,
-                                       struct fs_inspect_node *out,
+                                       const struct fs_inspect_dir_options *opts,
+                                       struct fs_inspect_listing **out,
+                                       struct fs_inspect_item_errors **errors,
                                        const struct fs_inspect_cancel *cancel);
 
 // The metadata of `node`.
@@ -3354,9 +3441,10 @@ fs_inspect_status fs_inspect_fs_stat(const struct fs_inspect_fs *fs,
                                      struct fs_inspect_stat *out,
                                      const struct fs_inspect_cancel *cancel);
 
-// Read `fs`'s small files ahead of their opening, as `opts` say (NULL: the defaults). Nothing
-// is read here. `cancel` (NULL: none) is the handle's token. Each later call on the handle is
-// cancelled by the handle's token or by its own, whichever is cancelled first. Free `*out` with
+// Open `fs`'s files with their directory's small files read ahead
+// (`fs_inspect_read_ahead_open`), as `opts` say (NULL: the defaults). Nothing is read here.
+// `cancel` (NULL: none) is the handle's token. Each later call on the handle is cancelled by the
+// handle's token or by its own, whichever is cancelled first. Free `*out` with
 // `fs_inspect_read_ahead_free`; it may outlive `fs`.
 fs_inspect_status fs_inspect_fs_read_ahead_new(const struct fs_inspect_fs *fs,
                                                const struct fs_inspect_read_ahead_options *opts,
@@ -3366,39 +3454,29 @@ fs_inspect_status fs_inspect_fs_read_ahead_new(const struct fs_inspect_fs *fs,
 // Free a read-ahead and what it keeps (NULL allowed).
 void fs_inspect_read_ahead_free(struct fs_inspect_read_ahead *ra);
 
-// Get the content of entry `index` of `listing`, a file the caller is opening. `listing` is a
-// whole directory listed with its stats (`fs_inspect_dir_collect`).
+// Open entry `index` of `listing`, a file the caller is opening, as `*out`: a handle of its
+// main stream whose reads hand the read-ahead's `read_context` to the source. `listing` is a
+// whole directory listed with its stats or entry stats (`FS_INSPECT_DIR_FLAG_STAT`,
+// `_ENTRY_STAT`, `fs_inspect_dir_collect`); without them nothing is read ahead.
 //
-// `*out` is the file's content when it was read ahead, or when it is a small file and not the
-// first of its directory to be opened: then it is read now, with the next batch of the
-// directory's small files. Free it with `fs_inspect_buf_free`. Otherwise `*out` is NULL and
-// the caller reads the file itself.
+// A file a batch already read comes with the bytes and metadata that batch read; the
+// read-ahead gives up its copy. A small file that is not the first of its directory to be
+// opened comes with its metadata (its listing's, or read from its record when the listing
+// holds only entry stats), its bytes read with the next batch of the directory's small files
+// by the handle's first read (the batch's other files are kept for their opening): only that
+// read blocks on the batch's reads. A handle made by `fs_inspect_file_with_read_context`
+// starts no batch: it takes only bytes a batch already read. Any other file is opened as `fs_inspect_fs_open` opens it, which reads its record
+// here.
 //
-// An `index` past the entries is `FS_INSPECT_E_NOT_FOUND`. A batch cancelled by the
-// read-ahead's token or by `cancel` is `FS_INSPECT_E_CANCELLED`.
-fs_inspect_status fs_inspect_read_ahead_read(const struct fs_inspect_read_ahead *ra,
+// An `index` past the entries is `FS_INSPECT_E_NOT_FOUND`; a node that is not a regular file
+// is as `fs_inspect_fs_open` reports it. A cancel of the read-ahead's token or of `cancel` is
+// `FS_INSPECT_E_CANCELLED`; `*out` reads under both. Free `*out` with `fs_inspect_file_free`;
+// it may outlive `ra`.
+fs_inspect_status fs_inspect_read_ahead_open(const struct fs_inspect_read_ahead *ra,
                                              const struct fs_inspect_listing *listing,
                                              size_t index,
-                                             struct fs_inspect_buf **out,
+                                             struct fs_inspect_file **out,
                                              const struct fs_inspect_cancel *cancel);
-
-// Open entry `index` of `listing` without reading: settle what `fs_inspect_read_ahead_read`
-// would do with it. `*answer` is one of:
-//
-// - `FS_INSPECT_AHEAD_KEPT`: the file was read ahead. `*kept` is its content, which the
-//   read-ahead gives up. Free it with `fs_inspect_buf_free`.
-// - `FS_INSPECT_AHEAD_ALONE`: the caller reads the file itself. `*kept` is NULL.
-// - `FS_INSPECT_AHEAD_BATCH`: call `fs_inspect_read_ahead_read`, which reads the file with the
-//   next batch. `*kept` is NULL.
-//
-// A caller that must not block, such as an event loop, calls this first and moves only
-// `FS_INSPECT_AHEAD_BATCH` to a thread that may block. An `index` past the entries is
-// `FS_INSPECT_E_NOT_FOUND`.
-fs_inspect_status fs_inspect_read_ahead_try_open(const struct fs_inspect_read_ahead *ra,
-                                                 const struct fs_inspect_listing *listing,
-                                                 size_t index,
-                                                 uint32_t *answer,
-                                                 struct fs_inspect_buf **kept);
 
 // Whether `ra` keeps `node`'s content now, read ahead and not yet opened.
 fs_inspect_status fs_inspect_read_ahead_is_kept(const struct fs_inspect_read_ahead *ra,
@@ -3515,8 +3593,9 @@ fs_inspect_status fs_inspect_listing_order_read(const struct fs_inspect_listing 
                                                 size_t *n_written);
 
 // Copy up to `cap` entries, from position `start`, into `buf`, as a read-ahead sees them
-// (`fs_inspect_read_ahead_read`). `*n_written` is how many; 0 at or past the end. A file is
-// `readable` when it was listed with its stat and its content is on the volume.
+// (`fs_inspect_read_ahead_open`). `*n_written` is how many; 0 at or past the end. A file is
+// `readable` when it was listed with its stat or entry stat (`FS_INSPECT_DIR_FLAG_STAT`,
+// `_ENTRY_STAT`) and its content is on the volume.
 fs_inspect_status fs_inspect_listing_siblings_read(const struct fs_inspect_listing *l,
                                                    uint64_t start,
                                                    struct fs_inspect_sibling *buf,
@@ -3769,13 +3848,24 @@ fs_inspect_status fs_inspect_fs_read_cloud_data(const struct fs_inspect_fs *fs,
 // lists them. `*st` (NULL: not wanted) gets `node`'s metadata from the same read of its
 // record, which is what serving a file needs: length and times for the headers, then the
 // content. A directory is `FS_INSPECT_E_IS_A_DIRECTORY`; any other node that is not a regular
-// file is `FS_INSPECT_E_UNSUPPORTED`. Free `*out` with `fs_inspect_file_free`.
+// file is `FS_INSPECT_E_UNSUPPORTED`. The reads of the handle carry no read context
+// (`fs_inspect_file_with_read_context` makes a handle that does). Free `*out` with
+// `fs_inspect_file_free`.
 fs_inspect_status fs_inspect_fs_open(const struct fs_inspect_fs *fs,
                                      struct fs_inspect_node node,
                                      uint32_t stream,
                                      struct fs_inspect_stat *st,
                                      struct fs_inspect_file **out,
                                      const struct fs_inspect_cancel *cancel);
+
+// `*out` = another handle of the stream `f` is open on, whose reads of the stream's bytes hand
+// `read_context` (NULL: none) to the source's `read_at` and `read_batch`. Nothing is opened
+// again, and the handles share what the stream's reads decoded and `f`'s cancel token. The
+// caller keeps what `read_context` points to alive until `*out` is freed. `*out` does not depend on `f`: either
+// may be freed first. Free `*out` with `fs_inspect_file_free`.
+fs_inspect_status fs_inspect_file_with_read_context(const struct fs_inspect_file *f,
+                                                    void *read_context,
+                                                    struct fs_inspect_file **out);
 
 // `*out` = the stream's length in bytes.
 fs_inspect_status fs_inspect_file_get_size(const struct fs_inspect_file *f, uint64_t *out);
@@ -3784,7 +3874,8 @@ fs_inspect_status fs_inspect_file_get_size(const struct fs_inspect_file *f, uint
 // `fs_inspect_file_copy_range` has: its volume's queue depth (1 without a volume).
 fs_inspect_status fs_inspect_file_get_queue_depth(const struct fs_inspect_file *f, size_t *out);
 
-// The metadata of the file, read when it was opened.
+// The metadata of the file, read when it was opened (or its read-ahead's listing's or
+// batch's).
 fs_inspect_status fs_inspect_file_get_stat(const struct fs_inspect_file *f,
                                            struct fs_inspect_stat *out);
 
@@ -3796,6 +3887,18 @@ fs_inspect_status fs_inspect_file_read_at(const struct fs_inspect_file *f,
                                           size_t len,
                                           size_t *got,
                                           const struct fs_inspect_cancel *cancel);
+
+// Fill each of the `count` `reads` from the stream at its offset: a vectored read, planned
+// together, its data reaching the source as one `read_batch` (a call of more than 1 MiB times
+// the queue depth as batches of about that size). The reads may come in any
+// order; they must not overlap in the stream nor share memory, and each must lie within the
+// stream (`FS_INSPECT_E_INVALID_ARGUMENT` otherwise, before anything is read). Holes read as
+// zeros; a range not on the volume is `FS_INSPECT_E_CONTENT_UNAVAILABLE`. On an error, no
+// read's bytes are promised.
+fs_inspect_status fs_inspect_file_read_ranges(const struct fs_inspect_file *f,
+                                              const struct fs_inspect_file_read *reads,
+                                              size_t count,
+                                              const struct fs_inspect_cancel *cancel);
 
 // The extents of the stream, in order, together covering it. Free `*out` with
 // `fs_inspect_file_extents_free`.
@@ -3828,9 +3931,10 @@ fs_inspect_status fs_inspect_file_available(const struct fs_inspect_file *f,
                                             const struct fs_inspect_cancel *cancel);
 
 // Write `length` bytes at `offset` through `sink`, in order, in pieces of up to 1 MiB.
-// `UINT64_MAX` means to the end; a range past the end is cut there. Up to the volume's queue
-// depth of pieces are read ahead on helper threads, so serving a file or a range of it is
-// faster than with `fs_inspect_file_read_at` a piece at a time. `sink`'s rules are those of
+// `UINT64_MAX` means to the end; a range past the end is cut there. It reads 8 MiB at a time
+// as one `fs_inspect_file_read_ranges`, the next 8 MiB on a helper thread meanwhile, so
+// serving a file or a range of it is faster than with `fs_inspect_file_read_at` a piece at a
+// time. `sink`'s rules are those of
 // `fs_inspect_write_ops`. `*copied` (NULL allowed) is the bytes written, also when the call
 // fails part way.
 fs_inspect_status fs_inspect_file_copy_range(const struct fs_inspect_file *f,
@@ -3892,9 +3996,9 @@ fs_inspect_status fs_inspect_guest_mount_get(const struct fs_inspect_guest *gues
                                              size_t index,
                                              struct fs_inspect_guest_mount *out);
 
-// The set's volumes, in the order a guest shows them and named as the guest systems on its
-// disks know them (`Local Disk (C:)`, `fedora (/)`, `Macintosh HD`); each name is unique in
-// the set.
+// The set's volumes, in the order the disks hold them and named from what the disks hold
+// (`Windows`, `fedora`, `Macintosh HD`); each name is unique in the set. No guest system's
+// configuration is read: `fs_inspect_disks_mounts` tells where the systems mount the volumes.
 //
 // Each volume is in a group. First comes one group per disk (`Disk {n}`), holding the volumes
 // no container claims; then one per container, by its own name. A disk's group is numbered by
@@ -3915,7 +4019,7 @@ void fs_inspect_catalog_free(struct fs_inspect_catalog *catalog);
 fs_inspect_status fs_inspect_catalog_volume_count(const struct fs_inspect_catalog *catalog,
                                                   size_t *out);
 
-// The volume at `index`, in the order a guest shows them.
+// The volume at `index`, in the order the disks hold them.
 fs_inspect_status fs_inspect_catalog_volume_get(const struct fs_inspect_catalog *catalog,
                                                 size_t index,
                                                 struct fs_inspect_catalog_volume *out);
@@ -3931,8 +4035,9 @@ fs_inspect_status fs_inspect_catalog_volume_disks_read(const struct fs_inspect_c
 
 // The file system of the catalog volume `id` names (`fs_inspect_catalog_volume.id`, kept as
 // text or not), opened to browse as `opts` says (NULL: the default), and the root the catalog
-// shows of it (`*root`: that root's top directory). It is the file system the catalog opened:
-// volumes on the same one (an APFS container's) share it. An id that is not `[a-z0-9-]` is
+// shows of it (`*root`: that root's top directory; `*fs_kind`, NULL allowed: its
+// `FS_INSPECT_FS_*`, as `fs_inspect_catalog_volume.fs_kind`). It is the file system the
+// catalog opened: volumes on the same one (an APFS container's) share it. An id that is not `[a-z0-9-]` is
 // `FS_INSPECT_E_INVALID_ARGUMENT`; no volume of the set with that id is
 // `FS_INSPECT_E_NOT_FOUND`; a volume that cannot be read, the error of why
 // (`fs_inspect_catalog_volume.unreadable`). Free `*out` with `fs_inspect_fs_free`.
@@ -3941,6 +4046,7 @@ fs_inspect_status fs_inspect_disks_browse(const struct fs_inspect_disks *disks,
                                           const struct fs_inspect_browse_options *opts,
                                           struct fs_inspect_fs **out,
                                           struct fs_inspect_node *root,
+                                          uint32_t *fs_kind,
                                           const struct fs_inspect_cancel *cancel);
 
 // How many groups `catalog` has.
@@ -3981,14 +4087,34 @@ fs_inspect_status fs_inspect_catalog_disk_get(const struct fs_inspect_catalog *c
                                               size_t index,
                                               struct fs_inspect_catalog_disk *out);
 
-// How many problems `catalog` has: the parts of the guest systems that could not be read.
-fs_inspect_status fs_inspect_catalog_problem_count(const struct fs_inspect_catalog *catalog,
-                                                   size_t *out);
+// Where the guest systems on the disks mount the set's catalog volumes, each volume at the one
+// mount it is shown at. It reads the systems' configuration (a Windows SYSTEM hive, an fstab)
+// once per set. What of the systems cannot be read is in `fs_inspect_mounts_problem_get`. A
+// failing source fails the call, as for the catalog. Free `*out` with
+// `fs_inspect_mounts_free`.
+fs_inspect_status fs_inspect_disks_mounts(const struct fs_inspect_disks *disks,
+                                          struct fs_inspect_mounts **out,
+                                          const struct fs_inspect_cancel *cancel);
+
+// Free a mounts snapshot (NULL allowed).
+void fs_inspect_mounts_free(struct fs_inspect_mounts *mounts);
+
+// How many mounts `mounts` holds: one per volume a guest mounts.
+fs_inspect_status fs_inspect_mounts_count(const struct fs_inspect_mounts *mounts, size_t *out);
+
+// The mount at `index`, in the set's order.
+fs_inspect_status fs_inspect_mounts_get(const struct fs_inspect_mounts *mounts,
+                                        size_t index,
+                                        struct fs_inspect_catalog_mount *out);
+
+// How many problems `mounts` has: the parts of the guest systems that could not be read.
+fs_inspect_status fs_inspect_mounts_problem_count(const struct fs_inspect_mounts *mounts,
+                                                  size_t *out);
 
 // The problem at `index`.
-fs_inspect_status fs_inspect_catalog_problem_get(const struct fs_inspect_catalog *catalog,
-                                                 size_t index,
-                                                 struct fs_inspect_catalog_problem *out);
+fs_inspect_status fs_inspect_mounts_problem_get(const struct fs_inspect_mounts *mounts,
+                                                size_t index,
+                                                struct fs_inspect_mounts_problem *out);
 
 // The containers the set assembled, in order. The first call reads the disks' partition tables
 // and assembles them. Free `*out` with `fs_inspect_containers_free`.

@@ -59,12 +59,7 @@ impl ExtFs {
     /// reads over the replay); an error when the replay cannot be told (the lookups are then
     /// refused).
     pub(crate) fn pending(&self) -> Result<Option<&BTreeSet<u64>>> {
-        // `open` sets it from the log it read whenever a replay is pending on disk.
-        let r = self.pending.get_or_init(|| Ok(None));
-        match r {
-            Ok(set) => Ok(set.as_ref()),
-            Err(e) => Err(Error::unsupported(format!("ext lookup while the journal needs replay: {e}"))),
-        }
+        self.pending.as_ref().map(Option::as_ref).map_err(Clone::clone)
     }
 
     /// Inode `ino` and its raw bytes, the inode table block noted in `read`; an error when its

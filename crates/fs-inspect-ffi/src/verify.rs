@@ -5,7 +5,7 @@ use crate::cancel::FsInspectCancel;
 use crate::support::*;
 use crate::*;
 use fs_inspect::verify::{FindingSite, MAX_FINDINGS, VerifyOptions, VerifyReport};
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, c_char, c_void};
 
 /// `fs_inspect_verify_options.flags`: read every file's content too (data checksums where the
 /// file system keeps them, read errors elsewhere).
@@ -24,13 +24,22 @@ pub struct FsInspectVerifyOptions {
     pub reserved: u32,
     /// The most findings kept (0: 10 000). Findings past it are only counted (`dropped`).
     pub max_findings: u64,
+    /// Handed to the source's `read_at` and `read_batch` with each read of file data (NULL:
+    /// none); the caller keeps what it points to alive for the call.
+    pub read_context: *mut c_void,
 }
 
 crate::sized_struct!(FsInspectVerifyOptions, max_findings);
 
 impl Default for FsInspectVerifyOptions {
     fn default() -> Self {
-        FsInspectVerifyOptions { struct_size: size_of::<Self>(), flags: 0, reserved: 0, max_findings: 0 }
+        FsInspectVerifyOptions {
+            struct_size: size_of::<Self>(),
+            flags: 0,
+            reserved: 0,
+            max_findings: 0,
+            read_context: std::ptr::null_mut(),
+        }
     }
 }
 
@@ -187,7 +196,10 @@ fn verify_options(opts: *const FsInspectVerifyOptions) -> FfiResult<VerifyOption
         0 => MAX_FINDINGS,
         n => usize::try_from(n).unwrap_or(usize::MAX),
     };
-    Ok(VerifyOptions::default().with_data(o.flags & FS_INSPECT_VERIFY_FLAG_DATA != 0).with_max_findings(max))
+    Ok(VerifyOptions::default()
+        .with_data(o.flags & FS_INSPECT_VERIFY_FLAG_DATA != 0)
+        .with_max_findings(max)
+        .with_read_context(crate::source::read_context(o.read_context)))
 }
 
 /// Verify what holds the volumes of `disks`:

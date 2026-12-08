@@ -11,8 +11,9 @@ use fs_inspect_core::{
     Sniff, push_range,
 };
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::BATCH_BYTES;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// Root directory entries scanned for the volume label.
 const LABEL_SCAN_ENTRIES: u64 = 1 << 16;
@@ -252,7 +253,7 @@ pub struct FatFs {
     /// The FAT window path lookups read through.
     win: Mutex<Window>,
     /// [`Filesystem::consistency`](fs_inspect_core::Filesystem::consistency), read once.
-    consistency: OnceLock<fs_inspect_core::Consistency>,
+    consistency: fs_inspect_core::settled::Settled<fs_inspect_core::Consistency>,
 }
 
 /// What [`FatFs::scan`] calls with each entry: volume offset of the short entry, long name,
@@ -266,13 +267,15 @@ pub(crate) struct Found {
     pub first_cluster: u32,
     /// File size in bytes.
     pub size: u32,
+    /// The short entry itself (its times).
+    pub entry: [u8; 32],
 }
 
 impl FatFs {
     /// Open the FAT12/16/32 volume at offset 0 of `src`.
     pub fn open(src: DynSource, ctx: &DriverContext) -> Result<Self> {
         let mut head = [0u8; 512];
-        src.read_exact_at(0, &mut head)?;
+        src.read_exact_at(0, &mut head, NO_CONTEXT)?;
         let bpb = Bpb::parse(&head)?;
         let bps = u64::from(bpb.bytes_per_sector);
         let fat_bytes = bpb.fat_sectors * bps;
@@ -301,7 +304,7 @@ impl FatFs {
             limits: ctx.limits.clone(),
             integrity: ctx.integrity(),
             win: Mutex::default(),
-            consistency: OnceLock::new(),
+            consistency: fs_inspect_core::settled::Settled::new(),
         };
         let root_label = fs.root_label().unwrap_or_else(|e| {
             tracing::debug!(error = %e, "cannot read the root directory label");
@@ -430,6 +433,7 @@ impl FatFs {
             attr: e[11],
             first_cluster: self.first_cluster(e),
             size: u32::from_le_bytes([e[28], e[29], e[30], e[31]]),
+            entry: *e,
         }
     }
 
@@ -477,7 +481,7 @@ impl FatFs {
             }
         }
         let mut e = [0u8; 32];
-        self.fat.src.read_exact_at(off, &mut e)?;
+        self.fat.src.read_exact_at(off, &mut e, NO_CONTEXT)?;
         let attr = e[11];
         if matches!(e[0], 0 | 0xE5 | b'.') || attr & 0x3F == 0x0F || attr & 0x08 != 0 {
             return Err(gone());
@@ -708,9 +712,9 @@ impl fs_inspect_core::Filesystem for FatFs {
     }
 
     /// The boot sector's state flag and FAT entry 1's clean-shutdown bit.
-    fn consistency(&self) -> fs_inspect_core::Consistency {
+    fn consistency(&self) -> Result<fs_inspect_core::Consistency> {
         let dirty = || crate::format::state::fat_dirty(&self.fat.src, &self.bpb);
-        self.consistency.get_or_init(|| crate::format::state::consistency(dirty())).clone()
+        self.consistency.get_or_try_init(|| crate::format::state::consistency(dirty())).cloned()
     }
 
     fn file_map(&self) -> Option<&dyn fs_inspect_core::FileMap> {

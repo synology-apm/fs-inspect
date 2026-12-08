@@ -213,9 +213,9 @@ impl RefsFs {
     }
 
     /// Where the log is and how far it was written (`None` when it cannot be placed), read
-    /// once.
+    /// once ([`Settled`](fs_inspect_core::settled::Settled)).
     pub fn log_state(&self) -> Result<Option<LogState>> {
-        self.log.get_or_init(|| crate::format::log::log_state(self)).clone()
+        self.log.get_or_try_init(|| crate::format::log::log_state(self)).cloned()
     }
 
     /// The log has pages at or past the checkpoint's position: what they may change is not on
@@ -226,7 +226,7 @@ impl RefsFs {
 
     /// The security descriptor of `key` (the security table read the first time).
     pub fn descriptor(&self, key: crate::format::files::SecurityKey) -> Result<Option<Vec<u8>>> {
-        let table = self.security.get_or_init(|| {
+        let table = self.security.get_or_try_init(|| {
             let mut out = std::collections::HashMap::new();
             let Some(t) = self.object(object::SECURITY)? else {
                 return Ok(out);
@@ -239,7 +239,7 @@ impl RefsFs {
             })?;
             Ok(out)
         });
-        Ok(table.as_ref().map_err(Clone::clone)?.get(&key).cloned())
+        Ok(table?.get(&key).cloned())
     }
 
     /// The directory tables of the Object ID table, all of it read (one by its id:

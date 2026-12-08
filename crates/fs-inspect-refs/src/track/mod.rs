@@ -302,7 +302,7 @@ impl TypedScanner for RefsScanner {
         }
         // The log is not replayed: what only it holds is not seen. With pages at or past the
         // checkpoint `stream_data` reports no zeros past a valid data length.
-        if let Consistency::Unknown(why) = self.fs.consistency() {
+        if let Consistency::Unknown(why) = self.fs.consistency()? {
             let zeros = if self.fs.log_pending() {
                 ""
             } else {

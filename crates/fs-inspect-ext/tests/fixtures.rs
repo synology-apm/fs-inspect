@@ -5,6 +5,7 @@
 
 use fs_inspect_core::{DriverContext, Namespace, VolumePath};
 use fs_inspect_ext::ExtFs;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_testkit::SparseSource;
 use fs_inspect_testkit::lookup::file;
 use std::sync::Arc;
@@ -40,7 +41,7 @@ fn heads_and_reserved_inodes() {
     let (_, head) = file(&ns, &p("/swapfile"), 4096).unwrap().unwrap();
     assert_eq!(&head[4086..], b"SWAPSPACE2");
     let swap = fs_inspect_core::ns::resolve(&*ns, ns.roots().unwrap()[0].node, &p("/swapfile")).unwrap().unwrap();
-    let segs = ns.clone().open(swap.node, fs_inspect_core::StreamId::MAIN).unwrap().segments().unwrap();
+    let segs = ns.clone().open(swap.node, fs_inspect_core::StreamId::MAIN).unwrap().segments(NO_CONTEXT).unwrap();
     assert!(segs.iter().any(|s| s.physical().is_some()));
     assert!(file(&ns, &p("/lost+found"), 0).unwrap().is_none());
     // The journal inode is the file system's: never a file to exclude.

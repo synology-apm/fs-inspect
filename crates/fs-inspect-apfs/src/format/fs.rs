@@ -43,7 +43,7 @@ pub struct ApfsFs {
     /// The nodes of the object maps read (and the maps' own blocks), read once while kept.
     pub(crate) omaps: Arc<crate::format::btree::NodeCache>,
     /// The volumes path lookups read, found once.
-    pub(crate) lookups: std::sync::OnceLock<Result<crate::format::lookup::Lookups>>,
+    pub(crate) lookups: fs_inspect_core::settled::Settled<crate::format::lookup::Lookups>,
     /// The node cache the batches of a walk share while it holds it ([`Namespace::hold`]).
     ///
     /// [`Namespace::hold`]: fs_inspect_core::Namespace::hold
@@ -106,7 +106,7 @@ impl ApfsFs {
             diag: ctx.diagnostics.clone(),
             integrity,
             omaps: Arc::new(crate::format::btree::NodeCache::holding(crate::format::omap::OBJECT_MAP_BYTES)),
-            lookups: std::sync::OnceLock::new(),
+            lookups: fs_inspect_core::settled::Settled::new(),
             held: Default::default(),
         })
     }
@@ -285,8 +285,8 @@ impl fs_inspect_core::Filesystem for ApfsFs {
         crate::format::verify::verify(self, scope)
     }
 
-    fn consistency(&self) -> fs_inspect_core::Consistency {
-        fs_inspect_core::Consistency::Clean
+    fn consistency(&self) -> Result<fs_inspect_core::Consistency> {
+        Ok(fs_inspect_core::Consistency::Clean)
     }
 
     /// The chunks' free block counts (the container's, as every volume's map is); a chunk

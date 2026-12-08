@@ -14,14 +14,20 @@ authors = [{ name = "Synology Inc." }]
 keywords = ["filesystem", "disk-image", "forensics", "backup", "ntfs", "apfs", "ext4", "btrfs", "zfs"]
 dynamic = ["version"]
 classifiers = [
-  "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "Operating System :: MacOS",
   "Operating System :: Microsoft :: Windows",
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Rust",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  # The wheels are abi3 (CPython's stable ABI) and free-threaded CPython.
+  "Programming Language :: Python :: Implementation :: CPython",
   "Programming Language :: Python :: Free Threading :: 2 - Beta",
+  "Topic :: Software Development :: Libraries :: Python Modules",
   "Topic :: System :: Filesystems",
   "Typing :: Typed",
 ]
@@ -30,15 +36,12 @@ classifiers = [
 Homepage = "https://github.com/synology-apm/fs-inspect"
 Documentation = "https://synology-apm.github.io/fs-inspect/"
 Repository = "https://github.com/synology-apm/fs-inspect"
-Issues = "https://github.com/synology-apm/fs-inspect/issues"
+"Issue Tracker" = "https://github.com/synology-apm/fs-inspect/issues"
 
-[project.optional-dependencies]
-test = ["pytest>=8", "mypy>=1.15"]
-
+# maturin sets PYO3_BUILD_EXTENSION_MODULE, which keeps libpython out of the extension's link.
 [tool.maturin]
 module-name = "fs_inspect._native"
 python-source = "python"
-features = ["extension-module"]
 # What a local `maturin develop` leaves in the source tree stays out of a wheel.
 exclude = [
     { path = "python/**/__pycache__/**", format = "wheel" },
@@ -62,15 +65,22 @@ cache-keys = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = ["--strict-markers"]
+markers = ["loop_waits: calls the sync API on an event loop's thread on purpose"]
+xfail_strict = true
+filterwarnings = ["error"]
 # A test still running after this many seconds prints every thread's stack (each test takes
 # well under a second): a hang shows where it waits instead of only the job's timeout.
 faulthandler_timeout = 60
 
 [tool.mypy]
 strict = true
+# Off: redundant-expr (the tests check the types at run time) and explicit-override (no `@override`).
+enable_error_code = ["ignore-without-code", "truthy-bool", "possibly-undefined", "redundant-self"]
+warn_unreachable = true
 
 [tool.ruff]
-line-length = 100
+line-length = 120
 target-version = "py312"
 
 [tool.ruff.format]
@@ -78,15 +88,19 @@ target-version = "py312"
 exclude = [
     "python/fs_inspect/__init__.py",
     "python/fs_inspect/_aio.py",
-    "python/fs_inspect/_errors.py", "python/fs_inspect/_kinds.py"]
+    "python/fs_inspect/_errors.py",
+    "python/fs_inspect/_kinds.py",
+]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ASYNC", "PERF", "C4", "PIE", "RET", "PGH", "FURB", "BLE", "T20"]
 
 [tool.ruff.lint.per-file-ignores]
 "python/fs_inspect/_aio.py" = ["E501"]
 "python/fs_inspect/_errors.py" = ["E501"]
 "python/fs_inspect/_kinds.py" = ["E501"]
+# What it prints is its output.
+"tests/wheel_check.py" = ["T201"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["fs_inspect"]

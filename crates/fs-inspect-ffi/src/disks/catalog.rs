@@ -1,14 +1,14 @@
-//! The guest systems on a set's disks and their mounts, and the set's volumes listed and named
-//! as those systems know them (the catalog).
+//! The guest systems on a set's disks and their mounts, the set's volumes listed and named from
+//! what the disks hold (the catalog), and where the guest systems mount those volumes.
 //!
-//! Both are snapshots the caller frees: their text fields point into the snapshot and stay
+//! All three are snapshots the caller frees: their text fields point into the snapshot and stay
 //! valid until it is freed.
 
 use crate::browse::{FsInspectBrowseOptions, FsInspectFs, FsInspectNode};
 use crate::disks::{FsInspectDisks, disks_ref};
 use crate::support::*;
 use fs_inspect::{
-    catalog::CatalogProblem, catalog::CatalogState, catalog::GroupOf, catalog::MountBy, guest::MountPoint,
+    catalog::CatalogState, catalog::GroupOf, catalog::MountBy, catalog::MountsProblem, guest::MountPoint,
 };
 use std::ffi::{CString, c_char};
 
@@ -179,7 +179,6 @@ struct VolumeText {
     name: CString,
     key: CString,
     label: Option<CString>,
-    mount: Option<CString>,
 }
 
 /// A volume of the catalog. Its pointers are the catalog's.
@@ -203,14 +202,10 @@ pub struct FsInspectCatalogVolume {
     pub readable: u32,
     /// When unreadable, why (`FS_INSPECT_DISK_PROBLEM_*`); else 0.
     pub unreadable: u32,
-    /// `FS_INSPECT_MOUNT_BY_*`: the mount it is named after (`mount_at`); 0 when none. With
-    /// `FS_INSPECT_MOUNT_BY_SYSTEM`, `mount_os` is that system's `FS_INSPECT_GUEST_OS_*`.
-    pub mount_by: u32,
-    pub mount_os: u32,
     /// How many disks it lives on (`fs_inspect_catalog_volume_disks_read`).
     pub disk_count: usize,
-    /// Its name as the guest shows it, UTF-8 (`Local Disk (C:)`, `fedora (/)`). It is unique in
-    /// the set, and may change with what can be read.
+    /// Its name, UTF-8 (`Windows`, `fedora`, `EFI System Partition`). It is unique in the set,
+    /// and may change with what can be read.
     pub name: *const c_char,
     /// Its identity: the same however the disks are given and whichever of them can be read.
     /// It is the volume's key (`fs_inspect_volume_entry.key`, built only from facts that every
@@ -219,13 +214,11 @@ pub struct FsInspectCatalogVolume {
     pub id: *const c_char,
     /// The file system's label (an APFS volume's name); "" when none.
     pub label: *const c_char,
-    /// The mount point (`C:`, `/boot/efi`); "" when `mount_by` is 0.
-    pub mount_at: *const c_char,
     /// Bytes its file system spans (an APFS volume's: its container's); 0 when it did not open.
     pub size: u64,
 }
 
-crate::sized_struct!(FsInspectCatalogVolume, mount_at);
+crate::sized_struct!(FsInspectCatalogVolume, size);
 
 /// A group of the catalog: a disk's volumes or a container's. `name` and `key` are the
 /// catalog's.
@@ -268,9 +261,9 @@ pub struct FsInspectCatalogDisk {
 
 crate::sized_struct!(FsInspectCatalogDisk, problem);
 
-/// The set's volumes, in the order a guest shows them and named as the guest systems on its
-/// disks know them (`Local Disk (C:)`, `fedora (/)`, `Macintosh HD`); each name is unique in
-/// the set.
+/// The set's volumes, in the order the disks hold them and named from what the disks hold
+/// (`Windows`, `fedora`, `Macintosh HD`); each name is unique in the set. No guest system's
+/// configuration is read: `fs_inspect_disks_mounts` tells where the systems mount the volumes.
 ///
 /// Each volume is in a group. First comes one group per disk (`Disk {n}`), holding the volumes
 /// no container claims; then one per container, by its own name. A disk's group is numbered by
@@ -297,7 +290,6 @@ pub extern "C" fn fs_inspect_disks_catalog(
                 name: c_text(&v.name),
                 key: c_text(v.id.as_str()),
                 label: v.label.as_deref().map(c_text),
-                mount: v.mount.as_ref().map(|m| c_text(&m.at.to_string())),
             })
             .collect();
         let groups = catalog.groups.iter().map(|g| (c_text(&g.name), c_text(&g.key))).collect();
@@ -335,7 +327,7 @@ pub extern "C" fn fs_inspect_catalog_volume_count(
     guard(|| put(out, "out", catalog_ref(catalog)?.catalog.volumes.len()))
 }
 
-/// The volume at `index`, in the order a guest shows them.
+/// The volume at `index`, in the order the disks hold them.
 #[unsafe(no_mangle)]
 pub extern "C" fn fs_inspect_catalog_volume_get(
     catalog: *const FsInspectCatalog,
@@ -344,13 +336,6 @@ pub extern "C" fn fs_inspect_catalog_volume_get(
 ) -> FsInspectStatus {
     guard(|| {
         let (v, t) = volume_of(catalog_ref(catalog)?, index)?;
-        let by = v.mount.as_ref().map(|m| m.by);
-        let mount_by = opt_code(by.map(|b| b.kind()));
-        let mount_os = match by {
-            Some(MountBy::System(os)) => code(os),
-            Some(MountBy::Unclaimed) | None => 0,
-            _ => 0,
-        };
         let opt = |s: &Option<CString>| s.as_ref().map_or(c"".as_ptr(), |s| s.as_ptr());
         let (readable, unreadable) = match &v.state {
             CatalogState::Readable { readability } => (code(*readability), 0),
@@ -368,13 +353,10 @@ pub extern "C" fn fs_inspect_catalog_volume_get(
                 state: code(v.state.kind()),
                 readable,
                 unreadable,
-                mount_by,
-                mount_os,
                 disk_count: v.disks.len(),
                 name: t.name.as_ptr(),
                 id: t.key.as_ptr(),
                 label: opt(&t.label),
-                mount_at: opt(&t.mount),
                 size: v.size.unwrap_or(0),
             },
         )
@@ -400,8 +382,9 @@ pub extern "C" fn fs_inspect_catalog_volume_disks_read(
 
 /// The file system of the catalog volume `id` names (`fs_inspect_catalog_volume.id`, kept as
 /// text or not), opened to browse as `opts` says (NULL: the default), and the root the catalog
-/// shows of it (`*root`: that root's top directory). It is the file system the catalog opened:
-/// volumes on the same one (an APFS container's) share it. An id that is not `[a-z0-9-]` is
+/// shows of it (`*root`: that root's top directory; `*fs_kind`, NULL allowed: its
+/// `FS_INSPECT_FS_*`, as `fs_inspect_catalog_volume.fs_kind`). It is the file system the
+/// catalog opened: volumes on the same one (an APFS container's) share it. An id that is not `[a-z0-9-]` is
 /// `FS_INSPECT_E_INVALID_ARGUMENT`; no volume of the set with that id is
 /// `FS_INSPECT_E_NOT_FOUND`; a volume that cannot be read, the error of why
 /// (`fs_inspect_catalog_volume.unreadable`). Free `*out` with `fs_inspect_fs_free`.
@@ -412,6 +395,7 @@ pub extern "C" fn fs_inspect_disks_browse(
     opts: *const FsInspectBrowseOptions,
     out: *mut *mut FsInspectFs,
     root: *mut FsInspectNode,
+    fs_kind: *mut u32,
     cancel: *const crate::cancel::FsInspectCancel,
 ) -> FsInspectStatus {
     guard(|| {
@@ -422,6 +406,9 @@ pub extern "C" fn fs_inspect_disks_browse(
         out_arg(root, "root")?;
         let r = crate::cancel::under(cancel, |c| set.browse(&id, &bo, c))?;
         put(root, "root", FsInspectNode::from(r.node))?;
+        if !fs_kind.is_null() {
+            put(fs_kind, "fs_kind", code(r.fs_kind))?;
+        }
         boxed(out, FsInspectFs { fs: r.fs })
     })
 }
@@ -525,14 +512,109 @@ pub extern "C" fn fs_inspect_catalog_disk_get(
     })
 }
 
-/// A part of the guest systems that could not be read. The volumes are then named without the
-/// mounts it would have given.
+// ---- mounts -----------------------------------------------------------------------------
+
+/// Where the guest systems mount a set's catalog volumes (`fs_inspect_disks_mounts`).
+#[derive(Debug)]
+pub struct FsInspectMounts {
+    mounts: fs_inspect::catalog::CatalogMounts,
+    /// Each mount's volume id and point as text.
+    text: Vec<(CString, CString)>,
+}
+
+/// Where a guest mounts a catalog volume. Its pointers are the snapshot's.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct FsInspectCatalogProblem {
+pub struct FsInspectCatalogMount {
     /// `sizeof` this struct in the caller's header (set it before the call).
     pub struct_size: usize,
-    /// `FS_INSPECT_CATALOG_PROBLEM_*`. `_GUEST_UNKNOWN`: no guest system is known, because what
+    /// `FS_INSPECT_MOUNT_BY_*`. With `FS_INSPECT_MOUNT_BY_SYSTEM`, `os` is that system's
+    /// `FS_INSPECT_GUEST_OS_*`; else 0.
+    pub by: u32,
+    pub os: u32,
+    /// The volume, UTF-8 (`fs_inspect_catalog_volume.id`).
+    pub volume: *const c_char,
+    /// The mount point, UTF-8: `C:` or an absolute path.
+    pub at: *const c_char,
+}
+
+crate::sized_struct!(FsInspectCatalogMount, at);
+
+/// Where the guest systems on the disks mount the set's catalog volumes, each volume at the one
+/// mount it is shown at. It reads the systems' configuration (a Windows SYSTEM hive, an fstab)
+/// once per set. What of the systems cannot be read is in `fs_inspect_mounts_problem_get`. A
+/// failing source fails the call, as for the catalog. Free `*out` with
+/// `fs_inspect_mounts_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fs_inspect_disks_mounts(
+    disks: *const FsInspectDisks,
+    out: *mut *mut FsInspectMounts,
+    cancel: *const crate::cancel::FsInspectCancel,
+) -> FsInspectStatus {
+    guard(|| {
+        let s = disks_ref(disks)?;
+        out_arg(out, "out")?;
+        let mounts = crate::cancel::under(cancel, |c| s.set.mounts(c))?;
+        let text = mounts.mounts.iter().map(|m| (c_text(m.volume.as_str()), c_text(&m.at.to_string()))).collect();
+        boxed(out, FsInspectMounts { mounts, text })
+    })
+}
+
+/// Free a mounts snapshot (NULL allowed).
+#[unsafe(no_mangle)]
+pub extern "C" fn fs_inspect_mounts_free(mounts: *mut FsInspectMounts) {
+    free(mounts);
+}
+
+fn mounts_ref<'a>(m: *const FsInspectMounts) -> FfiResult<&'a FsInspectMounts> {
+    handle(m, "mounts")
+}
+
+/// How many mounts `mounts` holds: one per volume a guest mounts.
+#[unsafe(no_mangle)]
+pub extern "C" fn fs_inspect_mounts_count(mounts: *const FsInspectMounts, out: *mut usize) -> FsInspectStatus {
+    guard(|| put(out, "out", mounts_ref(mounts)?.mounts.mounts.len()))
+}
+
+/// The mount at `index`, in the set's order.
+#[unsafe(no_mangle)]
+pub extern "C" fn fs_inspect_mounts_get(
+    mounts: *const FsInspectMounts,
+    index: usize,
+    out: *mut FsInspectCatalogMount,
+) -> FsInspectStatus {
+    guard(|| {
+        let m = mounts_ref(mounts)?;
+        let all = &m.mounts.mounts;
+        let mount = all.get(index).ok_or_else(|| not_found("mount", index, all.len()))?;
+        let (volume, at) = &m.text[index];
+        let os = match mount.by {
+            MountBy::System(os) => code(os),
+            MountBy::Unclaimed => 0,
+            _ => 0,
+        };
+        put_sized(
+            out,
+            "out",
+            FsInspectCatalogMount {
+                struct_size: size_of::<FsInspectCatalogMount>(),
+                by: code(mount.by.kind()),
+                os,
+                volume: volume.as_ptr(),
+                at: at.as_ptr(),
+            },
+        )
+    })
+}
+
+/// A part of the guest systems that could not be read: the mounts it would have given are
+/// missing.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FsInspectMountsProblem {
+    /// `sizeof` this struct in the caller's header (set it before the call).
+    pub struct_size: usize,
+    /// `FS_INSPECT_MOUNTS_PROBLEM_*`. `_GUEST_UNKNOWN`: no guest system is known, because what
     /// the disks hold made the search fail. `_GUEST_UNREAD`: the file system of a volume a
     /// system may be on (`volume`), or the system's files on it (an fstab, a Windows SYSTEM
     /// hive), could not be read; the other systems are known.
@@ -546,39 +628,35 @@ pub struct FsInspectCatalogProblem {
     pub volume: u32,
 }
 
-crate::sized_struct!(FsInspectCatalogProblem, volume);
+crate::sized_struct!(FsInspectMountsProblem, volume);
 
-/// How many problems `catalog` has: the parts of the guest systems that could not be read.
+/// How many problems `mounts` has: the parts of the guest systems that could not be read.
 #[unsafe(no_mangle)]
-pub extern "C" fn fs_inspect_catalog_problem_count(
-    catalog: *const FsInspectCatalog,
-    out: *mut usize,
-) -> FsInspectStatus {
-    guard(|| put(out, "out", catalog_ref(catalog)?.catalog.problems.len()))
+pub extern "C" fn fs_inspect_mounts_problem_count(mounts: *const FsInspectMounts, out: *mut usize) -> FsInspectStatus {
+    guard(|| put(out, "out", mounts_ref(mounts)?.mounts.problems.len()))
 }
 
 /// The problem at `index`.
 #[unsafe(no_mangle)]
-pub extern "C" fn fs_inspect_catalog_problem_get(
-    catalog: *const FsInspectCatalog,
+pub extern "C" fn fs_inspect_mounts_problem_get(
+    mounts: *const FsInspectMounts,
     index: usize,
-    out: *mut FsInspectCatalogProblem,
+    out: *mut FsInspectMountsProblem,
 ) -> FsInspectStatus {
     guard(|| {
-        let all = &catalog_ref(catalog)?.catalog.problems;
+        let all = &mounts_ref(mounts)?.mounts.problems;
         let p = all.get(index).ok_or_else(|| not_found("problem", index, all.len()))?;
         let (why, volume) = match *p {
-            CatalogProblem::GuestUnknown(why) => (code(why), None),
-            CatalogProblem::GuestUnread { volume, why } => (code(why), Some(volume.0)),
+            MountsProblem::GuestUnknown(why) => (code(why), None),
+            MountsProblem::GuestUnread { volume, why } => (code(why), Some(volume.0)),
             _ => (0, None),
         };
-        let kind = code(p.kind());
         put_sized(
             out,
             "out",
-            FsInspectCatalogProblem {
-                struct_size: size_of::<FsInspectCatalogProblem>(),
-                kind,
+            FsInspectMountsProblem {
+                struct_size: size_of::<FsInspectMountsProblem>(),
+                kind: code(p.kind()),
                 unreadable: why,
                 has_volume: volume.is_some(),
                 reserved: [0; 3],

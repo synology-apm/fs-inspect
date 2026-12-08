@@ -22,6 +22,7 @@ use crate::format::record::record_header;
 use crate::format::upcase::UpCase;
 use fs_inspect_core::DiagCode;
 use fs_inspect_core::Scope;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{self, BATCH_BYTES, GAP_BYTES};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -36,21 +37,27 @@ struct I30<'a> {
 }
 
 impl NtfsVolume {
-    /// The volume's `$UpCase` table (falls back to a built-in table).
-    pub fn upcase(&self) -> &UpCase {
-        self.upcase.get_or_init(|| {
-            let table = self
-                .entry(system_records::UPCASE)
-                .ok()
-                .flatten()
-                .and_then(|e| e.unnamed_data().and_then(|s| self.read_stream_all(s).ok()));
-            match table {
+    /// The volume's `$UpCase` table, read once; one missing or damaged falls back to a
+    /// built-in table. `Err`: the read failed for another reason (the source, a cancel), and
+    /// the next call reads again.
+    pub fn upcase(&self) -> Result<&UpCase> {
+        self.upcase.get_or_try_init(|| {
+            let read = || -> Result<Option<Vec<u8>>> {
+                let Some(e) = self.entry(system_records::UPCASE)? else { return Ok(None) };
+                e.unnamed_data().map(|s| self.read_stream_all(s)).transpose()
+            };
+            let table = match read() {
+                Ok(t) => t,
+                Err(e) if fs_inspect_core::settled::is_lasting(&e) => None,
+                Err(e) => return Err(e),
+            };
+            Ok(match table {
                 Some(t) if t.len() >= 2 => UpCase::from_bytes(&t),
                 _ => {
                     self.diag.warn(DiagCode::Fallback, "$UpCase unavailable; names compared with the built-in table");
                     UpCase::default_table()
                 }
-            }
+            })
         })
     }
 
@@ -93,7 +100,7 @@ impl NtfsVolume {
         let alloc = ix.alloc.ok_or_else(|| Error::corrupt("index subnode without $INDEX_ALLOCATION"))?;
         let unit = self.index_block_unit(ix.block_size);
         let off = vcn.checked_mul(unit).ok_or_else(|| Error::corrupt("index VCN overflow"))?;
-        let mut buf = self.read_stream(alloc, off, ix.block_size as u64)?;
+        let mut buf = self.read_stream(alloc, off, ix.block_size as u64, NO_CONTEXT)?;
         if buf.len() != ix.block_size as usize {
             return Err(Error::corrupt(format!("index block VCN {vcn} beyond $INDEX_ALLOCATION")));
         }
@@ -127,12 +134,17 @@ impl NtfsVolume {
         let len = ix.block_size as u64;
         let mut out: Vec<Option<Result<Vec<IndexEntry>>>> = vcns.iter().map(|_| None).collect();
         let items = vcns.iter().enumerate().filter_map(|(i, &v)| Some((self.index_block_at(ix, v)?, len, i))).collect();
-        batch::read_runs::<_, Error>(&*self.source, batch::plan(items, BATCH_BYTES, GAP_BYTES), &mut |i, b| {
-            if let Some(b) = b {
-                out[i] = Some(parse_block(&mut b.to_vec(), vcns[i]));
-            }
-            Ok(())
-        })?;
+        batch::read_runs::<_, Error>(
+            &*self.source,
+            NO_CONTEXT,
+            batch::plan(items, BATCH_BYTES, GAP_BYTES),
+            &mut |i, b| {
+                if let Some(b) = b {
+                    out[i] = Some(parse_block(&mut b.to_vec(), vcns[i]));
+                }
+                Ok(())
+            },
+        )?;
         vcns.iter()
             .zip(out)
             .map(|(&vcn, e)| match e.unwrap_or_else(|| self.read_index_block(ix, vcn)) {
@@ -259,7 +271,7 @@ impl NtfsVolume {
 
     /// `name` down the B+tree of `ix`.
     fn descend(&self, ix: &I30<'_>, name: &[u16]) -> Result<Option<IndexEntry>> {
-        let up = self.upcase();
+        let up = self.upcase()?;
         let mut owned;
         let mut entries = &ix.root;
         for _depth in 0..self.limits.max_tree_depth {
@@ -295,7 +307,7 @@ impl NtfsVolume {
     /// allocation when it cannot be read), in VCN order; a block that does not parse is passed
     /// over. The tree's links are not followed.
     fn scan_lookup(&self, ix: &I30<'_>, name: &[u16]) -> Result<Option<IndexEntry>> {
-        let up = self.upcase();
+        let up = self.upcase()?;
         let hit = |entries: &[IndexEntry]| {
             entries
                 .iter()
@@ -368,10 +380,26 @@ mod tests {
         e.file_name().unwrap().name.units().to_vec()
     }
 
+    /// A cancelled first read of `$UpCase` is not kept, nor the built-in table in its place: the
+    /// next call reads the volume's.
+    #[test]
+    fn a_cancelled_upcase_is_read_again() {
+        use fs_inspect_io::cancel::{CancelSource, CancelToken, with_bound};
+        let (v, _) = big(10);
+        let diag = Diagnostics::new();
+        let src: DynSource = Arc::new(CancelSource::new(v.source(), CancelToken::new()));
+        let vol = NtfsVolume::open_with(src, Limits::default(), diag.clone()).unwrap();
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert!(with_bound(Some(&cancelled), || vol.upcase().map(|_| ())).unwrap_err().is_cancelled());
+        vol.upcase().unwrap();
+        assert!(diag.own().iter().all(|d| d.code != DiagCode::Fallback), "{:?}", diag.own());
+    }
+
     /// For every directory of `vol`: the index's lookup and the scan agree on each listed name,
     /// the same in upper case, and names that are not there. The directories checked.
     fn lookups_agree(vol: &NtfsVolume) -> usize {
-        let up = vol.upcase();
+        let up = vol.upcase().unwrap();
         let mut todo = vec![vol.entry(system_records::ROOT).unwrap().unwrap()];
         let mut seen = HashSet::from([system_records::ROOT]);
         let mut rng = 0x2545_f491_4f6c_dd1du64;
@@ -442,7 +470,7 @@ mod tests {
         let all = vol.dir_entries(&dir).unwrap();
         let full = src.stats().since(&before).reads;
         assert_eq!(all.len(), 4001);
-        let up = vol.upcase();
+        let up = vol.upcase().unwrap();
         assert!(all.windows(2).all(|w| up.compare(&name_of(&w[0]), &name_of(&w[1])) == Ordering::Less));
         assert_eq!(vol.dir_entries(&dir).unwrap(), all);
         let before = src.stats();

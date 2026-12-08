@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use assert_cmd::Command;
+use fs_inspect::NO_CONTEXT;
 use fs_inspect::unstable::driver::{DriverContext, probe_volume};
 use fs_inspect::{BlockSource, DiskSet, DiskSpec, DynSource, OpenOptions};
 use fs_inspect_testkit::golden::fixture_report;
@@ -61,8 +62,8 @@ fn round_trip(fixture: &str, fs: &str) {
     let mut nonzero = 0;
     for r in &content.ranges {
         let (mut a, mut b) = (vec![0u8; r.length as usize], vec![0u8; r.length as usize]);
-        orig.read_exact_at(r.offset, &mut a).unwrap();
-        captured.read_exact_at(r.offset, &mut b).unwrap();
+        orig.read_exact_at(r.offset, &mut a, NO_CONTEXT).unwrap();
+        captured.read_exact_at(r.offset, &mut b, NO_CONTEXT).unwrap();
         assert!(b.iter().all(|&x| x == 0), "{fixture}: file content at {r:?} captured");
         nonzero += a.iter().filter(|&&x| x != 0).count();
     }
@@ -107,7 +108,7 @@ fn fallback_when_the_volume_does_not_open() {
     let s = SparseSource::open(cap.join("capture.fsbs"));
     assert_eq!(s.size(), b.len() as u64);
     let mut head = [0u8; 4];
-    s.read_exact_at(4096, &mut head).unwrap();
+    s.read_exact_at(4096, &mut head, NO_CONTEXT).unwrap();
     assert_eq!(&head, b"junk");
 }
 
@@ -162,7 +163,7 @@ fn a_fallback_capture_covers_the_region_selected() {
     std::fs::write(&raw, &b).unwrap();
     let at = |s: &std::sync::Arc<SparseSource>, off: u64| {
         let mut x = [0u8; 4];
-        s.read_exact_at(off, &mut x).unwrap();
+        s.read_exact_at(off, &mut x, NO_CONTEXT).unwrap();
         x
     };
 
@@ -188,6 +189,6 @@ fn a_fallback_capture_covers_the_region_selected() {
     assert_eq!(&at(&s, 4096), b"junk");
     // Its start is the partition's, not the disk's.
     let mut first = [0u8; 512];
-    s.read_exact_at(0, &mut first).unwrap();
+    s.read_exact_at(0, &mut first, NO_CONTEXT).unwrap();
     assert_eq!(first[..], d.image[d.starts[0] as usize..][..512]);
 }

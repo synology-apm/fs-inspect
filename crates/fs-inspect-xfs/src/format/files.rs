@@ -8,6 +8,7 @@ use crate::format::inode::{self, Dinode, Limits};
 use fs_inspect_core::Scope;
 use fs_inspect_core::files::zero_flagged;
 use fs_inspect_core::{ByteRange, Error, FileInfo, FileMap, Result};
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{self, BATCH_BYTES, GAP_BYTES};
 
 /// Most bmbt blocks read for one file, whatever the caller's `max_tree_nodes`: a hostile
@@ -111,7 +112,7 @@ impl XfsFs {
                 let pre = b.and_then(|b| Some((chunk_span(g, agno, &r)?.0, b)));
                 self.chunk(g, agno, r, pre, warn, f)
             };
-            batch::read_runs(&**src, batch::runs(spanned, BATCH_BYTES, GAP_BYTES), &mut each)?;
+            batch::read_runs(&**src, NO_CONTEXT, batch::runs(spanned, BATCH_BYTES, GAP_BYTES), &mut each)?;
             if whole {
                 chunks.extend(ag);
             }
@@ -151,7 +152,7 @@ impl XfsFs {
                         .and_then(|(at, d)| d.get(off.checked_sub(at)? as usize..)?.get(..(j - i) as usize * isize))
                     {
                         Some(b) => Ok(std::borrow::Cow::Borrowed(b)),
-                        None => match self.source().read_vec(off, (j - i) as usize * isize) {
+                        None => match self.source().read_vec(off, (j - i) as usize * isize, NO_CONTEXT) {
                             Ok(b) => Ok(std::borrow::Cow::Owned(b)),
                             Err(e) => {
                                 let e = e;
@@ -200,7 +201,7 @@ impl XfsFs {
         let extents = self.fork_extents(ino, raw, &d, false)?;
         let zero_as_read =
             if self.inodes_written() { zero_flagged(&extents, inode::EXTENT_UNWRITTEN) } else { Vec::new() };
-        let settled = fs_inspect_core::Filesystem::consistency(self).is_clean();
+        let settled = fs_inspect_core::Filesystem::consistency(self)?.is_clean();
         Ok(Some((d, FileInfo { key: ino, extents, zero_as_read, settled })))
     }
 }

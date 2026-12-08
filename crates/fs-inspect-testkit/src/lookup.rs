@@ -5,6 +5,7 @@
 use fs_inspect_core::ns::{self, DirEntry, Namespace, NodeKind, StreamId};
 use fs_inspect_core::range::sort_coalesce;
 use fs_inspect_core::{ByteRange, ErrorKind, Result, VolumePath};
+use fs_inspect_io::NO_CONTEXT;
 use std::sync::Arc;
 
 /// What `expected.txt` says of one image.
@@ -71,7 +72,7 @@ pub fn file(ns: &Arc<dyn Namespace>, path: &VolumePath, head_len: usize) -> Resu
     if head_len > 0 {
         let r = ns.clone().open(first.node, StreamId::MAIN)?;
         head.resize(r.len().min(head_len as u64) as usize, 0);
-        r.read_exact_at(0, &mut head)?;
+        r.read_exact_at(0, &mut head, NO_CONTEXT)?;
     }
     let mut ranges = Vec::new();
     for st in &files {
@@ -109,7 +110,7 @@ pub fn check_in(ns: &Arc<dyn Namespace>, fs: &str, dir: &str, image: &str) {
             assert_eq!(st.size, *size, "{image}: {path}: size");
             got.extend(ns.exclusion_ranges(st.node).unwrap_or_else(|err| panic!("{image}: {path}: {err}")));
             let mut head = vec![0u8; (*size).min(16) as usize];
-            let read = ns.clone().open(st.node, StreamId::MAIN).and_then(|r| r.read_exact_at(0, &mut head));
+            let read = ns.clone().open(st.node, StreamId::MAIN).and_then(|r| r.read_exact_at(0, &mut head, NO_CONTEXT));
             if *encoded {
                 // Decoded where the driver has the codec, refused as unsupported where not.
                 if let Err(err) = read {

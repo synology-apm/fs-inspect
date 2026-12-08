@@ -10,18 +10,6 @@ from enum import IntFlag, StrEnum
 from typing import Self
 
 
-class AnswerKind(StrEnum):
-    """Read-ahead answer."""
-
-    #: It was read ahead: its content. The read-ahead drops its own copy.
-    KEPT = "kept"
-    #: It is not read ahead: the caller reads it alone.
-    ALONE = "alone"
-    #: It is read with the next batch of its folder's small files: ``ReadAhead.read`` reads it (and
-    #: blocks on the volume's reads); call it after this answer only.
-    BATCH = "batch"
-
-
 class AreaContentKind(StrEnum):
     """Area content."""
 
@@ -78,16 +66,6 @@ class Bound(StrEnum):
     #: The end of the device: the volume's own end is not known, so the map stops at the end of the
     #: file system.
     DEVICE = "device"
-
-
-class CatalogProblemKind(StrEnum):
-    """Catalog problem."""
-
-    #: No guest system is known: the search failed, by what the disks hold.
-    GUEST_UNKNOWN = "guest_unknown"
-    #: A volume a system may be on: its file system, or the system's files on it (an fstab, a
-    #: Windows SYSTEM hive), could not be read. The other systems are known.
-    GUEST_UNREAD = "guest_unread"
 
 
 class CatalogStateKind(StrEnum):
@@ -285,8 +263,6 @@ class DiskProblem(StrEnum):
     MEMBERS_MISSING = "members_missing"
     #: A volume whose file system is encrypted (BitLocker, LUKS, FileVault).
     ENCRYPTED = "encrypted"
-    #: A volume a guest mounts on which no file system is recognized.
-    UNRECOGNIZED = "unrecognized"
 
     @property
     def error_kind(self) -> ErrorKind:
@@ -568,6 +544,16 @@ class MountPointKind(StrEnum):
     PATH = "path"
 
 
+class MountsProblemKind(StrEnum):
+    """Mounts problem."""
+
+    #: No guest system is known: the search failed, by what the disks hold.
+    GUEST_UNKNOWN = "guest_unknown"
+    #: A volume a system may be on: its file system, or the system's files on it (an fstab, a
+    #: Windows SYSTEM hive), could not be read. The other systems are known.
+    GUEST_UNREAD = "guest_unread"
+
+
 class NamePolicy(StrEnum):
     """Export name policy."""
 
@@ -634,7 +620,8 @@ class Order(StrEnum):
     """Walk order."""
 
     #: All of a directory's entries (streamed as it lists them), then each subdirectory entered, in
-    #: turn. Holds only the subdirectories waiting, never a whole listing.
+    #: turn. Holds the subdirectories waiting and the names of the directory being listed, never a
+    #: whole listing.
     DIRS_AFTER = "dirs_after"
     #: Each entry, and a directory entered right after its own entry: what ``tree`` prints. Holds
     #: the listing of each directory on the way down.
@@ -1331,7 +1318,6 @@ _DISK_PROBLEM_KIND: dict[DiskProblem, ErrorKind] = {
     DiskProblem.UNSUPPORTED: ErrorKind.UNSUPPORTED,
     DiskProblem.MEMBERS_MISSING: ErrorKind.UNAVAILABLE,
     DiskProblem.ENCRYPTED: ErrorKind.UNSUPPORTED,
-    DiskProblem.UNRECOGNIZED: ErrorKind.FORMAT,
 }
 
 _DISK_PROBLEM_OF: dict[ErrorKind, DiskProblem] = {
@@ -1416,11 +1402,9 @@ _FS_KIND_WINDOWS: frozenset[FsKind] = frozenset(
 )
 
 __all__ = [
-    "AnswerKind",
     "AreaContentKind",
     "BlockClass",
     "Bound",
-    "CatalogProblemKind",
     "CatalogStateKind",
     "Checksums",
     "CloudPolicy",
@@ -1448,6 +1432,7 @@ __all__ = [
     "MetaFacets",
     "MountByKind",
     "MountPointKind",
+    "MountsProblemKind",
     "NamePolicy",
     "NodeFlags",
     "NodeKind",

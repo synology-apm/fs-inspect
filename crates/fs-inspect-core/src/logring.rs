@@ -12,6 +12,7 @@
 use crate::error::{Error, Result};
 use crate::range::ByteRange;
 use fs_inspect_io::DynSource;
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_io::batch::{AdaptiveBatch, BATCH_BYTES, ItemWindow};
 use std::sync::{Mutex, PoisonError};
 
@@ -95,7 +96,7 @@ impl LogRing {
     /// Unit `pos`, read alone (not through the window: a superblock or a header read once).
     pub fn read_alone(&self, pos: u64) -> Result<Vec<u8>> {
         let (at, _) = self.place(pos)?;
-        self.src.read_vec(at, self.unit as usize)
+        self.src.read_vec(at, self.unit as usize, NO_CONTEXT)
     }
 
     /// `count` units from `pos` (wrapping), for a scan going through the log in order: through
@@ -123,7 +124,7 @@ impl LogRing {
                 }
             }
             drop(w);
-            out.extend_from_slice(&self.src.read_vec(at, self.unit as usize)?);
+            out.extend_from_slice(&self.src.read_vec(at, self.unit as usize, NO_CONTEXT)?);
         }
         Ok(out)
     }

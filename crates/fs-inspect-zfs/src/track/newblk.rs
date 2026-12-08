@@ -25,6 +25,7 @@ use crate::format::dsl::{bpobj_for_each, bptree_entries};
 use crate::format::traverse::{CHECKPOINT_ROOTBP, Owner, expand};
 use crate::format::{ZfsFs, reader::encrypted_data};
 use fs_inspect_core::{ByteRange, Error, Result};
+use fs_inspect_io::NO_CONTEXT;
 
 /// Device ranges (every copy) of the blocks whose physical birth is after `after`.
 pub fn collect(fs: &ZfsFs, after: u64, max_nodes: u64) -> Result<Vec<ByteRange>> {
@@ -100,7 +101,7 @@ impl Walk<'_> {
                 batch.push((bp, owner));
             }
             let bps: Vec<BlkPtr> = batch.iter().map(|b| b.0).collect();
-            fs.reader().read_batch(&bps, &mut |i, b| expand(&batch[i].0, batch[i].1, &b?, &mut stack))?;
+            fs.reader().read_batch(&bps, &mut |i, b| expand(&batch[i].0, batch[i].1, &b?, &mut stack), NO_CONTEXT)?;
         }
         Ok(())
     }

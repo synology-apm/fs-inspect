@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
 
+use fs_inspect::NO_CONTEXT;
 use fs_inspect::io::sparse::{SparseFile, Writer};
 /// What a capture reads at a time.
 const CHUNK: usize = 1 << 20;
@@ -289,7 +290,8 @@ fn write_sparse(
         while at < r.end() {
             let n = (r.end() - at).min(CHUNK as u64) as usize;
             let b = &mut buf[..n];
-            src.read_exact_at(base + at, b).with_context(|| format!("reading {n} bytes at {}", base + at))?;
+            src.read_exact_at(base + at, b, NO_CONTEXT)
+                .with_context(|| format!("reading {n} bytes at {}", base + at))?;
             w.push_nonzero(at, b)?;
             at += n as u64;
         }

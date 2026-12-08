@@ -101,7 +101,7 @@ registered!(
     fs_inspect::PartitionTableKind,
     fs_inspect::SetDiskKind,
     fs_inspect::catalog::CatalogStateKind,
-    fs_inspect::catalog::CatalogProblemKind,
+    fs_inspect::catalog::MountsProblemKind,
     fs_inspect::catalog::GroupOfKind,
     fs_inspect::catalog::MountByKind,
     fs_inspect::guest::MountPointKind,
@@ -112,7 +112,6 @@ registered!(
     fs_inspect::fs::SecurityKind,
     fs_inspect::fs::RootAccessKind,
     fs_inspect::layout::AreaContentKind,
-    fs_inspect::fs::AnswerKind,
     fs_inspect::PartitionEntryKind,
     fs_inspect::DiskIdKind,
 );

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 fn bytes(v: &SyntheticVolume) -> Vec<u8> {
     let s = v.source();
-    s.read_vec(0, s.size() as usize).unwrap()
+    s.read_vec(0, s.size() as usize, fs_inspect_io::NO_CONTEXT).unwrap()
 }
 
 /// An NTFS volume; with `hive`, a Windows system holding it as its SYSTEM hive.
@@ -121,7 +121,7 @@ fn windows_drive_letters_on_mbr() {
     check(&windows_disk(TableKind::Mbr, Placement::FirstFit));
 }
 
-/// A hive in pieces apart on the volume reads whole.
+/// A hive in pieces apart on the volume is read across them.
 #[test]
 fn windows_drive_letters_from_a_hive_in_pieces() {
     check(&windows_disk(TableKind::Gpt, Placement::Scattered));
@@ -146,29 +146,28 @@ fn the_volumes_searched_open_at_once() {
     assert!(gate.met(), "the volumes were opened one at a time");
 }
 
-/// A hive's runs are read up to the queue depth at once, the next started as soon as one is
-/// read: a run not read yet does not hold back the others.
+/// The search reads a hive as far as its `MountedDevices` key: a few pages of a hive of
+/// megabytes.
 #[test]
-fn a_slow_run_of_the_hive_does_not_hold_back_the_others() {
+fn only_the_cells_of_mounted_devices_are_read() {
     let mut b = HiveBuilder::new().key("MountedDevices").value_binary("\\DosDevices\\C:", &[0; 24]).key("Padding");
-    for i in 0..6u8 {
+    for i in 0..200u8 {
         b = b.value_binary(&format!("p{i}"), &[i; 10_000]);
     }
-    let (sys, runs) = ntfs_with_hive(Some(&b.build()), Placement::Scattered);
-    assert!(runs.len() >= 8, "{runs:?}");
+    let hive = b.build();
+    assert!(hive.len() > 2 << 20, "{}", hive.len());
+    let (sys, runs) = ntfs_with_hive(Some(&hive), Placement::FirstFit);
     let d = disk::disk_image(TableKind::Gpt, 512, &[DiskPart::primary(&sys)]);
     let runs: Vec<ByteRange> = runs.iter().map(|r| ByteRange::new(d.starts[0] + r.offset, r.length)).collect();
-    // The first run's read waits until 4 other runs started: at a queue depth of 4, only 3 can
-    // start beside it unless the next one starts as soon as one of them is read.
-    let gate = Gate::new(4);
-    let src = runs[1..].iter().fold(
-        GateSource::new(Arc::new(MemSource::new(d.image)), gate.clone()).hold(runs[0].offset..runs[0].end()),
-        |s, r| s.count(r.offset..r.end()),
-    );
-    let set = DiskSet::open(&[DiskSpec::source(Arc::new(src)).raw()], &OpenOptions::default(), None).unwrap();
-    gate.arm();
+    let src = Arc::new(GateSource::new(Arc::new(MemSource::new(d.image)), Gate::new(0)));
+    let set = DiskSet::open(&[DiskSpec::source(src.clone()).raw()], &OpenOptions::default(), None).unwrap();
     assert_eq!(set.guest(None).unwrap().systems.len(), 1);
-    assert!(gate.met(), "the runs after the first waited for it");
+    let of_hive: u64 = src
+        .reads()
+        .iter()
+        .flat_map(|r| runs.iter().map(move |h| r.end().min(h.end()).saturating_sub(r.offset.max(h.offset))))
+        .sum();
+    assert!(of_hive > 0 && of_hive <= 64 << 10, "{of_hive} bytes of the hive read");
 }
 
 /// A disk without a system: nothing found, nothing reported.

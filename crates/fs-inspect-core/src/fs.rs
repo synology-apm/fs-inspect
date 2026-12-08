@@ -438,8 +438,10 @@ pub trait Filesystem: crate::sealed::Fs + Any + Send + Sync + fmt::Debug {
     }
 
     /// Whether the metadata on disk is final (see [`Consistency`]). Cheap after the first call.
-    fn consistency(&self) -> Consistency {
-        Consistency::Unknown(format!("{} keeps no clean / dirty state this driver reads", self.info().kind))
+    /// Damage is an answer; `Err`: a read failed for a reason not about the volume (the source,
+    /// a cancel: not [lasting](crate::settled::is_lasting)), and the next call reads again.
+    fn consistency(&self) -> Result<Consistency> {
+        Ok(Consistency::Unknown(format!("{} keeps no clean / dirty state this driver reads", self.info().kind)))
     }
 
     /// The volume's log replayed in memory, on an instance whose [`consistency`] is

@@ -394,68 +394,55 @@ impl<W: Write> TarSink<W> {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::export::Content;
+    use crate::testns::Failing;
     use fs_inspect_core::ByteRange;
     use fs_inspect_core::ns::{NodeId, Stat};
-    use fs_inspect_core::read::FileReader;
     use std::io::Read;
-
-    /// `data`, whose reads fail from byte `fail_at` on (as a damaged compressed file does).
-    pub(crate) struct FailingReader {
-        pub(crate) data: Vec<u8>,
-        pub(crate) fail_at: u64,
-    }
-
-    impl fs_inspect_core::sealed::Reader for FailingReader {}
-
-    impl FileReader for FailingReader {
-        fn len(&self) -> u64 {
-            self.data.len() as u64
-        }
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-            if offset + buf.len() as u64 > self.fail_at {
-                return Err(Error::corrupt("a damaged block"));
-            }
-            let n = buf.len().min(self.data.len().saturating_sub(offset as usize));
-            buf[..n].copy_from_slice(&self.data[offset as usize..offset as usize + n]);
-            Ok(n)
-        }
-        fn segments(&self) -> Result<Vec<fs_inspect_core::read::Segment>> {
-            Ok(Vec::new())
-        }
-    }
 
     #[test]
     fn a_file_failing_part_way_leaves_the_archive_whole() {
         const MIB: usize = 1 << 20;
         let data: Vec<u8> = (0..3 * MIB).map(|i| (i % 251) as u8 + 1).collect();
-        let bad = FailingReader { data: data.clone(), fail_at: (MIB + MIB / 2) as u64 };
-        let good = FailingReader { data: b"after it".to_vec(), fail_at: u64::MAX };
+        let bad = Failing::new(data.clone(), (MIB + MIB / 2) as u64);
+        let good = Failing::new(b"after it".to_vec(), u64::MAX);
         let st = Stat::new(NodeId::new(0, 1), NodeKind::File, data.len() as u64);
         let entry = |path| Entry { path, stat: &st, xattrs: vec![], security: None, metadata: true, cloud: None };
         let mut sink = TarSink::new(Vec::new());
         // A whole file, and one with a hole (GNU sparse: the map, then its two data ranges).
         let whole = Content {
+            memo: fs_inspect_core::read::UnitMemo::new(),
             ahead: 4,
             reader: &bad,
             size: data.len() as u64,
             data: vec![ByteRange::new(0, data.len() as u64)],
             prefetched: None,
+            ctx: crate::ReadContext::default(),
         };
         let e = sink.add(&entry("bad"), Item::File { content: whole, streams: vec![] }).unwrap_err();
         assert!(e.to_string().contains("with zeros from data byte 1048576"), "{e}");
         let holed = Content {
+            memo: fs_inspect_core::read::UnitMemo::new(),
             ahead: 4,
             reader: &bad,
             size: data.len() as u64,
             data: vec![ByteRange::new(0, MIB as u64), ByteRange::new(2 * MIB as u64, MIB as u64)],
             prefetched: None,
+            ctx: crate::ReadContext::default(),
         };
         let e = sink.add(&entry("holed"), Item::File { content: holed, streams: vec![] }).unwrap_err();
         assert!(e.to_string().contains("with zeros from data byte 1048576"), "{e}");
-        let ok = Content { ahead: 4, reader: &good, size: 8, data: vec![ByteRange::new(0, 8)], prefetched: None };
+        let ok = Content {
+            memo: fs_inspect_core::read::UnitMemo::new(),
+            ahead: 4,
+            reader: &good,
+            size: 8,
+            data: vec![ByteRange::new(0, 8)],
+            prefetched: None,
+            ctx: crate::ReadContext::default(),
+        };
         sink.add(&entry("ok"), Item::File { content: ok, streams: vec![] }).unwrap();
         sink.finish().unwrap();
         // Every entry reads back, the failed ones as what was read, then zeros.

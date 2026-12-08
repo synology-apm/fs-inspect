@@ -35,6 +35,7 @@ use sync::lv_in_sync;
 use crate::map::{Area, Layout, LogicalMap, Segment};
 use crate::{Container, LogicalDef, Member, MemberRole, Readability, Slot, VolumeManager, status_of};
 use fs_inspect_core::{ByteRange, DiagCode, Diagnostic, Error, Limits, Result};
+use fs_inspect_io::NO_CONTEXT;
 use std::collections::HashMap;
 use std::sync::Arc;
 use text::{Section, Value};
@@ -400,7 +401,7 @@ impl VgBuild<'_> {
             .any(|s| matches!(s.layout, Layout::Mirror { .. } | Layout::Parity { .. } | Layout::Raid10 { .. }));
         let read = |m: usize, off: u64, len: usize| -> Option<Vec<u8>> {
             let s = members.get(m)?.slot?;
-            self.slots[s].source.read_vec(off, len).ok()
+            self.slots[s].source.read_vec(off, len, NO_CONTEXT).ok()
         };
         if redundant && !lv_in_sync(lv, self.runs, &read) {
             self.unsynced.extend(map.footprint().into_iter().map(|(m, s, e)| (m, ByteRange::from_bounds(s, e.max(s)))));
@@ -569,10 +570,10 @@ mod tests {
         let root = LogicalSource::new(c.volumes[0].map.clone(), members.clone());
         assert_eq!(root.size(), 5 * MIB);
         let mut got = vec![0u8; 4096];
-        root.read_exact_at(3 * MIB, &mut got).unwrap();
+        root.read_exact_at(3 * MIB, &mut got, NO_CONTEXT).unwrap();
         assert_eq!(got, pvs[1][(MIB) as usize..(MIB + 4096) as usize]);
         let data = LogicalSource::new(c.volumes[1].map.clone(), members);
-        data.read_exact_at(64 << 10, &mut got).unwrap();
+        data.read_exact_at(64 << 10, &mut got, NO_CONTEXT).unwrap();
         assert_eq!(got, pvs[1][(3 * MIB) as usize..(3 * MIB + 4096) as usize]);
     }
 
@@ -709,7 +710,7 @@ mod tests {
             let want = if gone.is_some() { Readability::Degraded } else { Readability::Full };
             assert_eq!(v.readable, want, "missing {gone:?}");
             let mut got = vec![0u8; len as usize];
-            logical(ct, &s, 0).read_exact_at(0, &mut got).unwrap();
+            logical(ct, &s, 0).read_exact_at(0, &mut got, NO_CONTEXT).unwrap();
             assert!(got == d, "{layout} reads back (missing {gone:?})");
             if gone.is_none() {
                 let mut op = ct.opaque.clone();
@@ -783,7 +784,7 @@ mod tests {
         let ct = &crate::assemble(&s, &[], &Limits::default())[0];
         assert_eq!((ct.volumes[0].layout.as_str(), ct.volumes[0].readable), ("raid0", Readability::Full));
         let mut got = vec![0u8; d.len()];
-        logical(ct, &s, 0).read_exact_at(0, &mut got).unwrap();
+        logical(ct, &s, 0).read_exact_at(0, &mut got, NO_CONTEXT).unwrap();
         assert!(got == d);
         assert!(ct.opaque.is_empty());
 

@@ -60,7 +60,7 @@ partition GUIDs are fixed by the generator; other identifiers and times differ o
 - `crates/fs-inspect/tests/guest.rs` (`linux_on_lvm_over_two_disks`): each volume mounts where
   the fstab says, whichever way it names it.
 - `crates/fs-inspect/tests/catalog.rs`, `crates/fs-inspect-ffi/tests/catalog.rs`,
-  `crates/fs-inspect-py/tests/test_catalog.py`: the catalog names each volume as the guest does;
-  the guest and the catalog through the C and Python APIs.
+  `crates/fs-inspect-py/tests/test_catalog.py`: the catalog names each volume, `mounts` the
+  mount it is shown at; the guest and the catalog through the C and Python APIs.
 - `crates/fs-inspect-py/tests/test_layout.py`, `crates/fs-inspect-py/tests/test_browse.py`
   (`lvm-disk1`): the layout of the disks; a name looked up on the EFI partition's FAT volume.

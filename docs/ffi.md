@@ -215,7 +215,7 @@ A handle returned through an `out` argument belongs to the caller. Free it with 
 | `fs_inspect_roots` | `fs_inspect_fs_roots`, `_visible_roots` | `fs_inspect_roots_free` |
 | `fs_inspect_dir`, `fs_inspect_listing` | `fs_inspect_dir_open`; `fs_inspect_dir_collect` | `fs_inspect_dir_free`, `fs_inspect_listing_free` |
 | `fs_inspect_walk` | `fs_inspect_fs_walk` | `fs_inspect_walk_free` |
-| `fs_inspect_file`, `fs_inspect_file_extents` | `fs_inspect_fs_open`; `fs_inspect_file_extents_new` | `fs_inspect_file_free`, `fs_inspect_file_extents_free` |
+| `fs_inspect_file`, `fs_inspect_file_extents` | `fs_inspect_fs_open`, `fs_inspect_file_with_read_context`; `fs_inspect_file_extents_new` | `fs_inspect_file_free`, `fs_inspect_file_extents_free` |
 | `fs_inspect_streams`, `fs_inspect_xattrs`, `fs_inspect_names`, `fs_inspect_link`, `fs_inspect_security` | `fs_inspect_fs_streams`, `_xattrs`, `_names`, `_read_link`, `_security` | their `_free` |
 | `fs_inspect_item_errors` | the calls over many items | `fs_inspect_item_errors_free` |
 | `fs_inspect_read_ahead` | `fs_inspect_fs_read_ahead_new` | `fs_inspect_read_ahead_free` |
@@ -268,17 +268,19 @@ The rule is in [design/overview.md](design/overview.md#cancelling).
 
 - Every call that may do I/O takes `const fs_inspect_cancel *cancel` as its last parameter
   (NULL: none). A call that reads nothing takes none: the `_get_x` functions, what is worked
-  out from what a handle holds (`fs_inspect_map_blocks`, `fs_inspect_layout_ranges`), and a
-  read-ahead's `_try_open`, `_is_kept`, `_forget` and `_clear`.
+  out from what a handle holds (`fs_inspect_map_blocks`, `fs_inspect_layout_ranges`),
+  `fs_inspect_file_with_read_context`, and a read-ahead's `_is_kept`, `_forget` and `_clear`.
 - `fs_inspect_cancel_new` makes a token and `fs_inspect_cancel_trigger` triggers it. A token
   stays triggered and may be shared by several calls. `fs_inspect_cancel_child` makes a token
   that its parent also triggers, for one call of a group. `fs_inspect_cancel_check` (NULL:
   `FS_INSPECT_OK`) and `fs_inspect_cancel_is_cancelled` are for a caller's own loop.
 - A token given to a call that makes a handle becomes the handle's token. These calls are
   `fs_inspect_disks_open`, `fs_inspect_volume_browse`, `fs_inspect_fs_open`,
-  `fs_inspect_dir_open`, `fs_inspect_fs_walk` and `fs_inspect_fs_read_ahead_new`. Each later
-  call on the handle stops when either the handle's token or its own is triggered. The set's
-  token stops every read through the disks, for good. A token given to any other call stops
+  `fs_inspect_dir_open`, `fs_inspect_fs_walk`, `fs_inspect_fs_read_ahead_new` and
+  `fs_inspect_read_ahead_open` (whose file also keeps the read-ahead's token). Each later call
+  on the handle stops when either the handle's token or its own is triggered; a handle
+  `fs_inspect_file_with_read_context` makes has its file's token. The set's token stops every
+  read through the disks, for good. A token given to any other call stops
   that call only.
 - A cancelled call returns `FS_INSPECT_E_CANCELLED` from its next read on. A call that needs
   no read (what a handle already cached) still succeeds. A verification reports it as its
@@ -470,10 +472,17 @@ reader alive.
   the handle and every set reading it are freed. When `fs_inspect_source_new` fails (no
   `read_at`, or a `sector_size` that is not a power of two from 512 to 65536), `ctx` stays the
   caller's and `release` is never called.
-- **Threads**: `read_at`, `read_parts` and `data_ranges` are called from any thread. At most
+- **Threads**: `read_at`, `read_batch` and `data_ranges` are called from any thread. At most
   `queue_depth` of them run at once, a hard limit (0: the default, 4; 1: one at a time).
 - **Reads**: `sector_size` 0 means 512. Reads come at any offset and of any length within
   `size`, not aligned to the sector size, into a buffer of no particular alignment.
+- **Read context**: `read_at(ctx, offset, buf, len, read_context)` and `read_batch` get the
+  `read_context` a read of a file's bytes carries: the pointer its file handle was made with
+  (`fs_inspect_file_with_read_context`), or the `read_context` of an export's, a
+  verification's or a read-ahead's options. Every other read gets NULL, opening a file
+  included ([read context](design/overview.md#read-context)). The library never reads
+  through it; the caller keeps what it points to alive while the file handle, export,
+  verification or read-ahead is in use.
 - **Failures**: a read that fails returns what happened:
 
   | Status | Meaning |
@@ -490,16 +499,19 @@ reader alive.
   other status breaks the contract: it is taken as `FS_INSPECT_E_IO`, and the message says
   so.
 - **Sparse readers**: the optional `data_ranges(ctx, offset, length, emit, emit_ctx)` says
-  which bytes hold data (a thin-provisioned volume, a deduplicating store, a sparse file). It calls
-  `emit(emit_ctx, offset, length)` for each such range, in order, on the thread it runs on,
+  which bytes hold data (a thin-provisioned volume, a deduplicating store, a sparse file). It
+  calls `emit(emit_ctx, offset, length)` for each such range, in order, on the thread it runs on,
   then returns `FS_INSPECT_OK`. When `emit` returns another status (the call was cancelled),
   it stops and returns that status. The rest reads as zeros without being read. A reader that
   cannot tell for a range emits it whole. A failure is a status as for `read_at`: the call
   asking for the ranges (a map) fails with it.
-- **Partial reads**: the optional `read_parts(ctx, offset, buf, len, parts, count)` serves a
-  merged read that needs only some of its bytes, for a reader that fetches in large units. It
-  fills just the `parts` (ranges relative to `offset`, sorted, apart) and may leave the bytes
-  between them as they are.
+- **Batches**: the optional `read_batch(ctx, runs, count, read_context)` gets every run the
+  library knows it needs at once (a file's data, a batch of small files), for a reader that
+  plans many reads together (fetching each unit that stores them once). Each
+  `fs_inspect_run` asks for its `parts` (ranges relative to its `offset`, sorted, apart) of
+  its `buf`; the bytes between them may be left as they are. The runs are sorted by offset
+  and do not overlap; a failure promises no run's bytes. Without it, each run is read whole
+  through `read_at`, up to `queue_depth` at once.
 
 ### Diagnostics
 
@@ -534,36 +546,45 @@ The set keeps what the library worked around.
 
 ### Catalog
 
-`fs_inspect_disks_catalog` lays out and names the volumes as the guest systems know them. The
-snapshot's text stays valid until `fs_inspect_catalog_free`. It holds no file system:
-`fs_inspect_disks_browse` opens the one a volume's `id` names, the one the catalog opened to
-describe it, and gives the root the catalog shows (`FS_INSPECT_E_NOT_FOUND` for an id no volume
-of the set has, `FS_INSPECT_E_INVALID_ARGUMENT` for one that is no id).
+`fs_inspect_disks_catalog` lays out and names the volumes from what the disks hold; it reads no
+guest system's configuration. The snapshot's text stays valid until `fs_inspect_catalog_free`.
+It holds no file system: `fs_inspect_disks_browse` opens the one a volume's `id` names, the one
+the catalog opened to describe it, and gives the root the catalog shows and its file system's
+kind (`FS_INSPECT_E_NOT_FOUND` for an id no volume of the set has,
+`FS_INSPECT_E_INVALID_ARGUMENT` for one that is no id).
 
 - **Groups**: one per disk (`Disk {n}`, by its place in the set, absent places counted) and
   one per container, by its own name. Read them with `_group_count`, `_group_get`,
   `_group_disks_read` and `_group_volumes_read`.
-- **Volumes**, in the order a guest shows them: `_volume_count`, `_volume_get(index)` and
-  `_volume_disks_read`. Each `fs_inspect_catalog_volume` has:
+- **Volumes**, by place (the disks' volumes, then the containers'): `_volume_count`,
+  `_volume_get(index)` and `_volume_disks_read`. Each `fs_inspect_catalog_volume` has:
   - its `group`;
-  - its `name` as the guest shows it (`Local Disk (C:)`, `fedora (/)`). It is unique in the
-    set and may change with what can be read;
+  - its `name`, from its label, logical volume or partition (`fedora`, `root`,
+    `Recovery`, `Partition 3`). It is unique in the set and may change with what
+    can be read;
   - its `id`: its identity, made only of what every disk or member holding it records. An
     APFS volume's is its container's key with `-vol-{index}`. `fs_inspect_disks_find_volume`
     takes it too;
-  - the file system the probe recognized, its `size` (0 when it did not open), and the mount
-    it is named after;
+  - the file system the probe recognized and its `size` (0 when it did not open);
   - its `state`: `FS_INSPECT_CATALOG_STATE_READABLE` (`readable` is
     `FS_INSPECT_READABLE_FULL` or `_DEGRADED`), or `FS_INSPECT_CATALOG_STATE_UNREADABLE`
     with why in `unreadable` (`FS_INSPECT_DISK_PROBLEM_*`), whose error kind
     `fs_inspect_disks_browse` returns.
 - **Disks**: `_disk_count` and `_disk_get(place)` give each disk, with why its partitions
   cannot be read (`problem`, `FS_INSPECT_DISK_PROBLEM_*`) when they cannot.
-- **Problems**: `_problem_count` and `_problem_get` give what of the guest systems could not
-  be read: `FS_INSPECT_CATALOG_PROBLEM_GUEST_UNKNOWN`, or `_GUEST_UNREAD` with the `volume`
-  and why (`unreadable`). The volumes are then named without those mounts.
 - A source that fails (`FS_INSPECT_E_IO`, `_PERMISSION_DENIED`, ...) fails the call, and
   nothing of it is kept: calling again reads again.
+
+`fs_inspect_disks_mounts` says where the guest systems mount the catalog volumes; it reads
+their configuration (a Windows SYSTEM hive, an fstab) once per set. Free it with
+`fs_inspect_mounts_free`.
+
+- `fs_inspect_mounts_count` and `_get` give each volume a guest mounts, once, at the mount it
+  is shown at: its catalog `volume` id, `at` (a drive or a path), and who mounts it (`by`,
+  `FS_INSPECT_MOUNT_BY_*`, with `os` for a system).
+- `fs_inspect_mounts_problem_count` and `_problem_get` give what of the guest systems could
+  not be read: `FS_INSPECT_MOUNTS_PROBLEM_GUEST_UNKNOWN`, or `_GUEST_UNREAD` with the
+  `volume` and why. Those mounts are missing.
 
 ## Maps and bitmaps
 
@@ -637,7 +658,7 @@ the batch API a web backend pages through.
 
 | FUSE operation / web request | Call |
 |---|---|
-| `lookup(parent, name)` | `fs_inspect_fs_lookup(fs, parent, name, len, FS_INSPECT_LOOKUP_FLAG_RAW, &node, cancel)`, then `fs_inspect_fs_stat` |
+| `lookup(parent, name)` | `fs_inspect_fs_lookup(fs, parent, name, len, FS_INSPECT_LOOKUP_FLAG_RAW, &opts, &listing, &errors, cancel)` with `FS_INSPECT_DIR_FLAG_STAT`, then `fs_inspect_listing_read` of its one entry; `_listing_free` |
 | `getattr` | `fs_inspect_fs_stat` |
 | `opendir` / `readdir(plus)(off)` / `releasedir` | `fs_inspect_dir_open` (keep it in `fh`), then `fs_inspect_dir_seek(off)` and `fs_inspect_dir_read`; `_dir_free` |
 | `readlink` | `fs_inspect_fs_read_link`, then `fs_inspect_link_get_info`: `target_raw` for a POSIX link |
@@ -648,7 +669,7 @@ the batch API a web backend pages through.
 | `ioctl(FS_IOC_GETFLAGS)` | `fs_inspect_stat.flags` (`FS_INSPECT_NODE_FLAG_IMMUTABLE`, `_APPEND_ONLY`, ...) |
 | `GET /dir?start=S&count=C` | `fs_inspect_dir_open`, `fs_inspect_dir_seek(S)`, one `fs_inspect_dir_read` of `C` |
 | `GET /file` with `Range:` | `fs_inspect_fs_open(…, &stat, …)`, then `fs_inspect_file_copy_range` ([Serving a file over HTTP](#serving-a-file-over-http)) |
-| `open` of the files of a folder one by one | `fs_inspect_read_ahead_read` |
+| `open` of the files of a folder one by one | `fs_inspect_read_ahead_open` |
 | tree, du, indexing | `fs_inspect_fs_walk` |
 
 `crates/fs-inspect-ffi/tests/c/fuse_ops.c` makes the FUSE lowlevel operations on these calls
@@ -723,8 +744,16 @@ fs_inspect_dir_free(d);
   - With `FS_INSPECT_DIR_FLAG_STAT` each entry has its `stat`; the batch's records are read
     together in volume order. ext and XFS hand entries in inode order, so each batch's
     records are one stretch of the volume.
-  - An entry whose stat cannot be read has `stat` NULL. Its error is in the read's item
-    errors, with `index` its place in the batch. The listing goes on.
+  - With `FS_INSPECT_DIR_FLAG_ENTRY_STAT` each entry has its `entry_stat`: with
+    `FS_INSPECT_DIR_FLAG_STAT` too, the stat's; else the directory's copy where it keeps one
+    (FAT, exFAT, NTFS), with no record read; NTFS's can lag the record. Elsewhere (ReFS, ext,
+    XFS, APFS, btrfs, ZFS) each entry's record is read, as with `FS_INSPECT_DIR_FLAG_STAT`.
+    What must be exact (an export's sizes) uses `FS_INSPECT_DIR_FLAG_STAT`. With neither flag
+    a listing reads names only.
+  - `fs_inspect_fs_lookup` gives one entry as a listing with the same options does: an
+    `fs_inspect_listing` of that entry, read with `fs_inspect_listing_read`.
+  - An entry whose stat cannot be read has `stat` (and `entry_stat`) NULL. Its error is in the
+    read's item errors, with `index` its place in the batch. The listing goes on.
   - A directory that cannot be listed (or no further) fails the read, after the entries it
     gave.
 - A `kind` of 0 (the directory does not record it) needs a stat.
@@ -790,8 +819,15 @@ fs_inspect_dir_free(d);
 - **Opening**: `fs_inspect_fs_open(fs, node, stream, &st, &file, cancel)` gives the stat (`st`
   may be NULL) and the file from one read of the record. A directory is
   `FS_INSPECT_E_IS_A_DIRECTORY`; any other node that is not a regular file is
-  `FS_INSPECT_E_UNSUPPORTED`.
-- `fs_inspect_file_read_at` and `_copy_range` may be called from several threads at once.
+  `FS_INSPECT_E_UNSUPPORTED`. Its reads carry no read context.
+- **Read context**: `fs_inspect_file_with_read_context(file, read_context, &other)` gives
+  another handle of the same opened file, without reading: `read_context` (NULL: none) is
+  handed back to the source's `read_at` and `read_batch` with each of its reads of the file's
+  bytes ([A caller's source](#a-callers-source)). The handles share what the file's reads
+  decoded and the file's cancel token; each is freed with `fs_inspect_file_free`, in any
+  order.
+- `fs_inspect_file_read_at`, `_read_ranges` and `_copy_range` may be called from several
+  threads at once.
   `_get_size` and `_get_stat` give what was read at opening; `_get_queue_depth` how many
   reads of it are worth having in flight at once (its volume's queue depth).
 - `fs_inspect_file_extents_new(file, &extents, cancel)` gives the file's pieces (data, zero,
@@ -799,26 +835,38 @@ fs_inspect_dir_free(d);
 - Holes read as zeros. A cloud file's range that is not on the volume is
   `FS_INSPECT_E_CONTENT_UNAVAILABLE`; `fs_inspect_file_available` tells beforehand.
 - **Copying**: `fs_inspect_file_copy_range(file, off, length, sink, &copied, cancel)` writes
-  through `sink->write`, in order, on the calling thread. It reads ahead at the volume's queue
-  depth, in pieces of up to 1 MiB. Use it to serve a file, rather than a loop of `read_at`.
+  through `sink->write`, in order, on the calling thread, in pieces of up to 1 MiB. It reads
+  8 MiB at a time as one `_read_ranges`, the next 8 MiB meanwhile. Use it to serve a file,
+  rather than a loop of `read_at`.
   `length` `UINT64_MAX` reads to the end. `copied` is what was written, also on failure.
+- **Vectored reads**: `fs_inspect_file_read_ranges(file, reads, count, cancel)` fills each
+  `fs_inspect_file_read` (`offset`, `buf`, `len`) from the stream, the reads in any order. They
+  are planned together: holes are not read, and the data of them all reaches the source as one
+  `read_batch` (a call of more than 1 MiB times the queue depth as batches of about that
+  size). Reads that overlap, buffers that share memory, or a read past the end are
+  `FS_INSPECT_E_INVALID_ARGUMENT` before anything is read.
 - **Reading ahead**, for a caller that opens files one at a time (a file manager, a FUSE
   `open`):
   - `fs_inspect_fs_read_ahead_new(fs, opts, &ra, cancel)` makes the read-ahead; `cancel` is
-    the handle's token.
+    the handle's token. `opts.read_context` goes with each read of the files' bytes: it is
+    the context of every file handle the read-ahead gives.
   - Once per directory, `fs_inspect_dir_collect` with `FS_INSPECT_DIR_FLAG_STAT` gives the
-    listing `l` it reads from. `fs_inspect_listing_siblings_read` gives its entries as the
-    read-ahead sees them (`readable`: listed with its stat, its content on the volume).
-  - On each opening, `fs_inspect_read_ahead_read(ra, l, index, &buf, cancel)` gives the
-    file's content as an `fs_inspect_buf`, or NULL when the caller is left to read it. From
-    the second file of a directory opened, its small files (`file_max`) are read together in
-    volume order (`batch_files`, `batch_bytes` at a time). They are kept until opened
-    (`kept_bytes`, within the cache budget). An `index` past the listing's entries is
-    `FS_INSPECT_E_NOT_FOUND`.
-  - `fs_inspect_read_ahead_try_open(ra, l, index, &answer, &kept)` settles an opening without
-    reading. `FS_INSPECT_AHEAD_KEPT`: `kept` takes the content, and the read-ahead drops it.
-    `_ALONE`: the caller reads the file. `_BATCH`: call `_read` next. An event loop calls it
-    first and moves only `_BATCH` to a thread.
+    listing `l` it reads from (`_ENTRY_STAT` does too: a batched file's record is then read
+    when it is opened, for its stat; without either nothing is read ahead).
+    `fs_inspect_listing_siblings_read` gives its entries as the read-ahead sees them
+    (`readable`: listed with its stat or entry stat, its content on the volume).
+  - On each opening, `fs_inspect_read_ahead_open(ra, l, index, &file, cancel)` gives an
+    `fs_inspect_file` of the file's main stream, read and freed as any other. A file a batch
+    already read comes with those bytes, and the read-ahead drops its copy. From the second
+    file of a directory opened, a small one (`file_max`) comes with its metadata, and its
+    first read reads it with the directory's next batch of small files, read together in
+    volume order (`batch_files`, `batch_bytes` at a time) and kept until opened
+    (`kept_bytes`, within the cache budget). From a listing with stats only that read waits
+    for the volume: an event loop opens on its own thread and moves the reads to a thread
+    that may block. Any other
+    file is opened as `fs_inspect_fs_open` opens it, its record read in the call. A handle
+    `fs_inspect_file_with_read_context` makes starts no batch: it takes only bytes a batch
+    already read. An `index` past the listing's entries is `FS_INSPECT_E_NOT_FOUND`.
   - `fs_inspect_read_ahead_is_kept` says whether a file is held.
     `fs_inspect_read_ahead_get_stats` counts hits, batches and bytes dropped unread.
     `_forget(dir)` and `_clear` let go of one directory or of everything.
@@ -863,8 +911,9 @@ fs_inspect_file_free(f);
   ahead on a thread of its own.
 - The caller pulls entries with `fs_inspect_walk_next_batch(walk, entries, cap, sizeof
   entries[0], &n, &errors, cancel)`; `n` 0 means the walk has ended. Each entry is an
-  `fs_inspect_walk_entry`: `depth`, `path` from `dir` (`/`-separated), the name, `node` and
-  `stat`.
+  `fs_inspect_walk_entry`: `depth`, `path` from `dir` (`/`-separated, a repeated name with
+  its `\#n`), the name, `node`, `stat`, `entry_stat` and `occurrence`, as the directory's
+  listing with the walk's flags gives them.
 - `fs_inspect_walk_skip(walk, node)`, called before the next batch, keeps the walk out of a
   directory it just handed.
 - **Options** (`fs_inspect_walk_options`):
@@ -872,9 +921,10 @@ fs_inspect_file_free(f);
   - `order`: `FS_INSPECT_WALK_DIRS_AFTER`, the default, hands all of a directory's entries
     before its subdirectories and never holds a whole directory. `_PREORDER` hands a
     directory's content right after its entry.
-  - `flags`: `FS_INSPECT_DIR_FLAG_STAT`, and `FS_INSPECT_WALK_FLAG_KEEP_GOING`. With the
-    latter, a directory that cannot be listed is handed again with `failed` set and its error
-    in the batch's item errors, and the walk goes on.
+  - `flags`: `FS_INSPECT_DIR_FLAG_STAT`, `FS_INSPECT_DIR_FLAG_ENTRY_STAT`, and
+    `FS_INSPECT_WALK_FLAG_KEEP_GOING`. With the latter, a directory that cannot be listed is
+    handed again with `failed` set and its error in the batch's item errors, and the walk goes
+    on.
   - `batch`.
 
 ### Memory
@@ -898,7 +948,8 @@ fs_inspect_file_free(f);
   is its default: `streams` (`FS_INSPECT_EXPORT_STREAMS_*`), `sparse`, `hardlinks`,
   `symlinks`, `names`, `on_error`, `cloud` (`FS_INSPECT_EXPORT_CLOUD_*`) and `zip`
   (`FS_INSPECT_ZIP_*`). `flags` takes the bits `FS_INSPECT_EXPORT_FLAG_NO_XATTRS`,
-  `_NO_SECURITY`, `_NO_METADATA` and `_SYSTEM`.
+  `_NO_SECURITY`, `_NO_METADATA` and `_SYSTEM`. `read_context` goes with each read of the
+  files' bytes ([A caller's source](#a-callers-source)).
 - **Progress**: the progress callback gets an `fs_inspect_progress` (path, files, bytes) on the
   calling thread.
 - **Report** (`fs_inspect_export_report`):
@@ -930,7 +981,8 @@ fs_inspect_file_free(f);
   `verify --disks` does: containers, GPT, LVM and md metadata. It gives the same report.
 - **Options**: all-zero `fs_inspect_verify_options` are the defaults.
   `FS_INSPECT_VERIFY_FLAG_DATA` in `flags` also reads every file's content. `max_findings` 0
-  means 10000.
+  means 10000. `read_context` goes with each read of file data
+  ([A caller's source](#a-callers-source)).
 - Damage does not fail the call. The report holds it:
   - `fs_inspect_verify_report_get_summary` gives `passed` (nothing `damaged`), `damaged`,
     `recovered`, `dropped` and `stopped_status`. `stopped_status` is `FS_INSPECT_OK` when the
@@ -959,7 +1011,7 @@ The C programs in `crates/fs-inspect-ffi/tests/c` use only the header.
 |---|---|---|
 | `map.c` | `map IMAGE [EXCLUDE_PATH]` | Lists the volumes, prints the used blocks (data and zero) of the first volume with a file system as JSON Lines (the CLI's `map` format), and pages disk 0's layout |
 | `bitmap.c` | `bitmap IMAGE [UNIT [VOLUME]]` | Checks the bitmaps of a disk or a volume against their ranges (complements, counts, padding) |
-| `browse.c` | `browse IMAGE PATH SIZE OUT` | Pages the main root, looks up and resolves `PATH`, reads it whole (it must be `SIZE` bytes) and through `fs_inspect_file_copy_range`, lists its streams, exports the root as a tar to `OUT`, writes `PATH`'s times onto `OUT` (`fs_inspect_fs_restore_metadata`) and verifies the volume |
+| `browse.c` | `browse IMAGE PATH SIZE OUT` | Pages the main root, looks up and resolves `PATH`, reads it whole (it must be `SIZE` bytes), through `fs_inspect_file_copy_range` and as one `fs_inspect_file_read_ranges`, lists its streams, exports the root as a tar to `OUT`, writes `PATH`'s times onto `OUT` (`fs_inspect_fs_restore_metadata`) and verifies the volume |
 | `fuse_ops.c` | `fuse_ops IMAGE` | Makes the FUSE lowlevel operations in process over the whole tree (an inode table, lookups both ways, readdirplus paged with seeks and re-reads, read, readlink, xattrs, statfs), each checked against the others |
 | `disks.c` | `disks IMAGE` | The set-level calls (read counters and limits in the open options, diagnostics, partitions, layout, device information, volume reads and file contents), a walk, a collected listing, cancel tokens, a caller's source (a second set reading through the first) and the error helpers |
 | `parity_scenario.c` | `parity_scenario IMAGE OUT` | Runs the scenario of `cargo xtask parity-run` (volumes, layout, map, walk, a file read, verify, a tar export to `OUT`, diagnostics) and prints its canonical text, which must be the same byte for byte through every interface |

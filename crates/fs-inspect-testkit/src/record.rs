@@ -234,6 +234,7 @@ fn sha256_file(p: &Path) -> std::io::Result<(String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs_inspect_io::NO_CONTEXT;
 
     #[test]
     fn records_a_raw_image_with_its_entries() {
@@ -256,7 +257,7 @@ mod tests {
         assert_eq!(r.test, "ext/reported/case-1");
         let s = crate::SparseSource::open(&r.path);
         let mut back = vec![0u8; img.len()];
-        fs_inspect_io::BlockSource::read_exact_at(&*s, 0, &mut back).unwrap();
+        fs_inspect_io::BlockSource::read_exact_at(&*s, 0, &mut back, NO_CONTEXT).unwrap();
         assert_eq!(back, img);
         let e = crate::manifest::entries_in(root.path());
         assert_eq!((e.len(), e[0].image.issue.as_deref()), (1, Some("https://example.invalid/1")));

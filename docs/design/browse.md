@@ -53,15 +53,26 @@ document's "Browsing" section (`docs/drivers/<fs>.md`).
 - **Order**: entries come in the order they are on the volume (B-tree key order, hash order or
   block order; ext and XFS: below). The order is the same each time for the same image, and not
   sorted.
-- **Entries**: each entry is a `Listed`, with its `NodeInfo` when `DirOptions::want` is set. An
-  entry that cannot be read has its error there, and the listing goes on.
+- **Entries**: each entry is a `Listed`, with its `NodeInfo` when `DirOptions::want` is set and
+  its `EntryStat` when `DirOptions::entry_stat` is. With neither (the default), a listing reads
+  names only. An entry that cannot be read has its error there, and the listing goes on.
+- **What is read per entry**: `Want::STAT` and every facet but `LINK` read each entry's record.
+  `LINK` alone reads only entries the directory records as links or of no kind. With
+  `entry_stat`, `Listed::entry_stat` is the record's stat where the entry's record is read
+  anyway (for `want`), else the directory's own copy where it keeps one: FAT and
+  exFAT entries (exact) and NTFS `$I30` copies (refreshed lazily, so they can lag; their
+  `allocated` is the main data stream's). A driver hands the copy beside each entry it lists or
+  looks up (`Namespace::read_dir`, `Namespace::lookup`). An entry with no copy (ReFS, ext, XFS,
+  APFS, btrfs, ZFS: every entry), or a cloud entry (whose presence the copy does not say), has
+  its record read and its `EntryStat` made from its `Stat`.
 - **Threads and cancel**: a cursor has no thread of its own, so dropping it leaves nothing
   running. Its token and a batch's own token cancel its reads.
 - **A whole directory**: `DirCursor::collect()` reads the rest as one batch on the calling thread
   (one `node_infos` call, whose reads the driver merges and overlaps) into a `Listing`. A
   `Listing` is what a front end shows: it can `find(id)` an entry, `order(DirOrder)` entries by
   id, and report `memory_bytes()` for a cache's budget. A `ReadAhead` (`FsHandle::read_ahead`)
-  reads small files ahead from it (`ReadAhead::read(&listing, position)`).
+  opens the files of a listing read with stats or entry stats, their small siblings read
+  ahead (`ReadAhead::open(&listing, position)`, a `File`; [whole files](#batch-reads)).
 - **Positions** (`u64`, the same for a cursor, a listing and a read-ahead): `position()` is the
   index of the next entry. `seek(pos)` moves back or forward in the names the cursor holds; on a
   new cursor it lists the names again, without reading the infos before the position. FUSE's
@@ -85,41 +96,58 @@ the file system:
 
 ### Batch reads
 
-- **Infos**: `Namespace::node_infos(nodes, want, f)` is behind a cursor's batches, a walk and
-  a read-ahead's whole files. It reads the infos of a batch of nodes in the order their
-  records are on the volume and hands each through `f`. With `Want::OPEN`, regular files come
-  opened from the same record. NTFS, ext and XFS merge reads of records sorted by position;
-  btrfs, ZFS and APFS read together the tree leaves or blocks a batch needs; ReFS takes the
-  records a listing just gave, else walks their tables' rows, reading leaves ahead; other
-  drivers read one record at a time.
+- **Infos**: `Namespace::node_infos(nodes, want, sink)` is behind a cursor's batches, a walk
+  and a read-ahead's whole files. It reads the infos of a batch of nodes in the order their
+  records are on the volume and gives each to the `InfoSink`. With `Want::OPEN`, regular
+  files come opened from the same record. Every driver but FAT reads a batch's metadata
+  together through `node_infos_ahead` ([Reading rules](overview.md#reading-rules)); ReFS takes
+  the records a listing just gave, else its tables' rows, and btrfs, APFS and ZFS find their
+  blocks a tree level at a time. FAT reads one record at a time. A cancel ends the call; any
+  other error stays with its node.
 - **Holds**: a walk holds a `Hold` (`Namespace::hold`) while it reads infos. Through the core's
   `Held<T>`, a driver may keep what it read (bounded) for the next batches: ext keeps inode table
   blocks, APFS tree nodes, ReFS the records it just listed. No other node cache lives across
   calls; the driver caches that do are under [Caches](overview.md#caches).
 - **Whole files**: a `ReadAhead` reads the main stream of each small file it reads ahead whole
   (up to `ReadAheadOptions::file_max`, 256 KiB by default). Their records are read a batch at
-  a time in volume order, the next batch's on a helper thread; streams mapped one to one onto
-  the volume are read together in windows of up to 8 MiB. A file that cannot be read or is not
-  a regular file is left to be read when opened; the others go on.
+  a time in volume order, the next batch's on a helper thread; their streams stored on the
+  volume (encoded or not) are read together in windows of up to 8 MiB, as an export's
+  [small files](#export) are. A file that cannot be read or is not a regular file is left to
+  be read when opened; the others go on. `ReadAhead::open` reads nothing but for a file
+  opened alone (as `FsHandle::open` opens it) or a batched file of a listing of entry stats
+  (its record, for its `Stat`): a file already read comes with its bytes and the `Stat` the
+  batch read, a small file with its `Stat` and a batch pending, which the first read of a
+  handle carrying the read-ahead's context runs. A handle with another context starts no
+  batch; it reads through the stream's reader, opened when first needed.
 
 ### Content
 
-- **Files**: `FsHandle::open(node, stream)` gives a `File` with its `Stat`, from one record read.
-  A `File` offers positional `read_at` (from any number of threads), `io::Read` and `io::Seek`.
+- **Files**: `FsHandle::open(node, stream)` gives a `File` with its `Stat`, from one record
+  read; `File::with_read_context(ctx)` is another handle of it whose reads of the bytes carry
+  `ctx` ([read context](overview.md#read-context)). A `File` offers positional `read_at`
+  (from any number of threads), `io::Read` and `io::Seek`.
   `File::extents()` says where the stream's bytes are: `Data`, `Zero`, `Hole` or `Absent` (not on
   the volume).
 - **Copying**: `File::copy_range(range, sink)` hands a range to `sink` in order, read ahead as the
-  [I/O model](overview.md#reading-rules) says. `File::available(range)` tells before reading
-  whether the range is all on the volume.
-- **Readers**: drivers build readers from the core's `ExtentReader` (extents mapped onto the
-  volume; holes, unwritten extents and data past the valid data length read as zeros),
-  `MemReader` (resident or inline data) and `ChunkedReader` (data compressed in chunks). The
+  [I/O model](overview.md#reading-rules) says. `File::read_ranges(reads)` fills many ranges of
+  a stream at once, planned together (their volume bytes one `read_batch`).
+  `File::available(range)` tells before reading whether the range is all on the volume.
+- **Readers**: a driver's reader says how a stream is stored, not how to read it:
+  `FileReader::layout(range)` gives its pieces, each a hole, zeros, absent, data on the volume,
+  copies of it (btrfs DUP), bytes held in memory, or part of an encoded unit (a compression
+  unit, a WOF chunk, a btrfs compressed extent, a ZFS block) with where its stored bytes are and
+  its codec. The core reads every stream the same way from its layout: all of a call's volume
+  bytes handed to the source as one `read_batch` (a large call as bounded batches,
+  [reading rules](overview.md#reading-rules)), close ones merged, each unit read and decoded
+  once (a unit read in part is kept for the open file's reads after: the `File`, an export's
+  stream and a verify's each hold the memo), the units a driver fetches itself (ZFS blocks,
+  read and verified) asked for in one call; `read_files` plans several streams' reads
+  together. Drivers build on the core's `ExtentReader` (extents mapped onto the volume;
+  holes, unwritten extents and data past the valid data length read as zeros), `MemReader`
+  (resident or inline data) and `PieceReader` (pieces found when the stream is opened). The
   decoders are in `fs-inspect-codec`. Encrypted data is `Unsupported`.
-- **Segments**: a reader's `FileReader::segments()` says how the stream is stored: `Data`, `Zero`,
-  `Hole`, `Inline`, `Encoded`, `Copies` (btrfs DUP) or `Absent`. A caller that reads `Data`
-  segments from the volume itself (export's small-file batches) checks the bytes with
-  `FileReader::check` (ZFS verifies the block checksum) and falls back to `read_at` on a
-  mismatch.
+- **Segments**: `segments()` says how the stream is stored, from its layout: `Data`, `Zero`,
+  `Hole`, `Inline`, `Encoded`, `Copies` (btrfs DUP) or `Absent`.
 - **Cloud files**: `Stat::cloud` is a `CloudInfo`: provider, hydration (`Full`, `Partial`,
   `None`, `Unknown`), pin state, recall flags and the provider's data. A range not on the volume
   is `Absent` and reads as `ContentUnavailable`: neither `NotFound` nor zeros, so a caller does
@@ -129,14 +157,17 @@ the file system:
 
 - **Names**: a `Name` keeps the bytes on disk (bytes or UTF-16 code units), so invalid Unicode
   comes back unchanged. `to_string_lossy` and `escape` are for display.
-- **Lookup**: `FsHandle::lookup(dir, name)` gives the entry, or `None`. It compares names as the
+- **Lookup**: `FsHandle::lookup(dir, name, opts)` gives the entry as a listing of `dir` with
+  `opts` gives it (a `Listed`: its info and entry stat read the same way, occurrence 1), or
+  `None`. It compares names as the
   file system does (case, casefold) and uses its index (NTFS and ReFS B+ trees, ext htree, XFS
   dabtree, btrfs `DIR_ITEM`, ZFS fat-ZAP, APFS hashed records). With a sound index, not found
   means absent; exclusions rely on it to probe many absent paths. Only an invalid index falls
   back to a scan, with a diagnostic. A file system that normalizes or casefolds names scans for a
   name whose exact key it cannot compute (non-ASCII), to avoid a false "not found".
-- **Paths**: `FsHandle::resolve(root, path)` walks a path with `lookup` (`ns::resolve`). It takes
-  a path only, so a node id's text (`5:123`) is a name like any other.
+- **Paths**: `FsHandle::resolve(root, path)` walks a path with `lookup` (`ns::resolve`) and gives
+  the `DirEntry` alone. It takes a path only, so a node id's text (`5:123`) is a name like any
+  other.
 
 ### Errors
 
@@ -164,8 +195,11 @@ verification use it directly. Everything else (the CLI's `ls` and `tree`, the C 
 Python binding) uses `FsHandle::walker(dir, &WalkOptions)`, which the caller pulls a batch
 at a time.
 
-- **Batches**: `Walker::next_batch`, or iterating `&Walker`, hands owned `WalkEntry`s (depth,
-  path, entry, info, failed). `Walker::skip(node)` leaves out a directory of the last batch.
+- **Batches**: `Walker::next_batch`, or iterating `&Walker`, hands owned `WalkEntry`s: the depth,
+  the path (each entry's id on the way, so a repeated name's `\#n` names it alone), the entry
+  as its directory's listing with `WalkOptions::want` and `WalkOptions::entry_stat` gives it
+  (`listed`, its occurrence counted per directory), and `failed`. `Walker::skip(node)` leaves
+  out a directory of the last batch.
 - **Errors**: with `OnError::SkipAndReport`, a directory that cannot be listed is handed again
   with its error in `failed`, and the walk goes on. With `OnError::Abort` (the default) it ends
   the walk.
@@ -188,8 +222,8 @@ The walk itself:
 - **Safe**: it is iterative (an explicit stack, any depth) and cycle safe: a directory is entered
   once, so a damaged or looping tree ends. `WalkOptions::max_depth` limits the levels.
 - **Order**: with `Order::DirsAfter` (the default), a directory's entries are handed as they are
-  listed, then each subdirectory is entered in turn. Only the subdirectories waiting are held,
-  never a whole listing. With `Order::Preorder`, a directory's content comes right after its
+  listed, then each subdirectory is entered in turn. The subdirectories waiting and the names
+  of the directory being listed are held, never a whole listing. With `Order::Preorder`, a directory's content comes right after its
   entry (`tree`).
 - **Infos**: with `WalkOptions::want`, each entry comes with its `NodeInfo`. Infos are read
   through `node_infos`, under a hold, in batches of up to `WalkOptions::batch` entries of a
@@ -265,7 +299,9 @@ times, owner, mode, the Windows DACL (it may take away the access the others nee
 - `names`: `NamePolicy::Escape` is a reversible `%XX`, the same on every host;
 - `system`: files marked `NodeFlags::SYSTEM` and what is below a marked directory, not
   exported by default;
-- `max_depth`.
+- `max_depth`;
+- `read_context`: what each read of the files' bytes carries
+  ([read context](overview.md#read-context)).
 
 ### Rules
 
@@ -275,12 +311,13 @@ The rules that keep an export correct:
   name links to a copy that exists; when the first copy fails, the next name becomes the full
   copy.
 - **Small files read together**: from each batch the walker hands over, export picks the streams
-  of up to 256 KiB whose segments are only `Data`, `Hole` or `Zero` (when the `FsHandle` has the
-  volume's source, as `Volume::browse` sets). At the first such stream not yet read, it reads a
-  window of up to 8 MiB with it and the batch's following streams (`plan` + `read_runs`: merged
-  by volume offset, at the queue depth) and hands them over in each file's `Content`. A piece that
-  cannot be read, or a stream outside the window, goes through `read_at`, and its error belongs
-  to that file alone. The output is byte for byte what reading one file at a time gives.
+  of up to 256 KiB stored on the volume, encoded or not, none of it absent (when the `FsHandle`
+  has the volume's source, as `Volume::browse` sets). At the first such stream not yet read, it
+  reads a window of up to 8 MiB with it and the batch's following streams, planned together
+  (`read_files`: their volume bytes merged and handed to the source as one batch, their units
+  decoded once) and hands them over in each file's `Content`. A window that cannot be read, or
+  a stream outside it, is read file by file, and an error belongs to its file alone. The output
+  is byte for byte what reading one file at a time gives.
 - **Errors**: an item the sink or driver reports `Unsupported` is skipped and listed in
   `ExportReport::skipped` with its error, whatever `on_error` says. Other item errors follow
   `on_error`. A cancel or a sink write error always stops the export. Xattrs or security that

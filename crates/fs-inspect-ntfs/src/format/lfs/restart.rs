@@ -9,6 +9,7 @@ use crate::format::volume::{NtfsVolume, system_records};
 use fs_inspect_core::Result;
 use fs_inspect_core::Scope;
 use fs_inspect_core::bytes::{u16_at, u32_at, u64_at};
+use fs_inspect_io::NO_CONTEXT;
 #[cfg(any(test, feature = "change"))]
 use serde::{Deserialize, Serialize};
 
@@ -118,13 +119,13 @@ fn damage<T>(r: Result<T>) -> Result<Option<T>> {
 pub(crate) fn read_pages(vol: &NtfsVolume) -> Result<Option<RestartPages>> {
     let Some(Some(e)) = damage(vol.entry(system_records::LOG_FILE))? else { return Ok(None) };
     let Some(s) = e.streams.iter().find(|s| s.kind == AttrType::DATA && s.name.is_empty()) else { return Ok(None) };
-    let Some(first) = damage(vol.read_stream(s, 0, 512))? else { return Ok(None) };
+    let Some(first) = damage(vol.read_stream(s, 0, 512, NO_CONTEXT))? else { return Ok(None) };
     // The second restart page follows the first, one system page further.
     let Some(page) = u32_at(&first, 0x10).ok().map(u64::from) else { return Ok(None) };
     if !page_size_ok(page) {
         return Ok(None);
     }
-    let Some(second) = damage(vol.read_stream(s, page, 512))? else { return Ok(None) };
+    let Some(second) = damage(vol.read_stream(s, page, 512, NO_CONTEXT))? else { return Ok(None) };
     Ok(Some(RestartPages { first, second, page, size: s.size() }))
 }
 

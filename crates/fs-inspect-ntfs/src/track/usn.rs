@@ -5,6 +5,7 @@
 use crate::{Frn, NtfsVolume};
 use fs_inspect_change::tail::Tail;
 use fs_inspect_core::ByteRange;
+use fs_inspect_io::NO_CONTEXT;
 use std::collections::BTreeMap;
 
 pub use crate::format::usn::*;
@@ -52,7 +53,12 @@ const TAIL_SEARCH: u64 = 1 << 20;
 pub fn usn_tail(vol: &NtfsVolume, j: &UsnJournal, s: &UsnState) -> crate::Result<(Tail, bool)> {
     let low = s.first_usn.max(s.lowest_valid_usn).max(0) as u64;
     let end = s.next_usn.max(0) as u64;
-    let w = fs_inspect_core::windows::usn::window(|at, len| vol.read_stream(&j.j, at, len), low, end, TAIL_SEARCH)?;
+    let w = fs_inspect_core::windows::usn::window(
+        |at, len| vol.read_stream(&j.j, at, len, NO_CONTEXT),
+        low,
+        end,
+        TAIL_SEARCH,
+    )?;
     let from = w.last.map_or(w.start, |(at, _)| at);
     let bytes = w.from(from);
     // Without records, it ends where they do only when there are none at all.

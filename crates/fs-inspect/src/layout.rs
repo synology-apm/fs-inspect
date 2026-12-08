@@ -17,6 +17,7 @@ use crate::set::Ix;
 use crate::set::{DeviceRef, DiskExtent, DiskProblem, DiskSet, Layout, Leaf, PlacedContainer, VolumeIndex};
 use fs_inspect_core::range::{BoxRanges, sort_coalesce, subtract, union};
 use fs_inspect_core::{ByteRange, Error, Result};
+use fs_inspect_io::ReadContext;
 use fs_inspect_io::{BlockSource, DynSource, check_range};
 use fs_inspect_volmgr::{self as vm, ContainerStatus, LogicalMap, MemberByte, MemberIx, RangesFactory};
 use std::collections::HashMap;
@@ -637,30 +638,21 @@ impl Spliced {
         Spliced { base, pieces: out }
     }
 
-    /// Reads the start of `buf` at `pos` from one place; how many bytes it read.
-    fn read_some(&self, pos: u64, buf: &mut [u8]) -> Result<usize, SourceError> {
-        let left = buf.len() as u64;
+    /// Where the bytes at `pos` (at most `left` of them) are read from: the source, the
+    /// offset in it, and how many bytes it holds there.
+    fn locate(&self, pos: u64, left: u64) -> Result<(&DynSource, u64, usize), SourceError> {
         let i = self.pieces.partition_point(|(r, _)| r.end() <= pos);
         let (r, p) = match self.pieces.get(i) {
             Some((r, p)) if r.offset <= pos => (r, p),
-            Some((r, _)) => {
-                let n = left.min(r.offset - pos) as usize;
-                self.base.read_exact_at(pos, &mut buf[..n])?;
-                return Ok(n);
-            }
-            None => {
-                self.base.read_exact_at(pos, buf)?;
-                return Ok(buf.len());
-            }
+            Some((r, _)) => return Ok((&self.base, pos, left.min(r.offset - pos) as usize)),
+            None => return Ok((&self.base, pos, left as usize)),
         };
         let n = left.min(r.end() - pos);
         let k = match p {
             Piece::Volume(src) => {
                 let o = pos - r.offset;
                 if o < src.size() {
-                    let k = n.min(src.size() - o) as usize;
-                    src.read_exact_at(o, &mut buf[..k])?;
-                    return Ok(k);
+                    return Ok((src, o, n.min(src.size() - o) as usize));
                 }
                 n
             }
@@ -670,26 +662,66 @@ impl Spliced {
                 .logical_at(*member, pos - slot_offset)
                 .map_err(|e| SourceError::caused_by(SourceErrorKind::Corrupt, e))?
             {
-                MemberByte::Logical { offset, len } => {
-                    let k = n.min(len) as usize;
-                    src.read_exact_at(offset, &mut buf[..k])?;
-                    return Ok(k);
-                }
+                MemberByte::Logical { offset, len } => return Ok((src, offset, n.min(len) as usize)),
                 MemberByte::Outside { len } => n.min(len),
                 _ => n,
             },
         } as usize;
-        self.base.read_exact_at(pos, &mut buf[..k])?;
-        Ok(k)
+        Ok((&self.base, pos, k))
     }
 }
 
 impl BlockSource for Spliced {
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], ctx: &ReadContext) -> Result<(), SourceError> {
         check_range(offset, buf.len(), self.base.size())?;
         let mut done = 0usize;
         while done < buf.len() {
-            done += self.read_some(offset + done as u64, &mut buf[done..])?;
+            let (src, at, n) = self.locate(offset + done as u64, (buf.len() - done) as u64)?;
+            src.read_exact_at(at, &mut buf[done..done + n], ctx)?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Each run's parts cut where their bytes are read from, and handed to each source as one
+    /// batch. A piece that would overlap another of its source (a copy read twice) is read
+    /// alone.
+    fn read_batch(&self, runs: &mut [fs_inspect_io::RunBuf<'_>], ctx: &ReadContext) -> Result<(), SourceError> {
+        // (source, its offset, the bytes): every piece of every part, in the order located.
+        let mut pieces: Vec<(&DynSource, u64, &mut [u8])> = Vec::new();
+        for r in runs.iter_mut() {
+            check_range(r.offset, r.buf.len(), self.base.size())?;
+            for (pos, mut rest) in fs_inspect_io::parts_of(r.offset, r.buf, r.parts) {
+                let mut at = pos;
+                while !rest.is_empty() {
+                    let (src, o, n) = self.locate(at, rest.len() as u64)?;
+                    let (piece, tail) = std::mem::take(&mut rest).split_at_mut(n);
+                    pieces.push((src, o, piece));
+                    (rest, at) = (tail, at + n as u64);
+                }
+            }
+        }
+        pieces.sort_by_key(|(src, o, _)| (Arc::as_ptr(src).cast::<()>() as usize, *o));
+        let whole: Vec<[std::ops::Range<usize>; 1]> =
+            pieces.iter().map(|(_, _, b)| [std::ops::Range { start: 0, end: b.len() }]).collect();
+        let mut i = 0;
+        while i < pieces.len() {
+            let src = pieces[i].0.clone();
+            let j = i + pieces[i..].iter().take_while(|(s, _, _)| Arc::ptr_eq(s, &src)).count();
+            let mut batch = Vec::with_capacity(j - i);
+            let mut end = 0;
+            for ((_, o, b), parts) in pieces[i..j].iter_mut().zip(&whole[i..j]) {
+                if *o < end {
+                    src.read_exact_at(*o, b, ctx)?;
+                    continue;
+                }
+                end = *o + b.len() as u64;
+                batch.push(fs_inspect_io::RunBuf { offset: *o, buf: b, parts });
+            }
+            if !batch.is_empty() {
+                src.read_batch(&mut batch, ctx)?;
+            }
+            i = j;
         }
         Ok(())
     }
@@ -783,6 +815,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use fs_inspect_io::MemSource;
+    use fs_inspect_io::NO_CONTEXT;
 
     const V0: VolumeIndex = VolumeIndex(0);
 
@@ -834,10 +867,10 @@ mod tests {
         let base: DynSource = Arc::new(MemSource::new(vec![1; 64]));
         let snap: DynSource = Arc::new(MemSource::new(vec![2; 8]));
         let s = Spliced::volumes(base, vec![(r(16, 16), snap)]);
-        let got = s.read_vec(12, 24).unwrap();
+        let got = s.read_vec(12, 24, NO_CONTEXT).unwrap();
         assert_eq!(&got[..4], &[1; 4]);
         assert_eq!(&got[4..12], &[2; 8]);
         assert_eq!(&got[12..], &[1; 12]);
-        assert!(s.read_vec(60, 8).is_err());
+        assert!(s.read_vec(60, 8, NO_CONTEXT).is_err());
     }
 }

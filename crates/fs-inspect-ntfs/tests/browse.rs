@@ -4,11 +4,13 @@
 //! link names, links and junctions, extended attributes, owners, and Cloud Files placeholders.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+use fs_inspect_core::InfoSink;
 use fs_inspect_core::WantExt;
 use fs_inspect_core::{
     DirEntry, DriverContext, ErrorKind, FileReader, Hydration, LinkTarget, Namespace, NodeFlags, NodeKind, PinState,
     Security, SegmentKind, StreamId, VolumePath, ns,
 };
+use fs_inspect_io::NO_CONTEXT;
 use fs_inspect_ntfs::NtfsFs;
 use fs_inspect_testkit::SparseSource;
 use sha2::{Digest, Sha256};
@@ -55,7 +57,7 @@ fn sha(b: &[u8]) -> String {
 
 fn read(r: &dyn FileReader, off: u64, len: u64) -> fs_inspect_core::Result<Vec<u8>> {
     let mut b = vec![0u8; len as usize];
-    r.read_exact_at(off, &mut b)?;
+    r.read_exact_at(off, &mut b, NO_CONTEXT)?;
     Ok(b)
 }
 
@@ -128,11 +130,11 @@ fn compressed_files_are_encoded() {
     for p in ["/lznt1.bin", "/wof-xpress4k.bin", "/wof-xpress8k.bin", "/wof-xpress16k.bin", "/wof-lzx.bin"] {
         let n = at(&fs, p).node;
         assert!(ns::stat(&*fs, n).unwrap().flags.contains(NodeFlags::COMPRESSED), "{p}");
-        let segs = fs.clone().open(n, StreamId::MAIN).unwrap().segments().unwrap();
+        let segs = fs.clone().open(n, StreamId::MAIN).unwrap().segments(NO_CONTEXT).unwrap();
         assert!(segs.iter().any(|s| matches!(s.kind, SegmentKind::Encoded { .. })), "{p}: {segs:?}");
         assert_eq!(segs.iter().map(|s| s.length).sum::<u64>(), ns::stat(&*fs, n).unwrap().size, "{p}");
     }
-    let segs = fs.clone().open(at(&fs, "/lznt1-zeros.bin").node, StreamId::MAIN).unwrap().segments().unwrap();
+    let segs = fs.clone().open(at(&fs, "/lznt1-zeros.bin").node, StreamId::MAIN).unwrap().segments(NO_CONTEXT).unwrap();
     assert!(segs.iter().any(|s| s.kind == SegmentKind::Hole), "{segs:?}");
     let wof = ns::streams(&*fs, at(&fs, "/wof-lzx.bin").node).unwrap();
     assert_eq!(wof.len(), 1, "WofCompressedData is the content, not a stream: {wof:?}");
@@ -201,7 +203,7 @@ fn cloud_placeholders() {
                 // which Windows left as it was when the file became a placeholder.
                 let found = fs.lookup(dir, &fs_inspect_core::Name::new(leaf)).unwrap().unwrap();
                 assert!(
-                    found.cloud,
+                    found.0.cloud,
                     "{path}: no cloud hint: {:?} {:?}",
                     ns::stat(&*fs, e.node).map(|s| (s.windows, s.cloud)),
                     ns::read_link(&*fs, e.node)
@@ -236,7 +238,7 @@ fn cloud_placeholders() {
                 if local < st.size {
                     let err = read(&*r, 0, st.size).unwrap_err();
                     assert_eq!(err.kind(), ErrorKind::ContentUnavailable, "{path}: {err}");
-                    assert!(r.segments().unwrap().iter().any(|s| s.kind == SegmentKind::Absent), "{path}");
+                    assert!(r.segments(NO_CONTEXT).unwrap().iter().any(|s| s.kind == SegmentKind::Absent), "{path}");
                 }
                 checked += 1;
             }
@@ -271,13 +273,17 @@ fn node_infos_match_node_info() {
         let nodes: Vec<NodeId> = entries.iter().map(|e| e.node).collect();
         let mut got = vec![None; nodes.len()];
         fs.clone()
-            .node_infos(&nodes, Want::ALL | Want::OPEN, &mut |i, info| {
-                let mut info = info.unwrap();
-                let readers: Vec<_> =
-                    std::mem::take(&mut info.readers).into_iter().map(|(s, r)| (s, whole(r))).collect();
-                assert!(got[i].replace((format!("{info:?}"), readers)).is_none());
-                ControlFlow::Continue(())
-            })
+            .node_infos(
+                &nodes,
+                Want::ALL | Want::OPEN,
+                &mut InfoSink::new(&mut |i, info| {
+                    let mut info = info.unwrap();
+                    let readers: Vec<_> =
+                        std::mem::take(&mut info.readers).into_iter().map(|(s, r)| (s, whole(r))).collect();
+                    assert!(got[i].replace((format!("{info:?}"), readers)).is_none());
+                    ControlFlow::Continue(())
+                }),
+            )
             .unwrap();
         for (e, got) in entries.iter().zip(got) {
             let (info, readers) = got.unwrap();

@@ -18,29 +18,31 @@
 //! - Content: an inline extent's item, preallocated extents read as zeros; compressed
 //!   extents (zlib, lzo, zstd) decoded (see [`content`](crate::format::content)); an encrypted
 //!   or otherwise encoded one is refused (`Unsupported`). A file with two copies (DUP) reads
-//!   from the first, its segments [`SegmentKind::Copies`] with both copies' ranges.
+//!   from the first, the second where it fails; its segments are
+//!   [`SegmentKind::Copies`](fs_inspect_core::SegmentKind::Copies), with both copies' ranges.
 //! - [`node_info`](Namespace::node_info) reads the inode item, and the `XATTR_ITEM`s once for
 //!   both extended attributes and security (POSIX ACLs are stored in the Linux xattr form). A
 //!   symlink's target is its inline extent. Device numbers are the kernel's `dev_t` (12:20).
 //! - [`node_infos`](Namespace::node_infos) goes in inode order, the leaves of a batch's inode
-//!   items read together first (up to half the node cache at a time).
+//!   items read together first and held by the tree reader while the batch's infos read them.
 //! - With a tree log, the items are read as its replay leaves them; read on disk, a call on an
 //!   inode the log holds items of is refused (see `lookup`).
 
-use crate::format::content::{CompressedReader, Part, Piece, decode};
+use crate::format::content::{Compressed, MAX_UNCOMPRESSED, decode};
 use crate::format::files::{build_extents, extent_flags, map_data};
 use crate::format::fs::{BtrfsFs, keys};
 use crate::format::items::{FileExtent as Item, InodeItem, RootExtra, inode_flags};
 use crate::format::lookup::{Entry, FileItems, Subvolume, Subvolumes, Tree};
-use crate::format::tree::{Key, TreePath};
+use crate::format::tree::{HeldNodes, Key, NodeRef, Root as TreeRoot, TreePath};
 use fs_inspect_core::RootId;
+use fs_inspect_core::ahead_infos::{InfosAhead, node_infos_ahead};
 use fs_inspect_core::bytes::{slice, u16_at, u64_at};
-use fs_inspect_core::files::physical_in;
-use fs_inspect_core::ns::kit;
-use fs_inspect_core::read::{ExtentReader, FileReader, MemReader, Segment, SegmentKind};
+use fs_inspect_core::ns::{kit, node_info_opened};
+use fs_inspect_core::read::{ExtentReader, FileReader, MemReader, Piece, PieceReader, Store, Stored, Unit};
 use fs_inspect_core::{
-    ByteRange, DiagCode, DirEntry, Error, ErrorKind, FileExtent as Extent, LinkTarget, Name, Namespace, NodeFlags,
-    NodeId, NodeInfo, NodeKind, Result, RootInfo, RootKind, Stat, StreamId, Times, Timestamp, UnixMode, Want, Xattr,
+    ByteRange, DiagCode, DirEntry, EntryStat, Error, ErrorKind, Found, InfoSink, LinkTarget, Name, Namespace,
+    NodeFlags, NodeId, NodeInfo, NodeKind, Result, RootInfo, RootKind, Stat, StreamId, Times, Timestamp, UnixMode,
+    Want, Xattr,
 };
 use fs_inspect_core::{DirEntryExt, NodeInfoExt, RootInfoExt, StatExt, WantExt, XattrExt};
 use fs_inspect_core::{TimesExt, UnixModeExt};
@@ -181,21 +183,31 @@ impl BtrfsFs {
         Ok(out)
     }
 
-    /// A reader of a file holding compressed extents.
-    fn compressed(
-        &self,
-        node: NodeId,
-        size: u64,
-        items: &[(u64, Item)],
-        inline: Option<Vec<u8>>,
-    ) -> Result<CompressedReader> {
+    /// The reader of a file that is not plain extents of one copy: compressed extents, inline
+    /// data shorter than the file, two copies (see `format::content`).
+    fn laid_out(&self, node: NodeId, size: u64, items: &[(u64, Item)], inline: Option<Vec<u8>>) -> Result<PieceReader> {
         let map = self.reader().map();
-        let sector = self.superblock().sectorsize;
-        let first = |addr, len| -> Result<u64> {
-            map_data(map, addr, len)?.first().copied().ok_or_else(|| Error::corrupt("btrfs data with no copy"))
+        let sector = self.superblock().sectorsize as usize;
+        let copies = |addr, len| -> Result<Vec<u64>> {
+            let c = map_data(map, addr, len)?;
+            if c.is_empty() {
+                return Err(Error::corrupt("btrfs data with no copy"));
+            }
+            Ok(c)
         };
         let encoded = || Error::unsupported(format!("btrfs node {node}: an encrypted or encoded extent"));
-        let mut parts = Vec::with_capacity(items.len());
+        // What each compressed disk extent decodes to: at least what its parts read.
+        let mut lens: HashMap<u64, u64> = HashMap::new();
+        for &(_, fe) in items {
+            if let Item::Regular { encoded: true, disk_bytenr, ram_bytes, offset, num_bytes, .. } = fe
+                && disk_bytenr != 0
+            {
+                let l = lens.entry(disk_bytenr).or_insert(ram_bytes);
+                *l = (*l).max(offset.saturating_add(num_bytes));
+            }
+        }
+        let mut units: HashMap<u64, Arc<Unit>> = HashMap::new();
+        let mut pieces = Vec::with_capacity(items.len());
         let mut inline = inline;
         for &(off, fe) in items {
             match fe {
@@ -206,11 +218,11 @@ impl BtrfsFs {
                         .ok_or_else(|| Error::corrupt("btrfs inline extent past 0"))?;
                     let data = match compression {
                         Some(0) => raw,
-                        Some(c) => decode(c, &raw, ram_bytes, sector as usize)?,
+                        Some(c) => decode(c, &raw, ram_bytes, sector)?,
                         None => return Err(encoded()),
                     };
-                    let len = (data.len() as u64).min(size);
-                    parts.push(Part { logical: 0, len, piece: Piece::Inline(Arc::new(data)) });
+                    let length = (data.len() as u64).min(size);
+                    pieces.push(Piece { logical: 0, length, store: Store::Held { bytes: data.into(), at: 0 } });
                 }
                 Item::Regular {
                     prealloc,
@@ -223,28 +235,47 @@ impl BtrfsFs {
                     num_bytes,
                     ..
                 } => {
-                    let len = num_bytes.min(size.saturating_sub(off));
-                    if len == 0 {
+                    let length = num_bytes.min(size.saturating_sub(off));
+                    if length == 0 {
                         continue;
                     }
-                    let piece = match (disk_bytenr, enc, compression) {
-                        (0, ..) => Piece::Zero(None),
-                        (_, false, _) if prealloc => Piece::Zero(Some(first(disk_bytenr + offset, num_bytes)?)),
-                        (_, false, _) => Piece::Plain(first(disk_bytenr + offset, num_bytes)?),
-                        (_, true, Some(alg)) if alg != 0 => Piece::Compressed {
-                            physical: first(disk_bytenr, disk_num_bytes)?,
-                            disk_len: disk_num_bytes,
-                            ram: ram_bytes,
-                            offset,
-                            alg,
+                    let store = match (disk_bytenr, enc, compression) {
+                        (0, ..) => Store::Hole,
+                        (_, false, _) if prealloc => {
+                            Store::Zero { physical: Some(copies(disk_bytenr + offset, num_bytes)?[0]) }
+                        }
+                        (_, false, _) => match copies(disk_bytenr + offset, num_bytes)? {
+                            c if c.len() == 1 => Store::Data { physical: c[0] },
+                            c => Store::Copies { physical: c },
                         },
+                        (_, true, Some(alg)) if alg != 0 => {
+                            let unit = match units.get(&disk_bytenr) {
+                                Some(u) => u.clone(),
+                                None => {
+                                    let physical = copies(disk_bytenr, disk_num_bytes)?[0];
+                                    let len = lens.get(&disk_bytenr).copied().unwrap_or(ram_bytes);
+                                    if len > MAX_UNCOMPRESSED {
+                                        return Err(Error::corrupt(format!("btrfs compressed extent of {len} bytes")));
+                                    }
+                                    let u = Arc::new(Unit {
+                                        key: disk_bytenr,
+                                        len: len as usize,
+                                        stored: Stored::Ranges(vec![ByteRange::new(physical, disk_num_bytes)]),
+                                        codec: Arc::new(Compressed { alg, ram: ram_bytes, sector }),
+                                    });
+                                    units.insert(disk_bytenr, u.clone());
+                                    u
+                                }
+                            };
+                            Store::Unit { unit, at: offset }
+                        }
                         _ => return Err(encoded()),
                     };
-                    parts.push(Part { logical: off, len, piece });
+                    pieces.push(Piece { logical: off, length, store });
                 }
             }
         }
-        Ok(CompressedReader::new(self.reader().source().clone(), size, parts, sector))
+        Ok(PieceReader::new(Some(self.reader().source().clone()), size, pieces))
     }
 
     fn entry(e: &Entry, node: NodeId) -> DirEntry {
@@ -352,78 +383,54 @@ impl BtrfsFs {
     }
 }
 
-/// An inline file shorter than its size: the rest reads as zeros.
-#[derive(Debug)]
-struct InlineReader {
-    data: Vec<u8>,
-    len: u64,
-}
-
-impl fs_inspect_core::sealed::Reader for InlineReader {}
-
-impl FileReader for InlineReader {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let n = self.len.saturating_sub(offset).min(buf.len() as u64) as usize;
-        let out = &mut buf[..n];
-        out.fill(0);
-        let have = self.data.len() as u64;
-        if offset < have {
-            let k = (have - offset).min(n as u64) as usize;
-            let o = offset as usize;
-            out[..k].copy_from_slice(&self.data[o..o + k]);
-        }
-        Ok(n)
-    }
-
-    fn segments(&self) -> Result<Vec<Segment>> {
-        let have = self.data.len() as u64;
-        let mut v = Vec::new();
-        if have > 0 {
-            v.push(Segment { logical: 0, length: have, kind: SegmentKind::Inline });
-        }
-        if self.len > have {
-            v.push(Segment { logical: have, length: self.len - have, kind: SegmentKind::Hole });
-        }
-        Ok(v)
-    }
-}
-
-/// A file with two copies (DUP): read from the first; mapped ranges are listed with both.
-#[derive(Debug)]
-struct DupReader {
-    first: ExtentReader,
-    second: Vec<Extent>,
-}
-
-impl fs_inspect_core::sealed::Reader for DupReader {}
-
-impl FileReader for DupReader {
-    fn len(&self) -> u64 {
-        self.first.len()
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        self.first.read_at(offset, buf)
-    }
-
-    fn segments(&self) -> Result<Vec<Segment>> {
-        let mut out = self.first.segments()?;
-        for s in &mut out {
-            if let Some(p) = s.physical() {
-                let mut physical = vec![ByteRange::new(p, s.length)];
-                physical_in(&self.second, s.logical, s.end(), &mut physical);
-                s.kind = SegmentKind::Copies { physical };
-            }
-        }
-        Ok(out)
-    }
-}
-
 impl fs_inspect_core::sealed::Ns for BtrfsFs {}
+
+/// The read-ahead of [`Namespace::node_infos`]: the leaves holding a subvolume's inode items,
+/// held by the tree reader while a batch's infos read them.
+struct Ahead<'n>(&'n Arc<BtrfsFs>);
+
+impl fs_inspect_core::sealed::Ahead for Ahead<'_> {}
+
+impl InfosAhead for Ahead<'_> {
+    type Ns = BtrfsFs;
+    type Root<'a>
+        = TreeRoot
+    where
+        Self: 'a;
+    type Block = NodeRef;
+    type Batch<'a>
+        = HeldNodes<'a>
+    where
+        Self: 'a;
+
+    fn ns(&self) -> &Arc<BtrfsFs> {
+        self.0
+    }
+
+    fn root(&self, root: RootId) -> Result<TreeRoot> {
+        Ok(self.0.subvolumes()?.get(&root.0).ok_or_else(|| Error::not_found(format!("btrfs root {root}")))?.tree.root)
+    }
+
+    fn blocks(&self, root: &TreeRoot, ids: &[u64], _: Want) -> Result<Vec<Vec<(NodeRef, u64)>>> {
+        let keys: Vec<Key> = ids.iter().map(|&id| Key { objectid: id, ty: keys::INODE_ITEM, offset: 0 }).collect();
+        let reader = self.0.reader();
+        let ns = u64::from(reader.nodesize());
+        Ok(reader
+            .leaves(*root, &keys)?
+            .into_iter()
+            .map(|l| l.unwrap_or_default().into_iter().map(|b| (b, ns)).collect())
+            .collect())
+    }
+
+    fn read<'a>(&'a self, _: &TreeRoot, blocks: &[NodeRef]) -> Result<HeldNodes<'a>> {
+        self.0.reader().hold(blocks)
+    }
+
+    /// [`node_info`](Namespace::node_info), its lookups finding the leaves held.
+    fn info(&self, _: &TreeRoot, _: &HeldNodes<'_>, node: NodeId, want: Want) -> Result<NodeInfo> {
+        node_info_opened(self.0, node, want)
+    }
+}
 
 impl Namespace for BtrfsFs {
     fn roots(&self) -> Result<Vec<RootInfo>> {
@@ -492,61 +499,25 @@ impl Namespace for BtrfsFs {
         Ok(info)
     }
 
-    /// In inode order within each subvolume, the leaves holding the inode items read together
-    /// first (up to half the node cache at a time), so each [`node_info`](Self::node_info) finds
-    /// its items cached.
-    fn node_infos(
-        self: Arc<Self>,
-        nodes: &[NodeId],
-        want: Want,
-        f: &mut dyn FnMut(usize, Result<NodeInfo>) -> ControlFlow<()>,
-    ) -> Result<()> {
-        let mut order: Vec<usize> = (0..nodes.len()).collect();
-        order.sort_by_key(|&i| nodes[i]);
-        let mut at = 0;
-        while at < order.len() {
-            let tree = nodes[order[at]].root;
-            let same = order[at..].iter().take_while(|&&i| nodes[i].root == tree).count();
-            let covered = match self.subvolume(nodes[order[at]]) {
-                Ok(sv) => {
-                    let keys: Vec<Key> = order[at..at + same]
-                        .iter()
-                        .map(|&i| Key { objectid: nodes[i].id, ty: keys::INODE_ITEM, offset: 0 })
-                        .collect();
-                    self.reader().cache_leaves(sv.tree.root, &keys)
-                }
-                Err(_) => same,
-            };
-            for &i in &order[at..at + covered] {
-                let node = nodes[i];
-                let info = self.node_info(node, want).map(|mut info| {
-                    if want.contains(Want::OPEN) {
-                        info.readers =
-                            info.streams_to_open().into_iter().map(|s| (s, self.clone().open(node, s))).collect();
-                    }
-                    info
-                });
-                if f(i, info).is_break() {
-                    return Ok(());
-                }
-            }
-            at += covered;
-        }
-        Ok(())
+    /// In inode order within each subvolume, the leaves holding a batch's inode items read
+    /// together and held ([`InfosAhead`]), so each [`node_info`](Self::node_info) finds its
+    /// items there.
+    fn node_infos(self: Arc<Self>, nodes: &[NodeId], want: Want, sink: &mut InfoSink<'_>) -> Result<()> {
+        node_infos_ahead(&Ahead(&self), nodes, want, sink)
     }
 
-    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry) -> ControlFlow<()>) -> Result<()> {
+    fn read_dir(&self, dir: NodeId, f: &mut dyn FnMut(DirEntry, Option<EntryStat>) -> ControlFlow<()>) -> Result<()> {
         let root = self
             .dir_root(dir)?
             .ok_or_else(|| Error::invalid_argument(format!("btrfs node {dir} is not a directory")))?;
         self.each_entry(root, dir.id, &mut |e| {
             // An entry naming a subvolume gone is listed still (its root directory, not found).
             let (node, _) = self.target(dir.root.0, &e)?;
-            Ok(f(Self::entry(&e, node)))
+            Ok(f(Self::entry(&e, node), None))
         })
     }
 
-    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<DirEntry>> {
+    fn lookup(&self, dir: NodeId, name: &Name) -> Result<Option<Found>> {
         let Some(root) = self.dir_root(dir)? else { return Ok(None) };
         let Some(want) = kit::name_bytes(name) else { return Ok(None) };
         let e = match self.hashed_entry(root, dir.id, &want) {
@@ -558,7 +529,7 @@ impl Namespace for BtrfsFs {
         };
         let Some(e) = e else { return Ok(None) };
         let (node, there) = self.target(dir.root.0, &e)?;
-        Ok(there.then(|| Self::entry(&e, node)))
+        Ok(there.then(|| (Self::entry(&e, node), None)))
     }
 
     fn open(self: Arc<Self>, node: NodeId, stream: StreamId) -> Result<Box<dyn FileReader>> {
@@ -575,24 +546,21 @@ impl Namespace for BtrfsFs {
             Item::Regular { encoded, .. } => *encoded,
         });
         if encoded {
-            return Ok(Box::new(self.compressed(node, inode.size, &items, inline)?));
+            return Ok(Box::new(self.laid_out(node, inode.size, &items, inline)?));
         }
         let b = build_extents(self.reader().map(), inode.size, &items, &|_, _| false)
             .map_err(|e| e.context(format_args!("btrfs subvolume {} inode {}", node.root, node.id)))?;
-        if let Some(mut data) = inline {
-            data.truncate(inode.size.min(data.len() as u64) as usize);
-            if data.len() as u64 == inode.size {
-                return Ok(Box::new(MemReader::new(data)));
+        match inline {
+            Some(mut data) if data.len() as u64 >= inode.size => {
+                data.truncate(inode.size as usize);
+                Ok(Box::new(MemReader::new(data)))
             }
-            return Ok(Box::new(InlineReader { data, len: inode.size }));
+            None if b.copies[1].is_empty() => {
+                let src = self.reader().source().clone();
+                Ok(Box::new(ExtentReader::new(src, inode.size, &b.copies[0], extent_flags::PREALLOC)?))
+            }
+            inline => Ok(Box::new(self.laid_out(node, inode.size, &items, inline)?)),
         }
-        let [first, second] = b.copies;
-        let src = self.reader().source().clone();
-        let first = ExtentReader::new(src, inode.size, &first, extent_flags::PREALLOC)?;
-        if second.is_empty() {
-            return Ok(Box::new(first));
-        }
-        Ok(Box::new(DupReader { first, second }))
     }
 
     fn read_xattr(&self, node: NodeId, name: &Name) -> Result<Option<Vec<u8>>> {
@@ -620,8 +588,10 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::synth::{DATA_L, File, Img, KIB, NS, Subvol, p};
+    use fs_inspect_core::read::SegmentKind;
     use fs_inspect_core::{DriverContext, ErrorKind, ns};
     use fs_inspect_io::MemSource;
+    use fs_inspect_io::NO_CONTEXT;
 
     /// Subvolume paths go through the directories of the subvolume holding them; the root
     /// tree's `default` entry names the default subvolume.
@@ -701,16 +671,16 @@ mod tests {
         assert!(ns::names(&*ns, NodeId::new(5, ROOT_DIR)).unwrap().is_empty(), "the top level has no name");
         let r = ns.clone().open(node, StreamId::MAIN).unwrap();
         let mut b = [0xAAu8; 8];
-        r.read_exact_at(0, &mut b).unwrap();
+        r.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(&b[..4], b"head");
-        r.read_exact_at(64 * KIB, &mut b).unwrap();
+        r.read_exact_at(64 * KIB, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(b, [0; 8], "preallocated: zeros");
-        let segs = r.segments().unwrap();
+        let segs = r.segments(NO_CONTEXT).unwrap();
         assert_eq!(segs[0].kind, SegmentKind::Data { physical: p(0) });
         assert_eq!(segs[1].kind, SegmentKind::Zero { physical: Some(p(64 * KIB)) });
         assert!(ns.lookup(node, &Name::new("x")).unwrap().is_none(), "a file has no entries");
         let kind = |e: Error| e.kind();
-        let none = &mut |_| ControlFlow::Continue(());
+        let none = &mut |_, _| ControlFlow::Continue(());
         assert_eq!(ns.read_dir(node, none).map_err(kind), Err(ErrorKind::InvalidArgument));
         let gone = NodeId::new(5, 999);
         assert_eq!(ns.lookup(gone, &Name::new("x")).map_err(kind), Err(ErrorKind::NotFound));
@@ -740,7 +710,7 @@ mod tests {
             }
             let list = || {
                 let mut v = Vec::new();
-                fs.read_dir(dir, &mut |e| {
+                fs.read_dir(dir, &mut |e, _| {
                     v.push(e);
                     ControlFlow::Continue(())
                 })
@@ -766,7 +736,7 @@ mod tests {
             probes.extend([b"".to_vec(), b"x".to_vec(), vec![b'z'; 255]]);
             for n in probes {
                 let name = Name::Bytes(n.clone());
-                let got = fs.lookup(dir, &name).unwrap();
+                let got = fs.lookup(dir, &name).unwrap().map(|f| f.0);
                 assert_eq!(got, linear(fs, dir, &n).unwrap(), "{dir}: {}", name.escape());
                 names += usize::from(got.is_some());
             }
@@ -809,7 +779,8 @@ mod tests {
     fn hash_items_of_a_big_directory() {
         let (fs, _) = open_img(big_dir(400).image());
         assert_eq!(hashed_equals_linear(&fs), 400);
-        let e = fs.lookup(NodeId::new(5, ROOT_DIR), &Name::new("entry-with-a-longish-name-00123")).unwrap().unwrap();
+        let (e, _) =
+            fs.lookup(NodeId::new(5, ROOT_DIR), &Name::new("entry-with-a-longish-name-00123")).unwrap().unwrap();
         assert_eq!((e.node, e.kind), (NodeId::new(5, 1123), Some(NodeKind::File)));
     }
 
@@ -835,15 +806,19 @@ mod tests {
         let mut got: Vec<Option<String>> = vec![None; nodes.len()];
         let mut readers = 0;
         fs.clone()
-            .node_infos(&nodes, want, &mut |i, info| {
-                let info = info.map(|mut info| {
-                    readers += info.readers.iter().filter(|(_, r)| r.is_ok()).count();
-                    info.readers.clear();
-                    info
-                });
-                assert!(got[i].replace(format!("{info:?}")).is_none(), "node {i} given twice");
-                ControlFlow::Continue(())
-            })
+            .node_infos(
+                &nodes,
+                want,
+                &mut InfoSink::new(&mut |i, info| {
+                    let info = info.map(|mut info| {
+                        readers += info.readers.iter().filter(|(_, r)| r.is_ok()).count();
+                        info.readers.clear();
+                        info
+                    });
+                    assert!(got[i].replace(format!("{info:?}")).is_none(), "node {i} given twice");
+                    ControlFlow::Continue(())
+                }),
+            )
             .unwrap();
         let together = counting.stats().reads - before;
         let got: Vec<String> = got.into_iter().map(|g| g.expect("every node given")).collect();
@@ -851,6 +826,30 @@ mod tests {
         assert_eq!(readers, 1500);
         eprintln!("{} nodes: {alone_reads} reads alone, {together} together", nodes.len());
         assert!(together * 4 <= alone_reads, "{alone_reads} reads alone, {together} together");
+    }
+
+    /// A cancel while the leaves are read ahead ends the call.
+    #[test]
+    fn a_cancel_ends_node_infos() {
+        use fs_inspect_io::cancel::{CancelSource, CancelToken};
+        let files: Vec<File> = (0..50).map(|i| File::new(1000 + i, vec![])).collect();
+        let token = CancelToken::new();
+        let src = Arc::new(CancelSource::new(
+            MemSource::new(Img::new(10, vec![Subvol::new(5, files)]).image()),
+            token.clone(),
+        ));
+        let fs = Arc::new(BtrfsFs::open(src, &DriverContext::default()).unwrap());
+        token.cancel();
+        let nodes: Vec<NodeId> = (0..50).map(|i| NodeId::new(5, 1000 + i)).collect();
+        let got = fs.node_infos(
+            &nodes,
+            Want::ALL,
+            &mut InfoSink::new(&mut |_, info| {
+                assert!(!info.is_err_and(|e| e.is_cancelled()), "a cancel handed as a node's error");
+                ControlFlow::Continue(())
+            }),
+        );
+        assert!(got.unwrap_err().is_cancelled());
     }
 
     #[test]
@@ -862,7 +861,7 @@ mod tests {
             ns::stat(&fs, dir).unwrap();
             let before = counting.stats().bytes;
             let mut names = Vec::new();
-            fs.read_dir(dir, &mut |e| {
+            fs.read_dir(dir, &mut |e, _| {
                 names.push(e.name);
                 if stop.is_some_and(|s| names.len() >= s) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
             })
@@ -896,7 +895,7 @@ mod tests {
             img[at as usize + 200] ^= 0xFF;
         }
         let (fs, _) = open_img(img);
-        let e = fs.lookup(dir, &Name::Bytes(name.to_vec())).unwrap().unwrap();
+        let (e, _) = fs.lookup(dir, &Name::Bytes(name.to_vec())).unwrap().unwrap();
         assert_eq!(e.node, NodeId::new(5, 1200));
         assert!(fs.lookup(dir, &Name::new("absent")).unwrap().is_none());
         let w = fs.warnings();
@@ -940,11 +939,11 @@ mod tests {
         let r = fs.clone().open(NodeId::new(5, 303), StreamId::MAIN).unwrap();
         assert_eq!(r.len(), 20);
         let mut b = [0xAAu8; 32];
-        assert_eq!(r.read_at(4, &mut b).unwrap(), 16);
+        assert_eq!(r.read_at(4, &mut b, NO_CONTEXT).unwrap(), 16);
         assert_eq!(b[..16], [0u8; 16]);
         assert_eq!(b[16], 0xAA, "nothing written past the file");
-        assert_eq!(r.read_at(25, &mut b).unwrap(), 0);
-        let segs = r.segments().unwrap();
+        assert_eq!(r.read_at(25, &mut b, NO_CONTEXT).unwrap(), 0);
+        let segs = r.segments(NO_CONTEXT).unwrap();
         assert_eq!(segs.len(), 2);
         assert_eq!((segs[0].logical, segs[0].length, &segs[0].kind), (0, 8, &SegmentKind::Inline));
         assert_eq!((segs[1].logical, segs[1].length, &segs[1].kind), (8, 12, &SegmentKind::Hole));
@@ -963,9 +962,9 @@ mod tests {
         let fs = Arc::new(BtrfsFs::open(Arc::new(MemSource::new(bytes)), &DriverContext::default()).unwrap());
         let r = fs.clone().open(NodeId::new(5, 304), StreamId::MAIN).unwrap();
         let mut b = [0u8; 4];
-        r.read_exact_at(0, &mut b).unwrap();
+        r.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(&b, b"head");
-        let segs = r.segments().unwrap();
+        let segs = r.segments(NO_CONTEXT).unwrap();
         assert_eq!(
             segs[0].kind,
             SegmentKind::Copies {
@@ -1001,7 +1000,7 @@ mod tests {
         let r = fs.clone().open(NodeId::new(5, 305), StreamId::MAIN).unwrap();
         assert_eq!(r.len(), 4 * KIB);
         let mut b = [0u8; 4];
-        r.read_exact_at(0, &mut b).unwrap();
+        r.read_exact_at(0, &mut b, NO_CONTEXT).unwrap();
         assert_eq!(&b, b"head");
         let e = fs.clone().open(NodeId::new(5, 306), StreamId::MAIN).map(|_| ()).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Corrupt);
@@ -1017,7 +1016,7 @@ mod tests {
         ctx.limits.max_file_extents = 1;
         let count = |fs: &BtrfsFs| {
             let mut n = 0;
-            fs.read_dir(NodeId::new(5, ROOT_DIR), &mut |_| {
+            fs.read_dir(NodeId::new(5, ROOT_DIR), &mut |_, _| {
                 n += 1;
                 ControlFlow::Continue(())
             })
